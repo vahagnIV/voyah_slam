@@ -144,7 +144,44 @@ Plans:
   3. The merge smoke (`--drop_frames` on corridor1) shows no false merge, and the thin merge integration margins are wider than today (map 1 holds 10-11 Frames against the keep threshold 10; stereo whole-run ratio 1.33-1.40 against the 1.5 bar).
   4. The normal-consistency gate is retested after the fix and no longer rejects true returns (in the 2026-10-09 smoke it rejected 178 stereo and 70 mono return candidates after a false correction), and the synthetic `SlamTest.{Mono,Stereo}ClosesLoop` / `*MergesMaps` integration tests still pass.
 
-**Plans**: TBD
+**Plans**: 12 plans (sequential; one release, voyahslam 0.10.0 on branch `feat/phase2-loop-rejection`, merged only on the user's "merge and push")
+
+Plans:
+**Wave 1**
+- [ ] 02-01-PLAN.md — corridor1 run tool; D-14 baselines on 0.9.2 (3 mono, 3 stereo); phase decisions recorded; LOOP-02 to Out of Scope
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 02-02-PLAN.md — tracer: verify-before-publish for loops on a work copy of the map, LoopRejected event, outlier share; corridor1 copy cost
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 02-03-PLAN.md — LoopCloser consumes LoopRejected: bounded, validated rejected-region memory
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 02-04-PLAN.md — merges verified on copies of both maps (MERGE-01), fail closed on thin windows, dry-run mode, recently-rejected guard
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 02-05-PLAN.md — drift-consistency gate (LOOP-04) at candidates, confirmations and refinements
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 02-06-PLAN.md — per-candidate records and the opt-in LoopCandidates event (D-17, D-21)
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [ ] 02-07-PLAN.md — apps write the loop CSV (--loop_csv, --loop_dry_run); tools/loop_report.py
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 02-08-PLAN.md — M2 dry-run measurement on corridor1, docs/loop-closing-diagnosis.md, user decides the defaults
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [ ] 02-09-PLAN.md — measured defaults set and pinned (D-13, D-08, D-20)
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 02-10-PLAN.md — wider merge integration margins (D-16)
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [ ] 02-11-PLAN.md — acceptance on corridor1 (M3 3+3 runs, M4 merge smoke), symptom first
+
+**Wave 12** *(blocked on Wave 11 completion)*
+- [ ] 02-12-PLAN.md — version 0.10.0 (D-19), release docs and gates (check_all, TSan, apps, conan)
 **Open decision (for `/gsd-discuss-phase 2`, do not pre-empt)**: which mechanism is built for loops. Options recorded in `docs/TODO.md` "TUM-VI tuning": (1) a drift-bound gate (LOOP-02), (2) verify-before-publish: reprojection error after the essential graph or the next local BA's initial cost (LOOP-03; rejected for the first round on 2026-10-09, listed again), (3) both. The user decision of 2026-10-11 asks for a drift-consistency check (LOOP-04: loop Sim3 against the map's own estimate, bounded per metre travelled, plus a mono scale bound); it is close to option 1 but is not stated to replace it. A drift check cannot apply to merges (two maps share no world), so MERGE-01 needs verify-before-publish or another hypothesis-independent check whatever is chosen for loops. Compare on corridor1 and decide with the user.
 **Notes**: Loop closing stays opt-in; flipping its default needs the user's explicit approval (DEC-2026-10-10-1). Re-run ThreadSanitizer after any loop-closing change. The false-loop diagnosis file cited in TODO is not in the working tree.
 
@@ -228,7 +265,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 (decimal 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. API Ownership and Lifetime Contracts | 23/23 | Complete    | 2026-10-27 |
-| 2. Loop-Closing False-Positive Rejection | 0/TBD | Not started | - |
+| 2. Loop-Closing False-Positive Rejection | 0/12 | Planned | - |
 | 3. Multi-Map and Global BA Hardening | 0/TBD | Not started | - |
 | 4. Feature Front-End and Geometry Robustness | 0/TBD | Not started | - |
 | 5. Consumer Runtime and Platform Readiness | 0/TBD | Not started | - |
