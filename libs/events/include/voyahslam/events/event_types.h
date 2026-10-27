@@ -13,6 +13,7 @@ enum class EventType : uint8_t {
     FrameTracked,
     InitializationMeasurement,
     GlobalBAFinished,
+    LoopRejected,    // the Mapper dropped a correction (loop_rejected.h)
     TrackingLost,  // keep last: consumers size per-type tables by it
 };
 

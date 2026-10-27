@@ -54,6 +54,15 @@ TEST(SceneStateTest, CountsNewEventTypes) {
     EXPECT_EQ(scene.applied_count(EventType::InitializationMeasurement), 1u);
 }
 
+TEST(SceneStateTest, CountsLoopRejected) {
+    TOrbScene scene;
+    ApplyOne<events::LoopRejected>(scene);
+
+    EXPECT_EQ(scene.applied_count(EventType::LoopRejected), 1u);
+    EXPECT_EQ(scene.total_applied(), 1u);
+    EXPECT_TRUE(scene.map_ids().empty());
+}
+
 using TOrbInit = events::InitializationMeasurement<features::OrbFeatureExtractor>;
 
 geometry::RigidTransformation MakePose(double angle, double tx, double ty, double tz) {

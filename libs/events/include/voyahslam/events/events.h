@@ -8,6 +8,8 @@
 #include <voyahslam/events/global_ba_finished.h>
 #include <voyahslam/events/initialization_measurement.h>
 #include <voyahslam/events/loop_detected.h>
+#include <voyahslam/events/loop_kind.h>
+#include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/map_transaction.h>
 #include <voyahslam/events/tracking_lost.h>
 
