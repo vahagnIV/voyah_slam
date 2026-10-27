@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Runs one full_slam example app on TUM-VI corridor1 N times, strictly one at a
+# time, and scores every trajectory with tools/ate.py.
+#
+# Usage: tools/corridor1_runs.sh <mono|stereo> <label> <count> [app flags...]
+#
+#   mono   monocular_full_slam, scored with `--align sim3`
+#   stereo binocular_full_slam, scored with `--align se3`
+#   label  names the output directory (letters, digits, '.', '_', '-')
+#   count  number of runs (>= 1)
+#   app flags are passed to the app after the fixed ones (--rate=0,
+#   --vocabulary, --trajectory_out), e.g. --loop_closing or --max-frames=300.
+#
+# Environment (defaults in brackets):
+#   VOYAHSLAM_CORRIDOR1    dataset root [$HOME/Downloads/dataset-corridor1_1024_16]
+#   VOYAHSLAM_ORBVOC_BIN   binary vocabulary [$HOME/data/vocabulary/ORBvoc.bin]
+#   VOYAHSLAM_RELEASE_DIR  Release build tree [build/build/Release, from the repository root]
+#   VOYAHSLAM_RUNS         output root [$HOME/data/voyahslam-runs/phase2]
+#
+# Output, under $VOYAHSLAM_RUNS/<label>/:
+#   run<N>/cmd.txt         command line, git revision, tracked-file status, date
+#   run<N>/app.log         the app's stdout and stderr
+#   run<N>/trajectory.txt  the app's trajectory
+#   run<N>/time.txt        /usr/bin/time -v
+#   run<N>/ate.txt         tools/ate.py output
+#   summary.tsv            one row per run (the header is written once):
+#     label run exit wall_s max_rss_kb ate_rmse_m matched total maps
+#     loops_corrected loops_rejected merges
+#
+# Runs are timing-sensitive: never start a build, a test or another app while
+# this runs. The tool refuses to start while any monocular_full_slam or
+# binocular_full_slam process exists (exit status 2). Exit status: 0 when every
+# app exited with 0, 1 when one did not, 2 on a usage error or a busy machine.
+#
+# Needs bash, coreutils, procps, python3 and /usr/bin/time; nothing else.
+
+set -euo pipefail
+
+usage() {
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+[ "$#" -ge 3 ] || usage
+mode=$1
+label=$2
+count=$3
+shift 3
+
+case "$mode" in
+    mono) app=monocular_full_slam align=sim3 ;;
+    stereo) app=binocular_full_slam align=se3 ;;
+    *) echo "unknown mode '$mode' (mono or stereo)" >&2; usage ;;
+esac
+if ! [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$label" = "." ] || [ "$label" = ".." ]; then
+    echo "bad label '$label' (letters, digits, '.', '_', '-')" >&2
+    exit 2
+fi
+if ! [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+    echo "bad count '$count' (a positive integer)" >&2
+    exit 2
+fi
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+dataset=${VOYAHSLAM_CORRIDOR1:-$HOME/Downloads/dataset-corridor1_1024_16}
+vocabulary=${VOYAHSLAM_ORBVOC_BIN:-$HOME/data/vocabulary/ORBvoc.bin}
+release=${VOYAHSLAM_RELEASE_DIR:-build/build/Release}
+case "$release" in /*) ;; *) release=$repo/$release ;; esac
+runs_root=${VOYAHSLAM_RUNS:-$HOME/data/voyahslam-runs/phase2}
+binary=$release/examples/full_slam/$app
+mocap=$dataset/mav0/mocap0/data.csv
+
+[ -x "$binary" ] || { echo "no $binary (build the Release apps first)" >&2; exit 2; }
+[ -f "$mocap" ] || { echo "no $mocap" >&2; exit 2; }
+[ -f "$vocabulary" ] || { echo "no $vocabulary" >&2; exit 2; }
+[ -x /usr/bin/time ] || { echo "no /usr/bin/time" >&2; exit 2; }
+
+out_dir=$runs_root/$label
+summary=$out_dir/summary.tsv
+mkdir -p "$out_dir"
+if [ ! -s "$summary" ]; then
+    printf '%s\n' "label	run	exit	wall_s	max_rss_kb	ate_rmse_m	matched	total	maps	loops_corrected	loops_rejected	merges" >"$summary"
+fi
+
+# The comm name is cut at 15 characters: "monocular_full_", "binocular_full_".
+# Matching the name (not the command line) keeps this check from finding the
+# shell that started this tool.
+busy_check() {
+    if pgrep -x '(monocular|binocular)_full_' >/dev/null; then
+        echo "another monocular_full_slam / binocular_full_slam is running; runs must not overlap" >&2
+        exit 2
+    fi
+}
+
+count_matches() { # pattern file
+    grep -c -- "$1" "$2" || true
+}
+
+any_failed=0
+for ((i = 1; i <= count; i++)); do
+    busy_check
+    run_dir=$out_dir/run$i
+    mkdir -p "$run_dir"
+    cmd=("$binary" "$dataset" --rate=0 --vocabulary "$vocabulary" --trajectory_out "$run_dir/trajectory.txt" "$@")
+    {
+        printf '%q ' /usr/bin/time -v -o "$run_dir/time.txt" "${cmd[@]}"
+        printf '\n'
+        echo "git revision: $(git -C "$repo" rev-parse HEAD)"
+        echo "git status (tracked files):"
+        git -C "$repo" status --short --untracked-files=no
+        echo "date: $(date -Is)"
+    } >"$run_dir/cmd.txt"
+
+    echo "[$label run$i/$count] $app $*" >&2
+    status=0
+    /usr/bin/time -v -o "$run_dir/time.txt" "${cmd[@]}" >"$run_dir/app.log" 2>&1 || status=$?
+
+    ate_rmse=n/a matched=n/a total=n/a
+    if python3 "$repo/tools/ate.py" "$run_dir/trajectory.txt" "$mocap" --align "$align" >"$run_dir/ate.txt" 2>&1; then
+        ate_rmse=$(sed -n 's/^ATE RMSE: \([0-9.]*\) m.*/\1/p' "$run_dir/ate.txt")
+    fi
+    # The pose counts are printed before the alignment, so they exist even when the fit failed.
+    pairs=$(sed -n 's/^matched poses: \([0-9]*\) of \([0-9]*\)$/\1 \2/p' "$run_dir/ate.txt" 2>/dev/null || true)
+    [ -n "$pairs" ] && { matched=${pairs% *}; total=${pairs#* *}; }
+    [ -n "$ate_rmse" ] || ate_rmse=n/a
+
+    wall_s=n/a max_rss=n/a
+    if [ -f "$run_dir/time.txt" ]; then
+        elapsed=$(sed -n 's/.*Elapsed (wall clock) time (h:mm:ss or m:ss): //p' "$run_dir/time.txt")
+        [ -z "$elapsed" ] || wall_s=$(awk -F: '{s = 0; for (k = 1; k <= NF; k++) s = s * 60 + $k; printf "%.2f", s}' <<<"$elapsed")
+        max_rss=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$run_dir/time.txt")
+        [ -n "$max_rss" ] || max_rss=n/a
+    fi
+
+    maps=$( (grep '^atlas:' "$run_dir/app.log" || true) | tail -n 1 | (grep -o ' map [0-9]* (' || true) | wc -l)
+    corrected=$(count_matches 'Loop corrected:' "$run_dir/app.log")
+    rejected=$(count_matches 'Loop rejected:' "$run_dir/app.log")
+    merged=$(count_matches 'merged into map' "$run_dir/app.log")
+
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$label" "$i" "$status" "$wall_s" "$max_rss" "$ate_rmse" "$matched" "$total" "$maps" \
+        "$corrected" "$rejected" "$merged" >>"$summary"
+    [ "$status" -eq 0 ] || any_failed=1
+done
+
+echo "summary ($summary):"
+cat "$summary"
+[ "$any_failed" -eq 0 ] || { echo "at least one app exited with a non-zero status" >&2; exit 1; }
