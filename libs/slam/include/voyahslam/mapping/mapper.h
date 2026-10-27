@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -20,6 +21,7 @@
 #include <voyahslam/events/global_ba_finished.h>
 #include <voyahslam/events/initialization_measurement.h>
 #include <voyahslam/events/loop_detected.h>
+#include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/map_transaction.h>
 #include <voyahslam/events/tracking_lost.h>
 #include <voyahslam/events/worker_thread.h>
@@ -59,6 +61,15 @@ struct LoopCorrectionOptions {
     // match Frame is kept regardless).
     size_t min_essential_weight = 100;
     int essential_iterations = 20;  // Levenberg-Marquardt iterations
+    // Verify before publish (LOOP-03, user decision 2026-10-27). A correction
+    // is built on a copy of the map; the share of observations of the query
+    // and match windows that fail the local BA's chi-square test after the
+    // essential graph (raw pixels, 5.991 mono / 7.815 stereo, or a depth <= 0)
+    // is measured. A correction above this share (a share equal to it is
+    // accepted) is dropped and announced as events::LoopRejected; so is one that
+    // cannot be evaluated. 1.0 accepts every evaluated correction, until the
+    // corridor1 dry run sets the value (plan 02-10). Fraction in [0, 1].
+    double max_outlier_share = 1.0;
 };
 
 // The Atlas (map-merging spec sections 1, 5). Values from ORB-SLAM3.
@@ -252,6 +263,11 @@ public:
     }
     // Merges applied (map merging).
     [[nodiscard]] size_t num_merges() const { return num_merges_.load(std::memory_order_acquire); }
+    // Corrections dropped by the verification (events::LoopRejected published),
+    // in total. Any thread.
+    [[nodiscard]] size_t num_corrections_rejected() const {
+        return num_corrections_rejected_.load(std::memory_order_acquire);
+    }
 
 private:
     friend struct MapperTestAccess;
@@ -354,6 +370,45 @@ private:
         return active_state_ != nullptr ? *active_state_ : kEmptyMap;
     }
     inline static const MapState kEmptyMap;
+
+    // A correction's scratch map (loop closing, LOOP-03 verify before publish):
+    // a copy of the active MapState that Active() is redirected to, so every
+    // step of the correction (which writes the map in place) edits the copy.
+    // Commit() moves the copy into the live map; leaving the scope without it
+    // drops the copy and the live map is exactly as it was. Mapper thread only.
+    class WorkingCopy {
+    public:
+        explicit WorkingCopy(Mapper& mapper)
+            : mapper_(mapper), live_(mapper.active_state_) {
+            assert(live_ != nullptr);
+            const auto start = std::chrono::steady_clock::now();
+            copy_ = *live_;
+            copy_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            mapper_.active_state_ = &copy_;
+        }
+        ~WorkingCopy() {
+            if (!done_) mapper_.active_state_ = live_;
+        }
+        WorkingCopy(const WorkingCopy&) = delete;
+        WorkingCopy& operator=(const WorkingCopy&) = delete;
+
+        // The copy becomes the live map; Active() is the live map again.
+        void Commit() {
+            assert(!done_);
+            *live_ = std::move(copy_);
+            mapper_.active_state_ = live_;
+            done_ = true;
+        }
+        // Milliseconds the copy took.
+        [[nodiscard]] double copy_ms() const { return copy_ms_; }
+
+    private:
+        Mapper& mapper_;
+        MapState* live_;
+        MapState copy_;
+        double copy_ms_ = 0.0;
+        bool done_ = false;
+    };
 
     // Marks in superseded_ each FrameTracked of batch_ that is followed in the
     // batch by a FrameTracked or a final TrackingLost of the same map.
@@ -606,6 +661,24 @@ private:
     // never detects such a candidate), or a loop edge links the query's window
     // to the match's.
     [[nodiscard]] bool IsClosedLoop(map::FrameId query, map::FrameId match) const;
+    // What the verification measures over a set of Frames: their observations
+    // run through the local BA's chi-square test with every Frame fixed.
+    struct CorrectionCheck {
+        double outlier_share = 0.0;
+        size_t num_observations = 0;
+        size_t num_outliers = 0;
+        bool evaluated = false;  // false: no observation, or BundleAdjust failed
+    };
+    // The share of outlier observations of `frames` in the active map: an
+    // evaluate-only BundleAdjust (no iteration) of the Frames at their poses, all
+    // fixed, their alive points and only their observations; outlier =
+    // BaResult::inlier false.
+    [[nodiscard]] CorrectionCheck MeasureOutliers(const std::vector<map::FrameId>& frames) const;
+    // Publishes a LoopRejected for a dropped loop correction (map_id = the query
+    // map) and counts it.
+    void PublishRejection(const events::LoopDetected& event, events::LoopRejectionReason reason,
+                          const CorrectionCheck& after, const CorrectionCheck& before, double query_timestamp,
+                          double match_timestamp);
     // Steps 2-3 (CorrectLoop), the start of every correction: resets the
     // transaction scratch state (ResetTransactionScratch) that FuseLoopPoints
     // and FinishCorrection build on, so the steps must run in order on one
@@ -742,6 +815,7 @@ private:
     std::atomic<size_t> num_global_ba_merges_{0};
     std::atomic<size_t> num_global_ba_rejected_{0};
     std::atomic<size_t> num_merges_{0};
+    std::atomic<size_t> num_corrections_rejected_{0};
 
     std::atomic<MapperState> state_{MapperState::Initializing};  // Mapping iff a map is active
     // The map last made active (0 before the first): the active one while

@@ -62,10 +62,28 @@ struct PublishedFrame {
     std::optional<map::FrameId> parent;
 };
 
-// One published MapTransaction.
+// One published LoopRejected: every field of the event.
+struct Rejection {
+    map::MapId query_map_id{0};
+    map::MapId match_map_id{0};
+    map::FrameId query_frame{};
+    map::FrameId match_frame{};
+    double query_timestamp = 0.0;
+    double match_timestamp = 0.0;
+    events::LoopKind kind = events::LoopKind::Loop;
+    events::LoopRejectionReason reason = events::LoopRejectionReason::OutlierShare;
+    double outlier_share = 0.0;
+    double outlier_share_before = 0.0;
+    double max_outlier_share = 0.0;
+    uint32_t num_observations = 0;
+    bool evaluated = false;
+};
+
+// One published MapTransaction (or, if `rejection` is set, LoopRejected).
 struct Published {
     events::EventType type;
     map::MapId map_id;
+    std::optional<Rejection> rejection;
     bool new_map = false;
     std::optional<map::FrameId> start_frame;
     std::vector<PublishedFrame> frames;
@@ -155,6 +173,16 @@ protected:
                 EXPECT_TRUE(atlas_.map(id)->CheckConsistency()) << "map " << id.value;
             }
             Published p{event->type, event->map_id};
+            if (event->type == events::EventType::LoopRejected) {
+                const auto& rejected = static_cast<const events::LoopRejected&>(*event);
+                p.rejection = Rejection{rejected.query_map_id,       rejected.match_map_id,
+                                        rejected.query_frame,        rejected.match_frame,
+                                        rejected.query_timestamp,    rejected.match_timestamp,
+                                        rejected.kind,               rejected.reason,
+                                        rejected.outlier_share,      rejected.outlier_share_before,
+                                        rejected.max_outlier_share,  rejected.num_observations,
+                                        rejected.evaluated};
+            }
             if (event->type == events::EventType::MapTransaction) {
                 const auto* transaction = static_cast<const TTransaction*>(event.get());
                 p.new_map = transaction->new_map;
@@ -3513,6 +3541,85 @@ protected:
     MapperLoopCullingTest()
         : MapperLoopTest(SceneOptions(/*cull_frames=*/true)) {}
 };
+
+// Verify before publish (LOOP-03, D-06, D-08): the correction is built on a
+// copy of the map; a bar of 0 drops it as soon as one observation of the
+// verified windows is an outlier.
+class MapperLoopRejectTest : public MapperLoopTest {
+protected:
+    explicit MapperLoopRejectTest(double max_outlier_share = 0.0)
+        : MapperLoopTest(RejectOptions(max_outlier_share)) {}
+
+    static MapperOptions RejectOptions(double max_outlier_share) {
+        MapperOptions options = SceneOptions(/*cull_frames=*/false);
+        options.loop.max_outlier_share = max_outlier_share;
+        return options;
+    }
+};
+
+TEST_F(MapperLoopRejectTest, RejectedCorrectionLeavesMapUnchanged) {
+    BuildScene();
+    const map::MapId map{1};
+    const MapperTestAccess::MapDigest digest_before = MapperTestAccess::Digest(mapper_, map);
+    const uint64_t built_before = mapper_.num_transactions_built();
+    const uint32_t epoch_before = replica().map_epoch();
+    const size_t points_before = mapper_.num_map_points();
+    ASSERT_FALSE(digest_before.frames.empty());
+    ASSERT_FALSE(digest_before.points.empty());
+
+    PublishSceneLoop();
+    Drain();
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);  // no MapTransaction: only the rejection
+    const Published& rejected = published[0];
+    EXPECT_EQ(rejected.type, events::EventType::LoopRejected);
+    EXPECT_EQ(rejected.map_id, map);
+    ASSERT_TRUE(rejected.rejection.has_value());
+    const Rejection& r = *rejected.rejection;
+    EXPECT_EQ(r.kind, events::LoopKind::Loop);
+    EXPECT_EQ(r.reason, events::LoopRejectionReason::OutlierShare);
+    EXPECT_EQ(r.query_map_id, map);
+    EXPECT_EQ(r.match_map_id, map);
+    EXPECT_EQ(r.query_frame, Query().id);
+    EXPECT_EQ(r.match_frame, Match().id);
+    EXPECT_DOUBLE_EQ(r.query_timestamp, 0.05 * static_cast<double>(frames_.size() - 1));
+    EXPECT_DOUBLE_EQ(r.match_timestamp, 0.05 * static_cast<double>(kLoopMatch));
+    EXPECT_TRUE(std::isfinite(r.outlier_share));
+    EXPECT_GT(r.outlier_share, 0.0);
+    EXPECT_TRUE(std::isfinite(r.outlier_share_before));
+    EXPECT_DOUBLE_EQ(r.max_outlier_share, 0.0);
+    EXPECT_GT(r.num_observations, 0u);
+    EXPECT_TRUE(r.evaluated);
+    RecordProperty("share_after_before",
+                   std::to_string(r.outlier_share) + " (before " + std::to_string(r.outlier_share_before) + ") of " +
+                       std::to_string(r.num_observations));
+
+    // The live map is bit-for-bit what it was, nothing was published to the replica.
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map) == digest_before);
+    EXPECT_EQ(mapper_.num_transactions_built(), built_before);
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 1u);
+    EXPECT_EQ(mapper_.num_map_points(), points_before);
+    EXPECT_EQ(replica().map_epoch(), epoch_before);
+    ExpectReplicaConsistent();
+
+    // The map still works at epoch 0: a later Frame carries it.
+    std::vector<Eigen::Index> scene_of_feature;
+    auto event = std::make_shared<TFrameTracked>();
+    event->map_id = map;
+    event->timestamp = 10.0;
+    event->pose = replica().keyframe(Query().id)->T_cw;
+    event->measurement = test::Share(View(Query().T_true, 10.0, scene_of_feature));
+    event->reference_frame_id = Query().id;
+    event->num_inliers = 20;
+    event->map_epoch = 0;
+    tracker_.Notify(std::move(event));
+    Drain();
+    const std::vector<Published> created = TakeCaptured();
+    ASSERT_EQ(created.size(), 2u);
+    EXPECT_EQ(created[0].map_epoch, 0u);
+    EXPECT_EQ(created[1].map_epoch, 0u);
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 1u);
+}
 
 TEST_F(MapperLoopTest, CorrectsWindowPointsAndGraph) {
     BuildScene();

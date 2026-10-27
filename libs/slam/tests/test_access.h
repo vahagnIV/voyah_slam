@@ -79,6 +79,53 @@ struct MapperTestAccess {
         out_mapper.num_map_points_.store(out_mapper.Active().map_points.size(), std::memory_order_release);
         out_mapper.observable_.Notify(std::move(event));
     }
+    // Everything a loop correction can touch in map `map`, for an exact
+    // before / after comparison (the live map of a rejected correction must not
+    // change by a bit).
+    struct MapDigest {
+        struct FrameDigest {
+            map::FrameId id;
+            geometry::RigidTransformation pose;
+            std::optional<map::FrameId> parent;
+            std::set<map::FrameId> loop_edges;
+            [[nodiscard]] bool operator==(const FrameDigest& other) const {
+                return id == other.id && pose.rotation() == other.pose.rotation() &&
+                       pose.translation() == other.pose.translation() && parent == other.parent &&
+                       loop_edges == other.loop_edges;
+            }
+        };
+        struct PointDigest {
+            map::MapPointId id;
+            geometry::TPoint3DF position;
+            size_t num_observations = 0;
+            [[nodiscard]] bool operator==(const PointDigest& other) const {
+                return id == other.id && position == other.position && num_observations == other.num_observations;
+            }
+        };
+        uint32_t map_epoch = 0;
+        std::vector<FrameDigest> frames;  // alive Frames, by slot
+        std::vector<PointDigest> points;  // alive points, by id
+        size_t num_observations = 0;
+        [[nodiscard]] bool operator==(const MapDigest&) const = default;
+    };
+    template <typename TFeatureExtractor>
+    static MapDigest Digest(const Mapper<TFeatureExtractor>& mapper, map::MapId map) {
+        const auto& state = mapper.maps_.at(map);
+        MapDigest digest;
+        digest.map_epoch = state.map_epoch;
+        for (const auto& record : state.keyframes) {
+            if (!record) continue;
+            digest.frames.push_back({record->frame.id(), record->frame.pose(), record->parent, record->loop_edges});
+        }
+        for (uint32_t p = 0; p < state.map_points.num_ids(); ++p) {
+            const map::MapPointId point{p};
+            if (!state.map_points.IsValid(point)) continue;
+            const size_t count = state.covisibility.NumObservations(point);
+            digest.points.push_back({point, state.map_points.Position(point), count});
+            digest.num_observations += count;
+        }
+        return digest;
+    }
     // Map merging step 1: the window of `frame` in map `map` (it must be live).
     template <typename TFeatureExtractor>
     static std::vector<map::FrameId> MergeWindowOf(const Mapper<TFeatureExtractor>& mapper, map::MapId map,
