@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
 status: executing
-stopped_at: Phase 2 context gathered
-last_updated: "2026-10-27T21:04:38.604Z"
-last_activity: 2026-10-27
-last_activity_desc: Phase 01 complete, transitioned to Phase 2
-state_head: a19769e45efe417556140950a3202613bd9892bc
+stopped_at: Completed 02-01-PLAN.md
+last_updated: "2026-10-27T23:16:06.530Z"
+last_activity: 2026-10-28
+last_activity_desc: Phase 02 execution started
+state_head: 061b7d659314590ed845d9f09a835fd8fcdd5b1d
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 23
+  completed_plans: 24
   percent: 14
 ---
 
@@ -23,14 +23,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-10-12)
 
 **Core value:** ORB-SLAM3-class accuracy on real sequences (TUM-VI corridor, mono and stereo) delivered through a lock-free, replica-per-thread, event-only architecture.
-**Current focus:** Phase 01 — API Ownership and Lifetime Contracts
+**Current focus:** Phase 02 — Loop-Closing False-Positive Rejection
 
 ## Current Position
 
-Phase: 02 (Loop-Closing False-Positive Rejection) — READY TO EXECUTE
-Plan: Not started
+Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
+Plan: 2 of 13
 Status: Ready to execute
-Last activity: 2026-10-27 — Phase 01 complete, transitioned to Phase 2
+Last activity: 2026-10-28 — Phase 02 execution started
 
 Progress: [█░░░░░░░░░] 14%
 
@@ -79,6 +79,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 01 P21 | 35 min | 3 tasks | 25 files |
 | Phase 01 P22 | 13 min | 3 tasks | 14 files |
 | Phase 01 P23 | gates + merge | 3 tasks | 0 files |
+| Phase 02 P01 | 2h | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -88,7 +89,7 @@ Locked decisions are in PROJECT.md `<decisions>`; the full set is `docs/DESIGN.m
 Recent decisions affecting current work:
 
 - [2026-10-10]: Loop closing is opt-in and off by default (user decision); do not flip without explicit approval.
-- [2026-10-11]: Drift-consistency check for loops requested by the user; whether it replaces or complements a drift-bound gate, and whether verify-before-publish is added, is OPEN.
+- [2026-10-27]: Both look-alike mechanisms are built (LOOP-04 drift check, LOOP-03 verify-before-publish); LOOP-04 replaces LOOP-02 (Out of Scope). Decided in `/gsd-discuss-phase 2` (D-01, D-02, D-05).
 - [2026-10-12]: Object pools grow on overflow (0.3.0); `MapTransaction` must never be dropped.
 - [2026-10-12]: The voyah_jni ownership audit is Phase 1 (user decision); loop-closing look-alike rejection moved to Phase 2, later phases renumbered.
 - [Roadmap]: Step 6 split: look-alike rejection is Phase 2, remaining TUM-VI tuning is Phase 7 (last).
@@ -124,6 +125,8 @@ Recent decisions affecting current work:
 - [Phase 01]: 01-22: argument-value errors throw std::invalid_argument / std::out_of_range / std::length_error in every build; UsageError stays for call sequences; Image per-pixel accessors stay unchecked
 - [Phase 01]: 01-22: OrbFeatureExtractor rejects any pyramid level below 66 px (235 px with defaults) and invalid configurations with std::invalid_argument via shared ImagePyramid::LevelSize; package version 0.9.2, SOVERSION 0.9
 - [Phase 01]: Plan 01-23: 0.9.2 merged to master as a975ee7 on the user's literal 'merge and push'; branch fix/phase1-gaps kept
+- [Phase 02]: 02-01: D-15 bar measured on 0.9.2: mono Sim3 0.5845 m, stereo SE3 0.1336 m (worst of 3 baseline runs per mode); reference trajectory baseline_stereo/run1 — Mono varies 0.369-0.5845 m across identical runs, stereo 0.076-0.134 m; the 2026-10-10 numbers lie inside the ranges
+- [Phase 02]: 02-01: both look-alike mechanisms built (LOOP-04 drift check, LOOP-03 verify-before-publish); LOOP-02 Out of Scope (D-01, D-02, D-05, user decision 2026-10-27) — LOOP-04 covers LOOP-02's bound and rotation; merges need verify-before-publish anyway
 
 ### Pending Todos
 
@@ -131,7 +134,6 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 
 ### Blockers/Concerns
 
-- [Phase 2] OPEN DECISION: drift-bound vs verify-before-publish vs both for loops (LOOP-02/03/04). Decide with the user in `/gsd-discuss-phase 2`. Merges need verify-before-publish regardless (no shared world).
 - [Phase 2] Merge integration margins are thin (map 1 holds 10-11 Frames vs keep threshold 10; stereo ratio 1.33-1.40 vs bar 1.5).
 - [Phase 2] The false-loop diagnosis file cited in TODO (`.superpowers/sdd/2026-10-09-loop-closing/false-loop-diagnosis.md`) is git-excluded and absent from the working tree.
 - [Phase 6] LATE-01 contradicts the locked "no late joining" decision (DEC-2026-10-10-8) and needs explicit user approval.
@@ -151,6 +153,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-27T13:49:56.748Z
-Stopped at: Phase 2 context gathered
-Resume file: .planning/phases/02-loop-closing-false-positive-rejection/02-CONTEXT.md
+Last session: 2026-10-27T23:16:06.482Z
+Stopped at: Completed 02-01-PLAN.md
+Resume file: None
