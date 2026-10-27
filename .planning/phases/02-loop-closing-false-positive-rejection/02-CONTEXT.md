@@ -63,6 +63,13 @@ Not in this phase:
 - Bump the package version for the API addition (D-07, D-17) and tell the voyah_jni side.
 - Nothing is merged without the user's literal "merge and push".
 
+### Decisions added at plan time (2026-10-27, after research)
+- **D-18:** Accepted corrections report their outlier share in the existing "Loop corrected" / "merged" info log lines. `LoopRejected` (D-07) stays a rejection-only event; no verdict event for accepted attempts.
+- **D-19:** Version **0.10.0** with a SOVERSION bump. The new event type, enum value and option fields change ABI, so this uses the reserved minor rather than a patch.
+- **D-20:** Verify-before-publish **fails closed**. If the BA evaluation fails, or the windows have fewer observations than a minimum (an option measured in the dry run), the correction is rejected and logged.
+- **D-21:** Per-candidate LoopCloser records (D-17) leave the thread as **one opt-in plain-data event per query** carrying the records. It is published only when a `LoopCloserOptions` flag is set, and is off by default.
+- **D-06 note (research finding):** the Mapper has no droppable scratch state today; `CorrectWindow` / `FuseLoopPoints` / `OptimizeGraph` write the live `MapState`, and merges move the absorbed map. D-06's intent (verify before publish, drop on failure, nothing committed, no rollback transaction) is met by working on a copy of the MapState(s) and swapping on accept. Time the copy on a full corridor1 map first; an undo journal is the fallback.
+
 ### Claude's Discretion
 - The exact names and fields of the rejection event and the candidate record.
 - How the LoopCloser remembers rejected regions (by Frame pair or by window), and for how long.
