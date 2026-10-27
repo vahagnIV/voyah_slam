@@ -3621,6 +3621,43 @@ TEST_F(MapperLoopRejectTest, RejectedCorrectionLeavesMapUnchanged) {
     EXPECT_EQ(mapper_.num_corrections_rejected(), 1u);
 }
 
+TEST_F(MapperLoopRejectTest, DisplacedCorrectionHasHigherOutlierShare) {
+    BuildScene();
+    const map::MapId map{1};
+    const MapperTestAccess::MapDigest digest_before = MapperTestAccess::Digest(mapper_, map);
+    // The outlier share of the attempt of the scene loop with similarity `S`
+    // (the bar of 0 drops it, so the map is the same for the next attempt).
+    const auto share_of = [&](const geometry::Sim3& S) {
+        PublishLoop(Query().id, Match().id, S, MatchedPoints());
+        Drain();
+        const std::vector<Published> published = TakeCaptured();
+        EXPECT_EQ(published.size(), 1u);
+        if (published.size() != 1 || !published[0].rejection) return std::numeric_limits<double>::quiet_NaN();
+        EXPECT_TRUE(published[0].rejection->evaluated);
+        return published[0].rejection->outlier_share;
+    };
+    const double true_share = share_of(TrueS());
+    ASSERT_TRUE(std::isfinite(true_share));
+    // Displaced d metres along the query camera's x axis, the same pairs; the
+    // smallest d of the list that separates the shares.
+    double bad_share = std::numeric_limits<double>::quiet_NaN();
+    double displacement = 0.0;
+    for (const double d : {3.0, 10.0}) {
+        displacement = d;
+        bad_share = share_of(geometry::Compose(geometry::Sim3{1.0, geometry::TMatrix33F::Identity(),
+                                                              geometry::TVector3DF(d, 0.0, 0.0)},
+                                               TrueS()));
+        ASSERT_TRUE(std::isfinite(bad_share));
+        if (bad_share >= 2.0 * true_share) break;
+    }
+    RecordProperty("true_share", std::to_string(true_share));
+    RecordProperty("displaced_share", std::to_string(bad_share));
+    RecordProperty("displacement_m", std::to_string(displacement));
+    EXPECT_GE(bad_share, 2.0 * true_share);
+    // Every attempt was dropped: the map never changed.
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map) == digest_before);
+}
+
 TEST_F(MapperLoopTest, CorrectsWindowPointsAndGraph) {
     BuildScene();
     ASSERT_EQ(frames_.size(), 3 * kLoopSideFrames);
