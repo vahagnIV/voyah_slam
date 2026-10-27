@@ -65,31 +65,32 @@ Task IDs are filled in by the planner; the requirement → test mapping is fixed
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
-### Planner mapping (plans 02-01..02-12)
+### Planner mapping (plans 02-01..02-13)
 
 The plans name the tests concretely; where a draft filter above differs, the plan's name is the one built:
 
 | Row | Plan / task | Tests as planned |
 |-----|-------------|------------------|
-| LOOP-04 residual formula | 02-05 T1 | `LoopCloserDriftTest.ResidualOfKnownDrift`, `IdentityResidualIsZero` |
-| LOOP-04 look-alike at every site | 02-05 T1-T2 | `LoopCloserTest.DisplacedLookAlikeRejectedByDrift` (new scene `Revisit::Displaced`), `ConfirmationsAreDriftGated`, `RefinementRejectedByDrift` |
-| LOOP-04 opposite-facing anchor | 02-05 T2 | `LoopCloserTest.OppositeFacingRegionRejectedByDrift` |
-| LOOP-04 true returns kept, merges not gated | 02-05 T2, 02-09 T1 | existing `LoopCloserTest.*`, `LoopCloserMergeTest.MergeIsNotDriftGated`, `LoopCloserTest.DefaultsRejectDisplacedLookAlike` |
-| LOOP-04 defaults pinned | 02-09 T2 | `LoopCloserOptionsTest.OrbSlam3Defaults` (extended) |
-| LOOP-04 path length | 02-05 T2 | `LoopCloserDriftTest.PathFollowsFrameOrder`, `BoundIsInclusive` |
-| LOOP-03 wrong correction rejected, map unchanged | 02-02 T1-T2 | `MapperLoopRejectTest.RejectedCorrectionLeavesMapUnchanged`, `DisplacedCorrectionHasHigherOutlierShare` |
-| LOOP-03 evaluate-only BA | 02-02 T1 | `BundleAdjustTest.EvaluateOnlyReportsInputChi2` |
-| LOOP-03 LoopCloser consumes rejection | 02-03 T1-T2 | `LoopCloserTest.RejectedRegionIsNotPublishedAgain`, `DryRunRejectionDoesNotSuppress`, `RejectionOfOtherRegionKeepsLoop`, `InvalidRejectionIgnored`, `RejectedRegionMemoryIsBounded` |
-| LOOP-03 event / viewer | 02-02 T2, 02-06 T2 | `EventSystemTest.LoopRejectedTypeTag`, `LoopCandidatesTypeTag`, `SceneStateTest.CountsLoopRejected`, `CountsLoopCandidates` |
-| LOOP-03 fail closed, dry run, guard | 02-04 T2 | `MapperLoopFewObservationsTest.*`, `MapperLoopDryRunTest.*`, `MapperLoopRetryTest.*` |
-| MERGE-01 bad merge rejected | 02-04 T1-T2 | `MapperMergeRejectTest.RejectedMergeKeepsBothMaps`, `MapperMergeDryRunTest.*`, `MapperMergeFewObservationsTest.*`, `LoopCloserMergeTest.RejectedMergeKeepsPendingLoop` |
-| MERGE-01 / D-16 margins | 02-10 | `SlamTest.MonoMergesMaps`, `SlamTest.StereoMergesMaps` (seeds 1..5) |
-| D-17 records | 02-06 | `LoopCloserTest.PublishesCandidateRecordsWhenAsked`, `NoCandidateEventsByDefault`, `RecordsCoverEverySite`, `LookAlikeRecordsNameTheDriftGate`, `RecordsAreDeterministic` |
+| LOOP-04 residual formula | 02-06 T1 | `LoopCloserDriftTest.ResidualOfKnownDrift`, `IdentityResidualIsZero` |
+| LOOP-04 look-alike at every site | 02-06 T1-T2 | `LoopCloserTest.DisplacedLookAlikeRejectedByDrift` (new scene `Revisit::Displaced`), `ConfirmationsAreDriftGated`, `RefinementRejectedByDrift` |
+| LOOP-04 opposite-facing anchor | 02-06 T2 | `LoopCloserTest.OppositeFacingRegionRejectedByDrift` |
+| LOOP-04 true returns kept, merges not gated | 02-06 T2, 02-10 T1 | existing `LoopCloserTest.*`, `LoopCloserMergeTest.MergeIsNotDriftGated`, `LoopCloserTest.DefaultsRejectDisplacedLookAlike` |
+| LOOP-04 defaults pinned | 02-10 T2 | `LoopCloserOptionsTest.OrbSlam3Defaults` (extended) |
+| LOOP-04 path length | 02-06 T2 | `LoopCloserDriftTest.PathFollowsFrameOrder`, `BoundIsInclusive` |
+| LOOP-03 wrong correction rejected, map unchanged | 02-03 T1-T2 | `MapperLoopRejectTest.RejectedCorrectionLeavesMapUnchanged`, `DisplacedCorrectionHasHigherOutlierShare` |
+| LOOP-03 evaluate-only BA | 02-03 T1 | `BundleAdjustTest.EvaluateOnlyReportsInputChi2` |
+| LOOP-03 LoopCloser consumes rejection | 02-04 T1-T2 | `LoopCloserTest.RejectedRegionIsNotPublishedAgain`, `DryRunRejectionDoesNotSuppress`, `RejectionOfOtherRegionKeepsLoop`, `InvalidRejectionIgnored`, `RejectedRegionMemoryIsBounded` |
+| LOOP-03 event / viewer | 02-02 T1, 02-07 T2 | `EventSystemTest.LoopRejectedTypeTag`, `LoopCandidatesTypeTag`, `SceneStateTest.CountsLoopRejected`, `CountsLoopCandidates` |
+| LOOP-03 fail closed, dry run, guard | 02-05 T2 | `MapperLoopFewObservationsTest.*`, `MapperLoopDryRunTest.*`, `MapperLoopRetryTest.*` |
+| MERGE-01 bad merge rejected | 02-05 T1-T2 | `MapperMergeRejectTest.RejectedMergeKeepsBothMaps`, `MapperMergeDryRunTest.*`, `MapperMergeFewObservationsTest.*`, `LoopCloserMergeTest.RejectedMergeKeepsPendingLoop` |
+| MERGE-01 / D-16 margins | 02-11 | `SlamTest.MonoMergesMaps`, `SlamTest.StereoMergesMaps` (seeds 1..5) |
+| D-17 records | 02-07 | `LoopCloserTest.PublishesCandidateRecordsWhenAsked`, `NoCandidateEventsByDefault`, `RecordsCoverEverySite`, `LookAlikeRecordsNameTheDriftGate`, `RecordsAreDeterministic` |
 | Manual M1 | 02-01 T2 | `tools/corridor1_runs.sh` baseline_mono / baseline_stereo |
-| Manual M2 | 02-08 T1 | dryrun_mono, dryrun_stereo, dryrun_merge_mono, dryrun_merge_stereo |
-| Manual M3 / M4 | 02-11 T1-T2 | accept_mono, accept_stereo, merge_mono, merge_stereo |
-| Manual M5 | every code plan's last task, 02-12 T2 | TSan commands in the plans |
-| Manual M6 | 02-12 T2 | three `conan create` |
+| Manual M2 | 02-09 T1 | dryrun_mono, dryrun_stereo, dryrun_merge_mono, dryrun_merge_stereo |
+| Manual M3 / M4 | 02-12 T1-T2 | accept_mono, accept_stereo, merge_mono, merge_stereo |
+| Manual M5 | every code plan's last task (not 02-02: nothing publishes its event yet), 02-13 T2 | TSan commands in the plans |
+| Full suite | every plan's last task (not 02-09: it edits only the diagnosis document and ends in the user's decision checkpoint) | `cmake --build cmake-build-debug/build/Debug --target check_all` |
+| Manual M6 | 02-13 T2 | three `conan create` |
 
 ---
 
