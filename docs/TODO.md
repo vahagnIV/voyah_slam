@@ -1118,6 +1118,25 @@ here.
       `&image.At(0, 0, 0)` of a possibly empty image. Suggested fix: guard empty images, cast
       before streaming, `std::ceil(static_cast<double>(...) / n_cols)` if full coverage is
       intended (re-record the golden digests then).
+- [ ] WR-07 (0.9.2 re-review, 2026-10-27): `OrbFeatureExtractor` accepts more than 255
+      levels (e.g. scale 1.01, 300 levels) although levels are `uint8_t` downstream
+      (`orb_feature_extractor.cpp` level loop, `ScaleFactor(uint8_t)`), so level 256+ wraps
+      silently onto the wrong pyramid level; a huge count escapes as `length_error` /
+      `bad_alloc` instead of `std::invalid_argument`. Suggested fix: reject `levels > 255` in
+      `ValidatedScaleFactor` (argument-error policy, DESIGN §7) and test it.
+- [ ] WR-08 (0.9.2 re-review, 2026-10-27): `Image::operator[]` (`image.h`) builds views
+      through the private constructor and skips `CheckedViewOffset`, contrary to the
+      header's "views are checked in every build" note. The per-pixel-cost reason for
+      leaving `At`/`Set` unchecked does not apply (it already copies a `shared_ptr` per
+      call). Suggested fix: check the index there too, or reword the contract; a binding
+      must validate Java-supplied indices until then.
+- [ ] Re-review info items (2026-10-27, see `01-REVIEW.md` IN-08..IN-12): the
+      `StopFromWorkerThreadWhileAnotherThreadStopsThrows` test ignores its `WaitFor`
+      result; the "rejected image leaves the Workspace as it was" promise is untested and
+      `ImagePyramid::Initialize` is not exception safe; `ImagePyramid::LevelSize` is public
+      and unvalidated; the stale `catch` comment in `GlobalBundleAdjuster::Stop`;
+      `RelocalizationOptions::enabled` was inserted as the first aggregate member (append
+      new option fields instead).
 
 ## Review follow-ups (tracking states, 2026-10-03)
 
