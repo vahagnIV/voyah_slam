@@ -695,7 +695,7 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
       0.341 / 0.500 m; stereo 1.295 / 18.16 m against 0.098 / 0.138 m).
       This is why loop closing is opt-in (2026-10-10).
 
-      Candidate fixes, to compare on corridor1 and decide with the user:
+      Decided 2026-10-27 (Phase 2, D-01): option 3, both. The candidates were:
       1. **A drift-bound gate:** reject a loop whose query and match region
          lie farther apart in the map than the drift could explain since the
          match, for example a bound per metre travelled. It is safe in

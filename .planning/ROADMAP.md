@@ -137,7 +137,7 @@ Plans:
 
 **Goal**: Loop closing and map merging can be enabled on TUM-VI corridor1 without making the result worse, because same-heading look-alike loops and false merges are rejected while true returns are kept.
 **Depends on**: Nothing in code (sequencing: after Phase 1)
-**Requirements**: LOOP-01, LOOP-02, LOOP-03, LOOP-04, MERGE-01
+**Requirements**: LOOP-01, LOOP-03, LOOP-04, MERGE-01 (LOOP-02 is out of scope, D-02)
 **Success Criteria** (what must be TRUE):
   1. On corridor1 (Release, `--vocabulary --loop_closing`, full sequence, mono and stereo, two runs each as in the recorded smoke) the documented same-heading look-alikes (2215-2236 vs 692-807, 3210 to 792, 4666 to 4029, 5017 to 2950) and the opposite-facing 2262 to 1587 loop are not corrected, and the true return to the start room at the end of the run is still corrected.
   2. ATE with loop closing on is no worse than with it off, mono Sim3 0.341 / 0.500 m and stereo SE3 0.098 / 0.138 m (recorded no-loop-closing runs); no map is lost to a false correction.
@@ -185,7 +185,7 @@ Plans:
 
 **Wave 13** *(blocked on Wave 12 completion)*
 - [ ] 02-13-PLAN.md — version 0.10.0 (D-19), release docs and gates (check_all, TSan, apps, conan)
-**Open decision (for `/gsd-discuss-phase 2`, do not pre-empt)**: which mechanism is built for loops. Options recorded in `docs/TODO.md` "TUM-VI tuning": (1) a drift-bound gate (LOOP-02), (2) verify-before-publish: reprojection error after the essential graph or the next local BA's initial cost (LOOP-03; rejected for the first round on 2026-10-09, listed again), (3) both. The user decision of 2026-10-11 asks for a drift-consistency check (LOOP-04: loop Sim3 against the map's own estimate, bounded per metre travelled, plus a mono scale bound); it is close to option 1 but is not stated to replace it. A drift check cannot apply to merges (two maps share no world), so MERGE-01 needs verify-before-publish or another hypothesis-independent check whatever is chosen for loops. Compare on corridor1 and decide with the user.
+**Decided 2026-10-27** (`/gsd-discuss-phase 2`, D-01, D-02): both mechanisms are built, a drift-consistency check in the LoopCloser (LOOP-04) and verify-before-publish in the Mapper (LOOP-03); LOOP-04 replaces LOOP-02 (Out of Scope in `.planning/REQUIREMENTS.md`). A drift check cannot apply to merges (two maps share no world), so MERGE-01 uses verify-before-publish only.
 **Notes**: Loop closing stays opt-in; flipping its default needs the user's explicit approval (DEC-2026-10-10-1). Re-run ThreadSanitizer after any loop-closing change. The false-loop diagnosis file cited in TODO is not in the working tree.
 
 ### Phase 3: Multi-Map and Global BA Hardening

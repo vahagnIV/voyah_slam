@@ -260,6 +260,7 @@ The Phase 1 verification gaps and the review findings CR-01, CR-02, WR-01, WR-06
 
 At the very end. First item: loop-closing look-alike rejection. Same-heading
 corridor look-alikes pass every gate, and correcting them makes corridor1
-worse, so loop closing stays off by default until they are rejected. The
-candidates are a drift-bound gate, verify-before-publish, or both (TODO
-"TUM-VI tuning").
+worse, so loop closing stays off by default until they are rejected.
+Decided 2026-10-27: both, a drift-consistency check in the LoopCloser and
+verify-before-publish in the Mapper (Phase 2 of `.planning/ROADMAP.md`; DESIGN
+decisions log).

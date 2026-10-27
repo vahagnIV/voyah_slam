@@ -2458,6 +2458,55 @@ its order. Global BA is step 4c (see "Global BA"), map merging step 5 (the merge
 - *Next:* look-alike rejection is the first item of roadmap step 6 (TUM-VI
   tuning).
 
+**Baselines re-measured on 0.9.2 (2026-10-28, D-14).** Phase 2 starts from
+fresh no-loop-closing runs, so that a shift in the baseline is never read as
+an effect of the fix. Setup:
+- corridor1 1024, the full sequence of 5990 frames;
+- Release, ORB 1500, `--vocabulary ORBvoc.bin`, `--rate=0`, debug logs,
+  headless, no `--loop_closing`;
+- 3 mono runs, then 3 stereo runs, one at a time with no build or test
+  running, by `tools/corridor1_runs.sh` (outputs under
+  `~/data/voyahslam-runs/phase2/baseline_{mono,stereo}/run<N>`, with the
+  command line and git revision of each run in `cmd.txt`);
+- library code of 0.9.2 (master `de6498d`); the apps were rebuilt from it,
+  and the revision of the runs is `01eeef0` (0.9.2 plus the run tool);
+- ATE by `tools/ate.py` (mono Sim3, stereo SE3), shown as matched poses /
+  poses.
+
+| Run | ATE | Maps | Frames, points | RecentlyLost / Lost | Wall | Peak RSS |
+|---|---|---|---|---|---|---|
+| Mono, 1 | Sim3 **0.5845 m** (917 / 5834) | 1 | 1354, 77 999 | 2 / 0 | 557 s | 885 MB |
+| Mono, 2 | Sim3 0.4080 m (917 / 5833) | 1 | 1562, 94 231 | 2 / 0 | 1952 s (see below) | 965 MB |
+| Mono, 3 | Sim3 0.3692 m (917 / 5837) | 1 | 1595, 97 341 | 2 / 0 | 513 s | 988 MB |
+| Stereo, 1 | SE3 0.1076 m (1038 / 5951) | 1 | 1796, 113 457 | 2 / 0 | 1116 s | 1465 MB |
+| Stereo, 2 | SE3 0.0763 m (1038 / 5951) | 1 | 1776, 113 362 | 2 / 0 | 1082 s | 1462 MB |
+| Stereo, 3 | SE3 **0.1336 m** (1038 / 5949) | 1 | 1838, 117 536 | 2 / 0 | 1091 s | 1495 MB |
+| 2026-10-10, mono 1 / 2 | Sim3 0.341 / 0.500 m (917 / 5831, 918 / 5834) | 1 | 1578, 95 958 / 1632, 99 745 | 2 / 0 | – | – |
+| 2026-10-10, stereo 1 / 2 | SE3 0.098 / 0.138 m (1038 / 5935, 1038 / 5950) | 1 | 1781, 111 831 / 1757, 109 278 | 2 / 0 | – | – |
+
+- **The bar of the acceptance (D-15) is the worst 0.9.2 run of the mode:**
+  mono Sim3 **0.5845 m** (run 1), stereo SE3 **0.1336 m** (run 3). Every
+  loop-closing run of the acceptance (plan 02-12) must be at most that value
+  for its mode, and none may lose a map to a false correction.
+- **The spread is part of the baseline.** Mono varies 0.369–0.5845 m across
+  three identical runs (the runs are timing-dependent, as the 2026-10-10
+  pair 0.341 / 0.500 m already showed); stereo varies 0.076–0.134 m. The
+  2026-10-10 numbers lie inside these ranges, so the new runs do not show a
+  change of the baseline; they show its width.
+- **Mono run 2 was stalled from outside:** 1952 s of wall time against 513 and
+  557 s, at 47 % CPU (the others 182–183 %), with a normal CPU time (926 s
+  user against 938 and 1010 s). Its result is complete and in range, so it
+  stays in the table; its wall time is not a performance figure. Nothing else
+  of ours ran meanwhile.
+- **Losses are the same in all six runs:** two `RecentlyLost` and no `Lost`
+  (Tracker state-change log lines), as in the 2026-10-10 runs. Each run ends
+  in `Tracking` with one map and no merge.
+- **Reference trajectory for the "ref" distances** of later smoke tables:
+  stereo baseline run 1,
+  `~/data/voyahslam-runs/phase2/baseline_stereo/run1/trajectory.txt` (the
+  precedent: distances on a no-loop stereo trajectory). The baseline
+  directories are never overwritten.
+
 | ORB-SLAM3 | Ours |
 |---|---|
 | LoopClosing detects and corrects, pausing LocalMapping | The LoopCloser only detects, on its own replica; the Mapper corrects and does no local mapping meanwhile |
@@ -3588,6 +3637,10 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-10-21 | **`Image` views and `CopyTo` checked in every build (review CR-02; 0.9.2).** `Image(parent, x, y, w, h)` throws `std::out_of_range` when the rectangle is not inside the immediate parent (sums in `size_t`); `CopyTo` throws `std::invalid_argument` when the target's width or height differs, before any copy. `At`, `Set`, `operator[]`, `operator T` and `operator=(float)` stay unchecked. | Caller-supplied rectangles and sizes (the JNI binding) read or wrote outside the buffer in release builds, a heap overflow for a copy into a smaller image. The checks are O(1) per view and per copy; the per-pixel paths live in a header compiled into the `-O0` apps (the R2 lesson), so they get no check. corridor1 40-frame binocular run before and after: 39 FrameTracked, 3 Frames, 777 points both times; the timing difference seen (204 against 251 ms mean extract) was machine load, the old header measured at 289-298 ms in the same later series. `ImageTest.*` is 18 cases, clean under AddressSanitizer. |
 | 2026-10-21 | **Exception policy for argument values (0.9.2).** An invalid argument *value* throws `std::invalid_argument`, `std::out_of_range` or `std::length_error` in every build; `UsageError` stays for invalid call *sequences*; all are `std::logic_error`. See §7 "Argument-error policy". | `UsageError` tells a binding "state it can retry from" (`IllegalStateException`); a value that can never succeed is not that, and the standard types already say so and map to `IndexOutOfBoundsException` / `IllegalArgumentException` without a new class. Follows the 0.9.0 precedent of `std::length_error` for an overflowing `Image`. A binding can still catch `std::logic_error` once. |
 | 2026-10-21 | **Package version 0.9.2** (`conanfile.py`, `project()`; SOVERSION stays 0.9). Patch version by user decision (the next minor is reserved); closes the Phase 1 verification gaps and review findings WR-01, WR-06, IN-07, CR-01 and CR-02. Behavior changes for consumers (the voyah_jni binding), from plans 01-21 and 01-22: `Stop()` on a component's own worker thread throws `UsageError` in every state, also while another thread is stopping or starting the component (it used to deadlock); `ProcessPending()` of Tracker, Mapper, LoopCloser and GlobalBundleAdjuster is no longer public (the `set_*_hook()` test setters are unchanged); `OrbFeatureExtractor`'s constructor and `DetectAndExtract` throw `std::invalid_argument`; `Image(parent, x, y, w, h)` throws `std::out_of_range`; `Image::CopyTo` throws `std::invalid_argument`; the example apps update the `MapFollower` every frame. Error mapping for the binding: `std::out_of_range` before `std::logic_error`, `std::invalid_argument` now also comes from the library. | No class layout changes and access specifiers are not part of mangled names, so binaries built against 0.9 still link (SOVERSION 0.9); the release changes behavior, which this row lists, and an additive or behavior-only change gets a patch version (as 0.9.1). |
+| 2026-10-27 | **Look-alike rejection: both mechanisms (Phase 2, D-01, D-02).** A drift-consistency check in the LoopCloser (LOOP-04) and verify-before-publish in the Mapper (LOOP-03) are both built (option 3 of TODO "TUM-VI tuning"). LOOP-04 replaces LOOP-02 (the drift-bound gate, now Out of Scope in `.planning/REQUIREMENTS.md`): it compares the loop's Sim3 with the map's own relative pose, which covers the distance-against-drift bound and also catches rotation mismatches. Merges get verify-before-publish only (MERGE-01): two maps share no world, so a drift check does not apply. Loop closing stays opt-in. | The drift check is cheap and catches the diagnosed look-alikes before they hold the pending slot; verify-before-publish catches what it lets through, and merges need it anyway, so most of its code is shared. A distance-only bound would miss the rotation mismatch of 2262->1587 (176 degrees, claimed 6). |
+| 2026-10-27 | **[USER DECISION] 2026-10-27: verify-before-publish re-chosen (Phase 2, D-05).** This reopens the option rejected for the first loop-closing round on 2026-10-09 (DEC-2026-10-09-15). It runs in the Mapper on a copy of the map state, before the `MapTransaction` is published, and is the check merges use as well (D-06, D-09). | The user re-chose it after the corridor1 smoke: same-heading look-alikes pass every visual gate, and one bad correction broke the map in every loop-closing run. Rejecting a correction before it is published needs no undo transaction. |
+| 2026-10-27 | **Baselines first (Phase 2, D-14).** Before any Phase 2 library change the no-loop-closing baselines are re-measured on 0.9.2: 3 mono and 3 stereo full corridor1 runs, one at a time (2026-10-28, `tools/corridor1_runs.sh`; table in "Loop Closing"). Mono Sim3 0.5845 / 0.4080 / 0.3692 m, stereo SE3 0.1076 / 0.0763 / 0.1336 m, against 0.341 / 0.500 m and 0.098 / 0.138 m on 2026-10-10. | A shift in the baseline must not be read as an effect of the fix. The new runs show that the baseline has a spread (mono 0.37-0.58 m), which the acceptance rule has to respect. |
+| 2026-10-27 | **Acceptance protocol (Phase 2, D-15).** N = 3 runs per configuration (mono and stereo, full corridor1, Release, `--vocabulary --loop_closing`). Every loop-closing run must be at most the worst 0.9.2 baseline run of its mode (mono Sim3 0.5845 m, stereo SE3 0.1336 m); no run loses a map to a false correction; the documented look-alikes (2215-2236 against 692-807, 3210 to 792, 4666 to 4029, 5017 to 2950) and the opposite-facing 2262 to 1587 are not corrected; the true return to the start room is corrected. | A single pair of runs cannot separate an effect from the timing spread, and "no worse" needs a stated number: the worst baseline run is the widest bar the baseline itself supports. |
 
 ## 9. Open Questions
 
