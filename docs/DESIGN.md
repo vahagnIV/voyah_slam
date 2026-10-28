@@ -446,7 +446,14 @@ The example apps print the Atlas from a snapshot taken after `Stop()`.
 - Consumes `LoopDetected`: performs the **entire** loop closure — validation,
   Sim3/SE3 correction, map point fusion, essential graph optimization — as
   one `MapTransaction` at a new map epoch (see "Loop Closing"; global BA is
-  roadmap step 4c).
+  roadmap step 4c). Since 0.10.0 (LOOP-03) the correction is **verified
+  before it is published**: it runs on a copy of the map (`WorkingCopy`), the
+  share of outlier observations of the query and match windows is measured
+  (`MeasureOutliers`), and a correction above
+  `LoopCorrectionOptions::max_outlier_share`, or one that cannot be
+  evaluated, is dropped and announced as `LoopRejected` (no
+  `MapTransaction`, the live map untouched); `num_corrections_rejected()`
+  counts them.
 - Publishes every change as one `MapTransaction` (see §6).
 - Validates incoming IDs against its own replica: events from other threads were
   computed on a lagging replica, so referenced points/frames may already be culled.
@@ -2718,8 +2725,59 @@ loop edge). Otherwise:
    loop edge.
 
 `MapperOptions::loop` (`LoopCorrectionOptions`) holds `min_connection_weight`
-15, `fuse_radius` 4, `min_essential_weight` 100, `essential_iterations` 20.
-Steps 3–6 are Mapper functions taking a window and a Sim3, for map merging.
+15, `fuse_radius` 4, `min_essential_weight` 100, `essential_iterations` 20,
+`max_outlier_share` 1.0 (below). Steps 3–6 are Mapper functions taking a
+window and a Sim3, for map merging.
+
+**Verify before publish (Mapper; LOOP-03, 0.10.0).** Steps 2–6 do not work
+on a scratch state: `CorrectWindow`, `FuseLoopPoints` and `OptimizeGraph`
+write the live map in place (poses, point positions, the fusion's
+observation changes), so "verify on a scratch state, then publish" needs one
+to be made. `Mapper::WorkingCopy` makes it: it copy-constructs the active
+`MapState` and points `active_state_` at the copy, so `Active()` and every
+step (and every test helper) edit the copy; `Commit()` moves the copy into
+the live map; a copy that leaves its scope uncommitted is dropped and the
+live map is bit-for-bit as it was (poses, point positions, epoch,
+observations, loop edges, parents; `MapperLoopRejectTest` compares a full
+digest). The copy is made only for a `LoopDetected` that passed the cheap
+guards, before the transaction is created, so the epoch increment lands in
+the copy. A dropped correction's transaction was never published, so
+`num_transactions_built()` ("every one is published") is decremented back.
+The metric (`MeasureOutliers`, D-08): the query window and the match window
+(the correction window followed by `MatchWindow(match)`, without duplicates)
+are run through `optimization::BundleAdjust` evaluate-only
+(`robust_iterations` 0, `iterations` 0, every Frame fixed, the points of
+those Frames and only their observations, built by `detail::BaObservationOf`:
+raw distorted pixels, sigma `fuse.sigma_px * fuse.level_scale^level`); an
+observation is an outlier when `BaResult::inlier` is false, the local BA's
+own test (chi² > 5.991 mono / 7.815 stereo, or a depth ≤ 0).
+`BundleAdjustTest.EvaluateOnlyReportsInputChi2` pins that zero iterations
+leave poses and points unchanged and report the input's chi² and flag. The
+share is measured on the copy before the correction and after the essential
+graph. The verdict: a share **above** `max_outlier_share` is dropped (reason
+`OutlierShare`; a share equal to the bar is accepted); a correction that
+cannot be evaluated (no observation in the windows, or `BundleAdjust`
+fails) is dropped with reason `EvaluationFailed` (fail closed, D-20). A drop
+publishes one `LoopRejected` (kind `Loop`, `map_id` the query map, both
+shares, the bar, the observation count, both Frames' timestamps) and no
+`MapTransaction`; nothing reaches a replica, and no compensating "undo"
+transaction ever exists. `max_outlier_share` defaults to 1.0 (every evaluated
+correction accepted) until the corridor1 dry run sets it (plan 02-10). The
+info line `Loop corrected:` reports both Frames' timestamps, the share after
+and before, the observation count and the copy time; a drop logs `Loop
+rejected:` with the same figures and the bar.
+
+*Measured (stereo corridor1, Release, `--loop_closing`, bar 1.0, 2026-10-28,
+plan 02-03).* Six corrections were accepted; the copy took 15.9–47.5 ms for
+maps of 36 k–97 k points (Frames 729–2064), 1.3–5.8 % of the correction's
+own time (290–2776 ms); the largest, 47.5 ms, belongs to a correction of
+818 ms (Frame 1906, 91 k points). Peak resident memory was 2.94 GB against
+1.46–1.49 GB for the no-loop-closing stereo baseline (the run also made
+false corrections, ATE 16.2 m, as in the 2026-10-09 smoke, so part of the
+difference is theirs). The shares of the six: 0.012, 0.017, 0.566, 0.560,
+0.345 and 0.355 (before: 0.000–0.27). So the copy is cheap in time and about
+doubles the map's memory while a correction runs; if maps grow, an undo
+journal of the edited Frames and points is the fallback (TODO).
 **Stale epoch:** the Mapper creates no Frame from a `FrameTracked` of an
 older epoch (its pose and observations are of the uncorrected map); its
 visible / found counters are still updated; `stale_epoch_skipped()` counts
@@ -3642,7 +3700,11 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-10-27 | **[USER DECISION] 2026-10-27: verify-before-publish re-chosen (Phase 2, D-05).** This reopens the option rejected for the first loop-closing round on 2026-10-09 (DEC-2026-10-09-15). It runs in the Mapper on a copy of the map state, before the `MapTransaction` is published, and is the check merges use as well (D-06, D-09). | The user re-chose it after the corridor1 smoke: same-heading look-alikes pass every visual gate, and one bad correction broke the map in every loop-closing run. Rejecting a correction before it is published needs no undo transaction. |
 | 2026-10-27 | **Baselines first (Phase 2, D-14).** Before any Phase 2 library change the no-loop-closing baselines are re-measured on 0.9.2: 3 mono and 3 stereo full corridor1 runs, one at a time (2026-10-28, `tools/corridor1_runs.sh`; table in "Loop Closing"). Mono Sim3 0.5845 / 0.4080 / 0.3692 m, stereo SE3 0.1076 / 0.0763 / 0.1336 m, against 0.341 / 0.500 m and 0.098 / 0.138 m on 2026-10-10. | A shift in the baseline must not be read as an effect of the fix. The new runs show that the baseline has a spread (mono 0.37-0.58 m), which the acceptance rule has to respect. |
 | 2026-10-27 | **Acceptance protocol (Phase 2, D-15).** N = 3 runs per configuration (mono and stereo, full corridor1, Release, `--vocabulary --loop_closing`). Every loop-closing run must be at most the worst 0.9.2 baseline run of its mode (mono Sim3 0.5845 m, stereo SE3 0.1336 m); no run loses a map to a false correction; the documented look-alikes (2215-2236 against 692-807, 3210 to 792, 4666 to 4029, 5017 to 2950) and the opposite-facing 2262 to 1587 are not corrected; the true return to the start room is corrected. | A single pair of runs cannot separate an effect from the timing spread, and "no worse" needs a stated number: the worst baseline run is the widest bar the baseline itself supports. |
-| 2026-10-27 | **LoopRejected event (D-07).** A correction the Mapper attempts and drops is announced with a new event type, `events::LoopRejected` (plain data, fields in the §6 table), rather than a field on an existing event. `LoopKind { Loop, Merge }` has its own header so the per-candidate records share it. `EventType::LoopRejected` sits before `TrackingLost`, which stays last; `MapReplica::Apply` and `SceneState::Apply` name it in their no-op groups (no `default`, the exhaustive switches stay the guard). Nothing publishes it until plan 02-03. | Plain data keeps it gRPC-pluggable as DEC-2026-10-10-9 requires, and a separate type leaves `LoopDetected` unchanged. Placing it before `TrackingLost` moves `TrackingLost`'s numeric value: an ABI change, released as 0.10.0 with a SOVERSION bump (D-19); voyah_jni's marshaller ignores the type until it adds it. No ThreadSanitizer run in this plan: nothing publishes the event yet, so no thread interaction changed; plan 02-03 runs it once the Mapper publishes. |
+| 2026-10-27 | **LoopRejected event (D-07).** A correction the Mapper attempts and drops is announced with a new event type, `events::LoopRejected` (plain data, fields in the §6 table), rather than a field on an existing event. `LoopKind { Loop, Merge }` has its own header so the per-candidate records share it. `EventType::LoopRejected` sits before `TrackingLost`, which stays last; `MapReplica::Apply` and `SceneState::Apply` name it in their no-op groups (no `default`, the exhaustive switches stay the guard). Published by the Mapper since plan 02-03. | Plain data keeps it gRPC-pluggable as DEC-2026-10-10-9 requires, and a separate type leaves `LoopDetected` unchanged. Placing it before `TrackingLost` moves `TrackingLost`'s numeric value: an ABI change, released as 0.10.0 with a SOVERSION bump (D-19); voyah_jni's marshaller ignores the type until it adds it. No ThreadSanitizer run in this plan: nothing publishes the event yet, so no thread interaction changed; plan 02-03 runs it once the Mapper publishes. |
+| 2026-10-27 | **Verify before publish runs on a copy of the map (D-06 and its note).** The Mapper runs a loop correction on `WorkingCopy`, a copy of the active `MapState` that `Active()` is redirected to; accepted, the copy is moved into the live map and the `MapTransaction` is published as before; dropped, the copy goes, the live map is bit-for-bit unchanged, nothing is published to the replicas and `num_transactions_built()` is restored. The alternative, an undo journal of the edited Frames and points, is kept as the fallback. Measured on the corridor1 stereo map (2026-10-28): copy 15.9–47.5 ms for 36 k–97 k points, at most 5.8 % of its correction; peak RSS 2.94 GB against 1.46–1.49 GB (baseline). | Research found that the "scratch state" D-06 assumed does not exist: the correction edits the live map. A copy delivers D-06's intent (no replica ever sees a failed correction, no undo transaction) with little code, and each step keeps working through `Active()`. The copy costs memory more than time; the journal is the answer if maps grow. |
+| 2026-10-27 | **Outlier share metric (D-08).** The share of outlier observations over the query window and the match window after the essential graph, by an evaluate-only `optimization::BundleAdjust` (`robust_iterations` 0, `iterations` 0, every Frame fixed): raw distorted pixels, sigma `fuse.sigma_px * fuse.level_scale^level`, outlier = `BaResult::inlier` false (chi² > 5.991 mono / 7.815 stereo, or depth ≤ 0). The bar `max_outlier_share` (exclusive: equal is accepted) defaults to 1.0 and is set from the corridor1 measurement in plan 02-09/02-10. | It is the local BA's own outlier test, the one the diagnosed false corrections failed (25–60 % outliers at the next local BA), so no new threshold or model is introduced. In the synthetic loop scene a 3 m displaced similarity gave 0.606 against 0.046 for the true one; on corridor1 stereo the six accepted corrections gave 0.01–0.57. |
+| 2026-10-27 | **Accepted corrections report their share in the info line (D-18).** `Loop corrected:` now carries both Frames' timestamps (`t=`), the outlier share after and before, the observation count and the work-copy time; a drop logs `Loop rejected:` (the text `tools/corridor1_runs.sh` counts). No verdict event for accepted corrections. | The old diagnosis was built from logs; `LoopRejected` stays a rejection-only event (D-07). |
+| 2026-10-27 | **Verification fails closed (D-20).** A loop correction whose verification cannot be evaluated (no observation in the two windows, or `BundleAdjust` fails) is dropped with reason `EvaluationFailed`. The observation minimum for the share to count (`TooFewObservations`) follows with merges in plan 02-05. | A check that cannot run is no evidence the correction is right; letting it through would make the safety depend on the input being easy. |
 
 ## 9. Open Questions
 

@@ -471,7 +471,17 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       weaker than for loops. Candidates: a gravity / up-direction
       consistency check (needs an IMU or a level prior), or verify-before-
       publish (e.g. track the query's next Frames in the match map before
-      the merge is applied).
+      the merge is applied). Phase 2: the shared verify-before-publish check
+      (outlier share over the two windows on a work copy) exists for loops
+      since plan 02-03 (`LoopCorrectionOptions::max_outlier_share`,
+      `LoopRejected`); merges follow in plan 02-05.
+- [ ] **Work-copy cost grows with the map (plan 02-03, D-06 note):** a loop
+      correction runs on a copy of the active `MapState`. Corridor1 stereo
+      (2026-10-28): 15.9-47.5 ms for 36 k-97 k points (Frames 729-2064), at
+      most 5.8 % of its correction, but the peak RSS doubled (2.94 GB against
+      1.46-1.49 GB without loop closing; the run included false corrections).
+      An undo journal of the edited Frames and points is the fallback if maps
+      grow (D-06 note).
 - [ ] **Thin mono merge scale margin (step 6):** `LoopCloserMergeTest`
       measured up to 1.34 % scale error against the 2 % bound (about 1.5x
       margin; the loop tests have about 3x).
