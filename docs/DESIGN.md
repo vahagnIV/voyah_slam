@@ -466,6 +466,9 @@ The example apps print the Atlas from a snapshot taken after `Stop()`.
   `NewDetectCommonRegions` (see "Loop Closing").
 - Publishes `LoopDetected` (query and match Frames and maps, the Sim3
   `S_query_match`, the matched point pairs). Never modifies the map.
+- Consumes `LoopRejected` (the Mapper dropped a correction) and remembers the
+  rejected region, so the same look-alike is not published again (see
+  "Loop Closing", "Detection (LoopCloser)").
 
 ### GlobalBA
 - Created by `Slam` only with loop closing in effect. Owns a replica fed by
@@ -2597,6 +2600,32 @@ still use the vocabulary). Every Frame of
 - **A correction drops the pending region**: a transaction raising the
   epoch of the region's match map resets it, since its Sim3 is in the old
   coordinates; so does the removal of that map.
+- **The LoopCloser remembers rejected regions (D-07, plan 02-04).** A
+  `LoopRejected` from the Mapper (inbox, applied on receipt like a transaction
+  and so released at once) is handled before the MapTransaction filter of
+  `ApplyEvent`. What is remembered: the `LoopKind`, the match map, the match
+  Frame's window (`detail::WindowOf`: the Frame plus its top `num_covisibles`
+  covisible Frames in the match replica, the same window the candidate gates
+  use) and the rejected query. The pending region of that kind is dropped when
+  its match Frame is in the window (a rejection of a loop never touches the
+  pending merge, and the reverse). In `DetectRegions`, after
+  `DetectNBestCandidates` and before the verification, a candidate is erased
+  when a remembered region of its kind has it in its window and the rejected
+  query is the current query or covisible with it (the query's neighbourhood
+  is computed once per query). Only then does a look-alike persisting over
+  many consecutive queries stay quiet: a single (query, match) pair would be
+  found again by the next query. The memory is a FIFO of at most
+  `max_rejected_regions` (256) regions, the oldest forgotten first; it is not
+  tied to the map epoch. A `DryRun` rejection is ignored (the dry run of plan
+  02-05 must keep measuring every true return and look-alike). A rejection
+  whose kind contradicts its map ids (a loop needs one map, a merge two),
+  that names an unknown map or an unknown match Frame, or whose outlier
+  shares are not finite is ignored and logged at debug: the event is plain
+  data that may come from a remote producer, and a hostile or damaged one must
+  not silence a true return. A remembered rejection resets
+  `last_loop_epoch_` (nothing was applied, so the next loop is urgent again).
+  `QueryStats` counts `rejections_received` and `suppressed_candidates`; the
+  `Stop()` summary line reports both.
 - **Candidates** (`DetectNBestCandidates`, ORB `KeyFrameDatabase::
   DetectNBestCandidates`): the `FrameDatabase::Query` hits of every live
   map (each `MapReplica` has its own database, dropped with the map on
@@ -3705,6 +3734,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-10-27 | **Outlier share metric (D-08).** The share of outlier observations over the query window and the match window after the essential graph, by an evaluate-only `optimization::BundleAdjust` (`robust_iterations` 0, `iterations` 0, every Frame fixed): raw distorted pixels, sigma `fuse.sigma_px * fuse.level_scale^level`, outlier = `BaResult::inlier` false (chi² > 5.991 mono / 7.815 stereo, or depth ≤ 0). The bar `max_outlier_share` (exclusive: equal is accepted) defaults to 1.0 and is set from the corridor1 measurement in plan 02-09/02-10. | It is the local BA's own outlier test, the one the diagnosed false corrections failed (25–60 % outliers at the next local BA), so no new threshold or model is introduced. In the synthetic loop scene a 3 m displaced similarity gave 0.606 against 0.046 for the true one; on corridor1 stereo the six accepted corrections gave 0.01–0.57. |
 | 2026-10-27 | **Accepted corrections report their share in the info line (D-18).** `Loop corrected:` now carries both Frames' timestamps (`t=`), the outlier share after and before, the observation count and the work-copy time; a drop logs `Loop rejected:` (the text `tools/corridor1_runs.sh` counts). No verdict event for accepted corrections. | The old diagnosis was built from logs; `LoopRejected` stays a rejection-only event (D-07). |
 | 2026-10-27 | **Verification fails closed (D-20).** A loop correction whose verification cannot be evaluated (no observation in the two windows, or `BundleAdjust` fails) is dropped with reason `EvaluationFailed`. The observation minimum for the share to count (`TooFewObservations`) follows with merges in plan 02-05. | A check that cannot run is no evidence the correction is right; letting it through would make the safety depend on the input being easy. |
+| 2026-10-27 | **The LoopCloser remembers rejected regions (D-07; shape and lifetime at Claude's discretion, CONTEXT).** On `LoopRejected` the LoopCloser drops the pending region of that kind in the rejected window and keeps (kind, match map, the match Frame's window, the rejected query) in a FIFO of `LoopCloserOptions::max_rejected_regions` (256); later candidates of that kind in the window are erased before verification for the rejected query and the Frames covisible with it. `DryRun` rejections and malformed ones (kind against map ids, unknown map or Frame, non-finite share) are ignored. A remembered rejection resets `last_loop_epoch_`. `QueryStats` gets `rejections_received` and `suppressed_candidates`. | A look-alike persists over many consecutive queries (Frames 2215-2236 against 692-807 on corridor1), so a single (query, match) pair would be found again by the very next query, each repeat costing the Mapper a map copy and a correction. It is not tied to the map epoch because whether two places look alike is a property of the place, not of the correction state (consistent with the 2026-10-11 ruling that `LoopDetected` carries no epoch). Bounded so a long run or a flood of rejections cannot grow it. Ignoring `DryRun` keeps plan 02-05's dry run measuring every return. |
 
 ## 9. Open Questions
 

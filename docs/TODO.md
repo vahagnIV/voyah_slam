@@ -668,7 +668,9 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
       map; the Mapper rejects the stale loop.
 - [ ] **`last_loop_epoch_` is shared by loops and merges** in the
       LoopCloser (it decides `LoopDetected::priority`): check whether one
-      kind should affect the other's priority (Task 4 review).
+      kind should affect the other's priority (Task 4 review). Since plan
+      02-04 a `LoopRejected` (either kind) resets it, so the next loop or
+      merge is urgent again.
 - [ ] **Small cleanups:** `mapper.cpp` copies the `InitializationMeasurement`
       per initialization attempt; a repeated log string in
       `TrackFromLastFrame`'s null guard; `MergeOwnFrame` depends implicitly on
