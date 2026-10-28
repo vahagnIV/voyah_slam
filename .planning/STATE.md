@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
 status: executing
-stopped_at: Completed 02-02-PLAN.md
-last_updated: "2026-10-27T23:21:22.472Z"
+stopped_at: Completed 02-03-PLAN.md
+last_updated: "2026-10-28T00:15:03.306Z"
 last_activity: 2026-10-28
 last_activity_desc: Phase 02 execution started
-state_head: d8e22ac623a330127b2817394242ab2f0f47d04a
+state_head: bdce7da3f5ec59522cf55a3eff310b32416a23f4
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 25
+  completed_plans: 26
   percent: 14
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-10-12)
 ## Current Position
 
 Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
-Plan: 3 of 13
+Plan: 4 of 13
 Status: Ready to execute
 Last activity: 2026-10-28 — Phase 02 execution started
 
@@ -81,6 +81,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 01 P23 | gates + merge | 3 tasks | 0 files |
 | Phase 02 P01 | 2h | 3 tasks | 6 files |
 | Phase 02 P02 | 15min | 2 tasks | 9 files |
+| Phase 02 P03 | 70min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -129,6 +130,9 @@ Recent decisions affecting current work:
 - [Phase 02]: 02-01: D-15 bar measured on 0.9.2: mono Sim3 0.5845 m, stereo SE3 0.1336 m (worst of 3 baseline runs per mode); reference trajectory baseline_stereo/run1 — Mono varies 0.369-0.5845 m across identical runs, stereo 0.076-0.134 m; the 2026-10-10 numbers lie inside the ranges
 - [Phase 02]: 02-01: both look-alike mechanisms built (LOOP-04 drift check, LOOP-03 verify-before-publish); LOOP-02 Out of Scope (D-01, D-02, D-05, user decision 2026-10-27) — LOOP-04 covers LOOP-02's bound and rotation; merges need verify-before-publish anyway
 - [Phase 02]: D-07: LoopRejected is a new plain-data event type before TrackingLost (ABI change, 0.10.0 with SOVERSION bump per D-19)
+- [Phase 02]: D-06: copy-and-swap WorkingCopy for loop verification (undo journal kept as fallback)
+- [Phase 02]: D-08: outlier share by evaluate-only BundleAdjust over query and match windows; bar exclusive, default 1.0
+- [Phase 02]: D-20: unevaluable verification fails closed (EvaluationFailed)
 
 ### Pending Todos
 
@@ -155,6 +159,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-27T23:21:22.425Z
-Stopped at: Completed 02-02-PLAN.md
+Last session: 2026-10-28T00:15:03.259Z
+Stopped at: Completed 02-03-PLAN.md
 Resume file: None
