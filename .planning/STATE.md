@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
 status: executing
-stopped_at: Completed 02-05-PLAN.md
-last_updated: "2026-10-28T01:12:16.075Z"
+stopped_at: Completed 02-06-PLAN.md
+last_updated: "2026-10-28T01:39:56.802Z"
 last_activity: 2026-10-28
 last_activity_desc: Phase 02 execution started
-state_head: f14602831704aa5df1b0ce34a471984e8f172864
+state_head: 6cf0bc295d4b8df6b19dcc2db63583466f047409
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 28
+  completed_plans: 29
   percent: 14
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-10-12)
 ## Current Position
 
 Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
-Plan: 6 of 13
+Plan: 7 of 13
 Status: Ready to execute
 Last activity: 2026-10-28 — Phase 02 execution started
 
@@ -84,6 +84,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 02 P03 | 70min | 3 tasks | 7 files |
 | Phase 02 P04 | 50 min | 3 tasks | 9 files |
 | Phase 02 P05 | 65min | 3 tasks | 8 files |
+| Phase 02 P06 | 65 min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -139,6 +140,8 @@ Recent decisions affecting current work:
 - [Phase 02]: D-09: merges verified on copies of both maps; gated value is the weld's own outlier share before it removes its outliers (provisional until plan 02-09 decides Open Question 4)
 - [Phase 02]: D-20: verdict order not evaluated, too few observations, share above the bar; dry run discards are counted and remembered by the Mapper's recently-rejected guard
 - [Phase 02]: Open for plan 02-09 review: should EvaluationFailed / TooFewObservations rejections be remembered (suppressed) or retried later?
+- [Phase 02]: D-10/D-12 (02-06): drift residual E = M^-1 o S_query_match; rotation acos clamped, translation, |log scale|; rejected when strictly above floor + rate x Frame-order path; non-finite fails closed; bounds infinite until 02-10
+- [Phase 02]: D-03/D-04 (02-06): drift gate at candidate, covisible confirmation and refinement sites, loops only, before the normal gate; normal gate unchanged (add alongside, removal deferred)
 
 ### Pending Todos
 
@@ -165,6 +168,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-28T01:12:16.027Z
-Stopped at: Completed 02-05-PLAN.md
+Last session: 2026-10-28T01:39:56.754Z
+Stopped at: Completed 02-06-PLAN.md
 Resume file: None
