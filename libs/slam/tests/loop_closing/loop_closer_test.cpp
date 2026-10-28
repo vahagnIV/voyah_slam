@@ -5,6 +5,8 @@
 #include <voyahslam/bow/vocabulary.h>
 #include <voyahslam/events/async_observer.h>
 #include <voyahslam/events/events.h>
+#include <voyahslam/events/loop_kind.h>
+#include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/observable.h>
 #include <voyahslam/geometry/sim3.h>
 #include <voyahslam/loop_closing/loop_closer.h>
@@ -376,6 +378,13 @@ public:
         return Run();
     }
 
+    // Publishes `rejected` as the Mapper would, then runs the LoopCloser;
+    // returns what it published.
+    std::vector<Loop> PublishRejected(events::LoopRejected rejected) {
+        mapper_.Notify(std::make_shared<events::LoopRejected>(std::move(rejected)));
+        return Run();
+    }
+
     // Runs the LoopCloser; returns what it published, or nothing while held.
     std::vector<Loop> Run() {
         while (loop_closing::LoopCloserTestAccess::ProcessPending(loop_closer_)) {
@@ -443,6 +452,27 @@ public:
     uint32_t map_epoch_ = 0;
     size_t num_exhausted_ = 0;
 };
+
+// A valid rejection of the correction joining `query` (a Frame of map
+// `query_map`) to `match` (a Frame of map `match_map`).
+events::LoopRejected MakeRejection(map::FrameId query, map::FrameId match,
+                                   events::LoopKind kind = events::LoopKind::Loop,
+                                   map::MapId query_map = map::MapId{1}, map::MapId match_map = map::MapId{1},
+                                   events::LoopRejectionReason reason = events::LoopRejectionReason::OutlierShare) {
+    events::LoopRejected rejected;
+    rejected.map_id = query_map;
+    rejected.query_map_id = query_map;
+    rejected.match_map_id = match_map;
+    rejected.query_frame = query;
+    rejected.match_frame = match;
+    rejected.kind = kind;
+    rejected.reason = reason;
+    rejected.outlier_share = 0.6;
+    rejected.outlier_share_before = 0.05;
+    rejected.max_outlier_share = 0.3;
+    rejected.num_observations = 400;
+    return rejected;
+}
 
 // How the camera comes back to region A.
 enum class Revisit {
@@ -710,6 +740,40 @@ TEST(LoopCloserTest, StereoLoopKeepsUnitScale) {
 }
 
 bool IsStartFrame(map::FrameId frame) { return frame.value < kStartFrames; }
+
+// D-07: the Mapper rejects the correction of the region found at L0 (a
+// look-alike that persists over many queries): the LoopCloser drops its
+// pending region and does not publish it from L1..L4, which without the
+// rejection confirm it at L3.
+void ExpectRejectedRegionNotPublishedAgain(uint32_t seed, const Sim3& drift, bool binocular) {
+    SCOPED_TRACE("seed " + std::to_string(seed));
+    Harness harness(MakeRegionVocabulary());
+    LoopScene scene(seed, Revisit::Drifted, drift, binocular);
+    ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+    const LoopCloser<Extractor>& loop_closer = harness.loop_closer();
+
+    ASSERT_TRUE(scene.PublishReturn(harness, 0).empty());
+    ASSERT_TRUE(LoopCloserTestAccess::PendingMatchFrame(loop_closer, events::LoopKind::Loop).has_value());
+    EXPECT_TRUE(
+        harness.PublishRejected(MakeRejection(LoopScene::ReturnId(0), LoopScene::StartId(2))).empty());
+    EXPECT_FALSE(LoopCloserTestAccess::PendingMatchFrame(loop_closer, events::LoopKind::Loop).has_value());
+    EXPECT_EQ(LoopCloserTestAccess::NumRejectedRegions(loop_closer), 1u);
+
+    for (size_t k = 1; k < kReturnFrames; ++k) {
+        EXPECT_TRUE(scene.PublishReturn(harness, k).empty()) << "L" << k;
+        EXPECT_EQ(LoopCloserTestAccess::NumCoincidences(loop_closer), 0u) << "L" << k;
+    }
+    const QueryStats& queries = LoopCloserTestAccess::Queries(loop_closer);
+    EXPECT_EQ(queries.rejections_received, 1u);
+    EXPECT_GT(queries.suppressed_candidates, 0u);
+}
+
+TEST(LoopCloserTest, RejectedRegionIsNotPublishedAgain) {
+    for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+        ExpectRejectedRegionNotPublishedAgain(seed, MonoDrift(), /*binocular=*/false);
+        ExpectRejectedRegionNotPublishedAgain(seed, StereoDrift(), /*binocular=*/true);
+    }
+}
 
 // Review Focus 4, the database filter: coming back to region A through its
 // own (tracked) points makes the return Frames covisible with every Frame of

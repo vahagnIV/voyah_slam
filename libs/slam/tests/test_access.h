@@ -262,6 +262,18 @@ struct LoopCloserTestAccess {
     static size_t NumMergeCoincidences(const LoopCloser<TFeatureExtractor>& loop_closer) {
         return loop_closer.num_merge_coincidences();
     }
+    // Regions the Mapper rejected that are remembered.
+    template <typename TFeatureExtractor>
+    static size_t NumRejectedRegions(const LoopCloser<TFeatureExtractor>& loop_closer) {
+        return loop_closer.num_rejected_regions();
+    }
+    // The match Frame of the pending region of `kind`, if any.
+    template <typename TFeatureExtractor>
+    static std::optional<map::FrameId> PendingMatchFrame(const LoopCloser<TFeatureExtractor>& loop_closer,
+                                                         events::LoopKind kind) {
+        const auto& pending = kind == events::LoopKind::Loop ? loop_closer.pending_ : loop_closer.pending_merge_;
+        return pending ? std::optional<map::FrameId>(pending->match_frame) : std::nullopt;
+    }
     template <typename TFeatureExtractor>
     static const CommonRegionStats& LastStats(const LoopCloser<TFeatureExtractor>& loop_closer) {
         return loop_closer.last_stats();

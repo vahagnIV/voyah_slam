@@ -68,6 +68,14 @@ struct LoopCloserOptions {
     // detector never holds the Mapper's transactions, and only the queries
     // wait. This is also the back-pressure that bounds the loops it publishes.
     size_t max_query_backlog = 8;
+    // Regions the Mapper rejected (events::LoopRejected) that are not searched
+    // again: a candidate of the same kind in the rejected match Frame's window
+    // (the Frame plus its num_covisibles covisible ones), for the rejected
+    // query or a Frame covisible with it. Not ORB-SLAM3, which has no
+    // verification of a correction. The oldest is forgotten beyond this many;
+    // 256 is far above the look-alike places of a run (corridor1 has a
+    // handful) and a few kilobytes.
+    size_t max_rejected_regions = 256;
     // SolveSim3Ransac (Sim3Solver::SetRansacParameters, th2 9.21).
     int ransac_iterations = 300;
     double ransac_confidence = 0.99;

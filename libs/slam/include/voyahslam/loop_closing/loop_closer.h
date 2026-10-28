@@ -7,12 +7,15 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 #include <voyahslam/bow/vocabulary.h>
 #include <voyahslam/events/event_node.h>
 #include <voyahslam/events/listener.h>
 #include <voyahslam/events/loop_detected.h>
+#include <voyahslam/events/loop_kind.h>
+#include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/map_transaction.h>
 #include <voyahslam/events/tracking_lost.h>
 #include <voyahslam/events/worker_thread.h>
@@ -27,11 +30,14 @@
 
 namespace voyahslam::loop_closing {
 
-// The LoopCloser's queries so far: detected, dropped from the backlog, and
-// the detection time per detected query.
+// The LoopCloser's queries so far: detected, dropped from the backlog, the
+// detection time per detected query, and the Mapper's rejections (accepted
+// into the region memory) with the candidates they suppressed.
 struct QueryStats {
     size_t detected = 0;
     size_t dropped = 0;
+    size_t rejections_received = 0;
+    size_t suppressed_candidates = 0;
     double total_seconds = 0.0;
     double max_seconds = 0.0;
 };
@@ -71,6 +77,19 @@ struct LoopCloserTestAccess;
 // whose coordinates differ from the pending loop region's) drops the pending
 // loop region; a higher epoch or the removal of the merge region's map drops
 // the pending merge region.
+// LoopRejected (the Mapper dropped a correction it attempted) is consumed
+// too: the pending region of that kind in the rejected match Frame's window is
+// dropped, and the region is remembered (kind, match map, the window, the
+// rejected query; at most max_rejected_regions, the oldest forgotten first, not
+// tied to the map epoch: whether two places look alike is a property of the
+// world). Candidates of that kind in the window are then erased before
+// verification, for the rejected query and the Frames covisible with it, so a
+// look-alike persisting over many queries is not published again. A DryRun
+// rejection is ignored (the Mapper only measured), and so is one whose kind
+// contradicts its map ids, naming an unknown map or Frame, or with a
+// non-finite share (plain data that may come from a remote producer). A
+// rejection resets the last published epoch: nothing was applied, so the next
+// loop is urgent again.
 // The replica is an AtlasReplica (the replica rule: atlas_replica.h); queries
 // are Frames of the active map only. A change of the active map (a new map,
 // or none after the Mapper drops or deactivates a finally lost map) drops
@@ -142,6 +161,8 @@ private:
     [[nodiscard]] const CommonRegionStats& last_merge_stats() const { return last_merge_stats_; }
     // The worker's query figures (also in the Stop() summary log).
     [[nodiscard]] const QueryStats& query_stats() const { return query_stats_; }
+    // Regions the Mapper rejected that are remembered.
+    [[nodiscard]] size_t num_rejected_regions() const { return rejected_regions_.size(); }
 
     // A region being confirmed (ORB-SLAM3 mpLoopMatchedKF,
     // mpLoopLastCurrentKF, mg2oLoopSlw, mnLoopNumCoincidences,
@@ -158,7 +179,29 @@ private:
         size_t num_not_found = 0;
     };
 
+    // A region the Mapper rejected: not searched again while a candidate of
+    // `kind` in `match_window` (of `match_map`) is found for `query` or a
+    // Frame covisible with it.
+    struct RejectedRegion {
+        events::LoopKind kind = events::LoopKind::Loop;
+        map::MapId match_map{0};
+        std::set<map::FrameId> match_window;
+        map::FrameId query;
+    };
+
     void ApplyEvent(const events::Event& event);
+    // Drops the pending region of the rejection's kind if it is in the
+    // rejected window, remembers the region, resets last_loop_epoch_.
+    void OnLoopRejected(const events::LoopRejected& rejected);
+    // True iff `candidate` (of `kind`) lies in a remembered rejected window
+    // whose query is the current one or in `query_neighbourhood` (the query
+    // and the Frames covisible with it).
+    [[nodiscard]] bool IsSuppressed(events::LoopKind kind, const RegionCandidate& candidate,
+                                    const std::set<map::FrameId>& query_neighbourhood) const;
+    // Erases the suppressed candidates of `kind` from `out_candidates`;
+    // counts them.
+    void Suppress(events::LoopKind kind, const std::set<map::FrameId>& query_neighbourhood,
+                  std::vector<RegionCandidate>& out_candidates);
     // Detects `query` unless it was culled while queued; times it.
     void DetectQuery(map::FrameId query);
     void DetectRegions(map::FrameId query);
@@ -185,6 +228,8 @@ private:
     tracking::AtlasReplica<TFeatureExtractor> atlas_;
     std::optional<PendingRegion> pending_;
     std::optional<PendingRegion> pending_merge_;
+    // Regions the Mapper rejected, oldest first (at most max_rejected_regions).
+    std::deque<RejectedRegion> rejected_regions_;
     // Frames applied, awaiting detection (at most max_query_backlog after
     // each drain of the inbox).
     std::deque<map::FrameId> queries_;

@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <optional>
+#include <set>
 #include <utility>
 #include <voyahslam/features/instantiation.h>
 #include <voyahslam/loop_closing/loop_closer.h>
@@ -14,6 +17,7 @@ using detail::IsValid;
 using detail::PointMatches;
 using detail::PointsOf;
 using detail::ToSim3;
+using detail::WindowOf;
 
 template <typename TFeatureExtractor>
 LoopCloser<TFeatureExtractor>::~LoopCloser() {
@@ -30,10 +34,12 @@ void LoopCloser<TFeatureExtractor>::Stop() {
     StopWith([this] {
         worker_.Stop();
         if (query_stats_.detected > 0) {  // once: the stop lambda runs for a running component only
-            log_->info("Loop detection: {} queries, {:.1f} ms mean, {:.1f} ms max; {} queries dropped",
+            log_->info("Loop detection: {} queries, {:.1f} ms mean, {:.1f} ms max; {} queries dropped; {} rejections "
+                       "received, {} candidates suppressed",
                        query_stats_.detected,
                        1e3 * query_stats_.total_seconds / static_cast<double>(query_stats_.detected),
-                       1e3 * query_stats_.max_seconds, query_stats_.dropped);
+                       1e3 * query_stats_.max_seconds, query_stats_.dropped, query_stats_.rejections_received,
+                       query_stats_.suppressed_candidates);
         }
     },
     [this] { return worker_.OnWorkerThread(); });
@@ -75,6 +81,10 @@ bool LoopCloser<TFeatureExtractor>::ProcessPending() {
 
 template <typename TFeatureExtractor>
 void LoopCloser<TFeatureExtractor>::ApplyEvent(const events::Event& event) {
+    if (event.type == events::EventType::LoopRejected) {
+        OnLoopRejected(static_cast<const events::LoopRejected&>(event));
+        return;
+    }
     // Only the Mapper's transactions build the Atlas; a TrackingLost changes
     // nothing (the Mapper answers a final one with a transaction).
     if (event.type != events::EventType::MapTransaction) {
@@ -112,6 +122,93 @@ void LoopCloser<TFeatureExtractor>::ApplyEvent(const events::Event& event) {
 }
 
 template <typename TFeatureExtractor>
+void LoopCloser<TFeatureExtractor>::OnLoopRejected(const events::LoopRejected& rejected) {
+    const char* kind_name = rejected.kind == events::LoopKind::Loop ? "loop" : "merge";
+    // A dry run only measured: the region is searched again, so that every true
+    // return and look-alike is measured.
+    if (rejected.reason == events::LoopRejectionReason::DryRun) {
+        return;
+    }
+    const auto ignore = [&](const char* why) {
+        log_->debug("LoopRejected for Frame {} / Frame {} ignored: {}", rejected.query_frame.value,
+                    rejected.match_frame.value, why);
+    };
+    // The event is plain data that may come from a remote producer: a kind that
+    // contradicts its map ids, an unknown map or Frame, a non-finite share
+    // remember nothing.
+    const bool same_map = rejected.query_map_id == rejected.match_map_id;
+    if (same_map != (rejected.kind == events::LoopKind::Loop)) {
+        ignore("kind contradicts the map ids");
+        return;
+    }
+    const tracking::MapReplica<TFeatureExtractor>* match_map = atlas_.map(rejected.match_map_id);
+    if (match_map == nullptr || atlas_.map(rejected.query_map_id) == nullptr) {
+        ignore("unknown map");
+        return;
+    }
+    if (match_map->keyframe(rejected.match_frame) == nullptr) {
+        ignore("unknown match Frame");
+        return;
+    }
+    if (!std::isfinite(rejected.outlier_share) || !std::isfinite(rejected.outlier_share_before)) {
+        ignore("non-finite outlier share");
+        return;
+    }
+
+    // The window the candidate gates use, so that a candidate in it is the one
+    // that was rejected.
+    RejectedRegion region;
+    region.kind = rejected.kind;
+    region.match_map = rejected.match_map_id;
+    region.query = rejected.query_frame;
+    for (const map::FrameId frame :
+         WindowOf(match_map->covisibility(), rejected.match_frame, options_.num_covisibles)) {
+        region.match_window.insert(frame);
+    }
+    // The pending region of that kind in the window is the rejected one (or its
+    // twin): dropped, its confirmations are void.
+    std::optional<PendingRegion>& pending = rejected.kind == events::LoopKind::Loop ? pending_ : pending_merge_;
+    if (pending && pending->match_map == region.match_map && region.match_window.contains(pending->match_frame)) {
+        pending.reset();
+    }
+    rejected_regions_.push_back(std::move(region));
+    while (rejected_regions_.size() > options_.max_rejected_regions) {
+        rejected_regions_.pop_front();
+    }
+    // Nothing was applied: the next loop is urgent again.
+    last_loop_epoch_.reset();
+    ++query_stats_.rejections_received;
+    log_->info("Rejected {} region of Frame {} (map {}) for query {}: outlier share {:.2f} (before {:.2f}), not "
+               "searched again",
+               kind_name, rejected.match_frame.value, rejected.match_map_id.value, rejected.query_frame.value,
+               rejected.outlier_share, rejected.outlier_share_before);
+}
+
+template <typename TFeatureExtractor>
+bool LoopCloser<TFeatureExtractor>::IsSuppressed(events::LoopKind kind, const RegionCandidate& candidate,
+                                                 const std::set<map::FrameId>& query_neighbourhood) const {
+    return std::any_of(rejected_regions_.begin(), rejected_regions_.end(), [&](const RejectedRegion& region) {
+        return region.kind == kind && region.match_map == candidate.map &&
+               region.match_window.contains(candidate.frame) && query_neighbourhood.contains(region.query);
+    });
+}
+
+template <typename TFeatureExtractor>
+void LoopCloser<TFeatureExtractor>::Suppress(events::LoopKind kind, const std::set<map::FrameId>& query_neighbourhood,
+                                             std::vector<RegionCandidate>& out_candidates) {
+    const size_t erased = std::erase_if(out_candidates, [&](const RegionCandidate& candidate) {
+        const bool suppressed = IsSuppressed(kind, candidate, query_neighbourhood);
+        if (suppressed) {
+            log_->debug("{} candidate Frame {} (map {}) suppressed: a rejected region",
+                        kind == events::LoopKind::Loop ? "Loop" : "Merge", candidate.frame.value,
+                        candidate.map.value);
+        }
+        return suppressed;
+    });
+    query_stats_.suppressed_candidates += erased;
+}
+
+template <typename TFeatureExtractor>
 void LoopCloser<TFeatureExtractor>::DetectQuery(map::FrameId query) {
     // A query culled while it waited is skipped; so is one of a small map.
     if (map_replica().keyframe(query) == nullptr || map_replica().num_keyframes() < options_.min_map_frames) {
@@ -136,7 +233,23 @@ void LoopCloser<TFeatureExtractor>::DetectRegions(map::FrameId query) {
     const bool loop_in_query = ConfirmPending(pending_, query);
     const bool merge_in_query = ConfirmPending(pending_merge_, query);
     if (!Confirmed(pending_) && !Confirmed(pending_merge_) && !(loop_in_query && merge_in_query)) {
-        const RegionCandidates candidates = DetectNBestCandidates(atlas_, query, options_);
+        RegionCandidates candidates = DetectNBestCandidates(atlas_, query, options_);
+        if (!rejected_regions_.empty()) {
+            // A rejected region is not verified again for the query it was
+            // rejected for, nor for a Frame covisible with it (the same place
+            // seen a moment later).
+            std::set<map::FrameId> neighbourhood{query};
+            for (const auto& [frame, shared] :
+                 map_replica().covisibility().Covisible(query, std::numeric_limits<size_t>::max())) {
+                neighbourhood.insert(frame);
+            }
+            if (!loop_in_query) {
+                Suppress(events::LoopKind::Loop, neighbourhood, candidates.loop);
+            }
+            if (!merge_in_query) {
+                Suppress(events::LoopKind::Merge, neighbourhood, candidates.merge);
+            }
+        }
         if (!loop_in_query) {
             DetectPending(query, candidates.loop, "loop", pending_, last_stats_);
         }

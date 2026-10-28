@@ -21,6 +21,7 @@ using detail::IsValid;
 using detail::PointMatches;
 using detail::PointsOf;
 using detail::ToSim3;
+using detail::WindowOf;
 using features::LeftOf;
 
 template <typename TFeatureExtractor>
@@ -52,15 +53,6 @@ std::vector<geometry::TPoint3DF> PositionsOf(const TReplica<TFeatureExtractor>& 
         }
     }
     return positions;
-}
-
-// `frame` followed by its top `count` covisible Frames.
-std::vector<map::FrameId> WindowOf(const map::CovisibilityIndex& covisibility, map::FrameId frame, size_t count) {
-    std::vector<map::FrameId> window{frame};
-    for (const auto& [neighbour, shared] : covisibility.Covisible(frame, count)) {
-        window.push_back(neighbour);
-    }
-    return window;
 }
 
 // The alive points observed by `frames`, once each, in order.
