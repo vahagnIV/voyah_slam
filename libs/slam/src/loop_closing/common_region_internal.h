@@ -34,6 +34,12 @@ inline geometry::Sim3 ToSim3(const geometry::RigidTransformation& T) {
     return {1.0, T.rotation(), T.translation()};
 }
 
+// The measurement timestamp of `keyframe` (left and right share it).
+template <typename TFeatureExtractor>
+double TimestampOf(const tracking::ReplicaKeyFrame<TFeatureExtractor>& keyframe) {
+    return std::visit([](const auto& measurement) { return measurement.timestamp(); }, keyframe.measurement());
+}
+
 // Per (left) feature of `keyframe`, the alive point it observes.
 template <typename TFeatureExtractor>
 PointMatches PointsOf(const tracking::MapReplica<TFeatureExtractor>& replica,

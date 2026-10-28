@@ -7,6 +7,7 @@
 #include <voyahslam/events/frame_tracked.h>
 #include <voyahslam/events/global_ba_finished.h>
 #include <voyahslam/events/initialization_measurement.h>
+#include <voyahslam/events/loop_candidates.h>
 #include <voyahslam/events/loop_detected.h>
 #include <voyahslam/events/loop_kind.h>
 #include <voyahslam/events/loop_rejected.h>

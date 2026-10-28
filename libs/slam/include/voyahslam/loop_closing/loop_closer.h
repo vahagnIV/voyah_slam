@@ -13,6 +13,7 @@
 #include <voyahslam/bow/vocabulary.h>
 #include <voyahslam/events/event_node.h>
 #include <voyahslam/events/listener.h>
+#include <voyahslam/events/loop_candidates.h>
 #include <voyahslam/events/loop_detected.h>
 #include <voyahslam/events/loop_kind.h>
 #include <voyahslam/events/loop_rejected.h>
@@ -71,6 +72,10 @@ struct LoopCloserTestAccess;
 // latest confirming query and the region is dropped: a merge (match_map_id
 // is the inactive map's) before a loop; a loop confirmed at the same query as
 // a merge is dropped unpublished (ORB-SLAM3 handles mbMergeDetected first).
+// With LoopCloserOptions::publish_candidates (off by default) it also
+// publishes, once per query that evaluated a candidate or confirmation, an
+// events::LoopCandidates with a plain-data record of each (D-17, D-21; the
+// Mapper ignores it).
 // LoopDetected has priority unless one was already published at the
 // replica's map epoch (a repeat found before its correction arrived).
 // A higher epoch of the active map (a loop correction or a global-BA merge,
@@ -205,6 +210,9 @@ private:
     // Detects `query` unless it was culled while queued; times it.
     void DetectQuery(map::FrameId query);
     void DetectRegions(map::FrameId query);
+    // Publishes the records `query` collected (query_records_), if asked to and
+    // there are any; clears them.
+    void PublishCandidates(map::FrameId query);
     // Checks `out_pending` (if confirmed at least once) against `query`
     // (DetectAndReffineSim3FromLastKF); true iff it confirmed. Drops it after
     // max_unconfirmed_queries failures in a row, or at once if its last query
@@ -218,6 +226,8 @@ private:
         return pending && pending->num_coincidences >= options_.required_coincidences;
     }
     void PublishLoop(map::FrameId query, const PendingRegion& region);
+    // Adds `stats`' records to query_records_ if they are to be published.
+    void CollectRecords(const CommonRegionStats& stats);
     void LogNormalRejections(const CommonRegionStats& stats);
     void LogDriftRejections(const CommonRegionStats& stats);
 
@@ -237,6 +247,8 @@ private:
     bool dropping_queries_ = false;  // since the backlog was last empty
     // (map, epoch) of the last loop published.
     std::optional<std::pair<map::MapId, uint32_t>> last_loop_epoch_;
+    // The records of the query being detected (only with publish_candidates).
+    std::vector<events::LoopCandidateRecord> query_records_;
     CommonRegionStats last_stats_;
     CommonRegionStats last_merge_stats_;
     QueryStats query_stats_;

@@ -5,6 +5,7 @@
 #include <limits>
 #include <optional>
 #include <vector>
+#include <voyahslam/events/loop_candidates.h>
 #include <voyahslam/features/projection_matcher.h>
 #include <voyahslam/geometry/rigid_transformation.h>
 #include <voyahslam/geometry/sim3.h>
@@ -83,6 +84,10 @@ struct LoopCloserOptions {
     // scale.
     DriftBounds monocular_drift;
     DriftBounds binocular_drift;
+    // Diagnosis (D-17, D-21): publish one events::LoopCandidates per query with
+    // a record per candidate and confirmation it evaluated. Off by default: no
+    // event reaches the Mapper's inbox or any other subscriber's.
+    bool publish_candidates = false;
     // Confirmations before a region is a loop (mnLoopNumCoincidences); later
     // queries in a row that fail to confirm before it is dropped
     // (mnLoopNumNotFound).
@@ -185,6 +190,10 @@ struct CommonRegionStats {
     // Candidates and covisible confirmations of a loop rejected by the drift
     // gate, in evaluation order.
     std::vector<DriftRejection> drift_rejections;
+    // One record per candidate and covisible confirmation evaluated (and, from
+    // RefineCommonRegion, per later-query confirmation), in evaluation order
+    // (D-17).
+    std::vector<events::LoopCandidateRecord> records;
 };
 
 // A Frame of map `map` that DetectNBestCandidates chose.

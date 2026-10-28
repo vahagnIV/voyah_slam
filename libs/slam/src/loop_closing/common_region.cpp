@@ -20,6 +20,7 @@ using detail::FixesScale;
 using detail::IsValid;
 using detail::PointMatches;
 using detail::PointsOf;
+using detail::TimestampOf;
 using detail::ToSim3;
 using detail::WindowOf;
 using features::LeftOf;
@@ -141,6 +142,24 @@ bool Disagrees(const NormalAgreement& agreement, const TReplica<TFeatureExtracto
 
 size_t Count(const PointMatches& matches) {
     return static_cast<size_t>(std::count_if(matches.begin(), matches.end(), [](const auto& m) { return m.has_value(); }));
+}
+
+// The pieces of a diagnosis record (D-17).
+void SetNormals(events::LoopCandidateRecord& out_record, const NormalAgreement& normals) {
+    out_record.normal_pairs = static_cast<uint32_t>(normals.pairs);
+    out_record.normal_disagreement = normals.disagreement;
+}
+
+void SetDrift(events::LoopCandidateRecord& out_record, const DriftResidual& drift) {
+    out_record.has_drift = true;
+    out_record.rotation_rad = drift.rotation_rad;
+    out_record.translation = drift.translation;
+    out_record.log_scale = drift.log_scale;
+    out_record.map_distance = drift.map_distance;
+    out_record.claimed_distance = drift.claimed_distance;
+    out_record.path_length = drift.path.length;
+    out_record.median_spacing = drift.path.median_spacing;
+    out_record.path_frames = static_cast<uint32_t>(drift.path.num_frames);
 }
 
 // One query feature matched to a match-side point, as OptimizeSim3 takes it:
@@ -341,6 +360,18 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
         }
         const TReplica<TFeatureExtractor>& match_replica = *match_side;
         const bool is_loop = replica.map_id() == match_replica.map_id();
+        // The candidate's record, filled as its gates are met.
+        events::LoopCandidateRecord record;
+        record.match_map_id = match_map;
+        record.match_frame = candidate;
+        record.match_timestamp = TimestampOf(*match_replica.keyframe(candidate));
+        record.confirming_frame = query_frame;
+        record.kind = is_loop ? events::LoopKind::Loop : events::LoopKind::Merge;
+        record.site = events::LoopCandidateSite::Candidate;
+        const auto emit = [&](events::LoopGate gate) {
+            record.rejected_by = gate;
+            result.stats.records.push_back(record);
+        };
         // 1. The window, unless it touches the query's neighbourhood
         // (bAbortByNearKF); then SearchByBoW against each of its Frames.
         const std::vector<map::FrameId> window =
@@ -367,6 +398,7 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
             }
         }
         result.stats.bow_matches = std::max(result.stats.bow_matches, num_bow_matches);
+        record.bow_matches = static_cast<uint32_t>(num_bow_matches);
         if (num_bow_matches < options.min_bow_matches) {
             continue;
         }
@@ -404,6 +436,7 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
         const geometry::Sim3RansacResult ransac = geometry::SolveSim3Ransac(
             query_left.camera(), match_left.camera(), X1, pixels1, sigmas1, X2, pixels2, sigmas2, ransac_options);
         result.stats.ransac_inliers = std::max(result.stats.ransac_inliers, ransac.num_inliers);
+        record.ransac_inliers = static_cast<uint32_t>(ransac.num_inliers);
         if (!ransac.success || !IsValid(ransac.S_12)) {
             continue;
         }
@@ -416,6 +449,7 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
                     options.coarse_projection_radius, options.coarse_projection_max_distance, options);
         const size_t num_coarse = Count(coarse);
         result.stats.coarse_projection_matches = std::max(result.stats.coarse_projection_matches, num_coarse);
+        record.coarse_projection = static_cast<uint32_t>(num_coarse);
         if (num_coarse < options.min_coarse_projection) {
             continue;
         }
@@ -423,6 +457,7 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
             Optimize(replica, *query, match_replica, match, coarse, ransac.S_12, options);
         const size_t num_optimized = optimized ? optimized->num_inliers : 0;
         result.stats.optimized_inliers = std::max(result.stats.optimized_inliers, num_optimized);
+        record.optimized_inliers = static_cast<uint32_t>(num_optimized);
         if (num_optimized < options.min_optimized) {
             continue;
         }
@@ -433,6 +468,8 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
                                        options.projection_max_distance, options);
         const size_t num_matches = Count(matches);
         result.stats.projection_matches = std::max(result.stats.projection_matches, num_matches);
+        record.projection_matches = static_cast<uint32_t>(num_matches);
+        record.sim3_scale = optimized->S_12.scale;
         if (num_matches < options.min_projection) {
             continue;
         }
@@ -442,16 +479,21 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
         if (is_loop) {
             drift = MeasureDrift(optimized->S_12, query->T_cw, match.T_cw,
                                  MeasurePath(replica, candidate, query_frame));
+            SetDrift(record, *drift);
             if (ExceedsDrift(*drift, drift_bounds)) {
                 result.stats.drift_rejections.push_back({query_frame, candidate, *drift});
+                emit(events::LoopGate::Drift);
                 continue;
             }
         }
         const NormalAgreement normals = CompareNormals(replica, query_points, match_replica, matches);
+        SetNormals(record, normals);
         if (Disagrees(normals, replica, match_replica, options)) {
             result.stats.normal_rejections.push_back({query_frame, candidate, normals});
+            emit(events::LoopGate::Normals);
             continue;
         }
+        emit(events::LoopGate::None);
 
         // 5. Confirmations by the query's covisible Frames
         // (DetectCommonRegionsFromLastKF).

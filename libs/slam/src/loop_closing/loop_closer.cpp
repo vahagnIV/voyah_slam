@@ -17,6 +17,7 @@ using detail::FixesScale;
 using detail::IsValid;
 using detail::PointMatches;
 using detail::PointsOf;
+using detail::TimestampOf;
 using detail::ToSim3;
 using detail::WindowOf;
 
@@ -219,11 +220,29 @@ void LoopCloser<TFeatureExtractor>::DetectQuery(map::FrameId query) {
         query_hook_(query);
     }
     const auto start = std::chrono::steady_clock::now();
+    query_records_.clear();
     DetectRegions(query);
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     ++query_stats_.detected;
     query_stats_.total_seconds += seconds;
     query_stats_.max_seconds = std::max(query_stats_.max_seconds, seconds);
+    PublishCandidates(query);
+}
+
+template <typename TFeatureExtractor>
+void LoopCloser<TFeatureExtractor>::PublishCandidates(map::FrameId query) {
+    std::vector<events::LoopCandidateRecord> records = std::exchange(query_records_, {});
+    const auto* keyframe = map_replica().keyframe(query);
+    if (!options_.publish_candidates || records.empty() || keyframe == nullptr) {
+        return;
+    }
+    auto event = std::make_shared<events::LoopCandidates>();
+    event->map_id = map_replica().map_id();
+    event->query_map_id = map_replica().map_id();
+    event->query_frame = query;
+    event->query_timestamp = TimestampOf(*keyframe);
+    event->records = std::move(records);
+    observable_.Notify(std::move(event));
 }
 
 template <typename TFeatureExtractor>
@@ -291,6 +310,7 @@ bool LoopCloser<TFeatureExtractor>::ConfirmPending(std::optional<PendingRegion>&
                                        &refine_stats);
         LogNormalRejections(refine_stats);
         LogDriftRejections(refine_stats);
+        CollectRecords(refine_stats);
     }
     if (confirmed) {
         ++out_pending->num_coincidences;
@@ -320,6 +340,7 @@ void LoopCloser<TFeatureExtractor>::DetectPending(map::FrameId query, const std:
     out_stats = result.stats;
     LogNormalRejections(result.stats);
     LogDriftRejections(result.stats);
+    CollectRecords(result.stats);
     if (!result.region) {
         return;
     }
@@ -343,6 +364,13 @@ void LoopCloser<TFeatureExtractor>::DetectPending(map::FrameId query, const std:
                                 region.matches,
                                 region.num_coincidences,
                                 0};
+}
+
+template <typename TFeatureExtractor>
+void LoopCloser<TFeatureExtractor>::CollectRecords(const CommonRegionStats& stats) {
+    if (options_.publish_candidates) {
+        query_records_.insert(query_records_.end(), stats.records.begin(), stats.records.end());
+    }
 }
 
 template <typename TFeatureExtractor>

@@ -43,6 +43,7 @@ void SceneState<TFeatureExtractor>::Apply(const voyahslam::events::Event& event)
         case EventType::InitializationMeasurement:
         case EventType::GlobalBAFinished:
         case EventType::LoopRejected:
+        case EventType::LoopCandidates:
             break;
     }
 }

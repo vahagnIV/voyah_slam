@@ -5,6 +5,7 @@
 #include <voyahslam/bow/vocabulary.h>
 #include <voyahslam/events/async_observer.h>
 #include <voyahslam/events/events.h>
+#include <voyahslam/events/loop_candidates.h>
 #include <voyahslam/events/loop_kind.h>
 #include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/observable.h>
@@ -408,18 +409,38 @@ public:
     LoopCloser<Extractor>& loop_closer() { return loop_closer_; }
     [[nodiscard]] size_t num_exhausted() const { return num_exhausted_; }
 
-    // Takes (and acknowledges) everything published, held events first.
+    // Takes (and acknowledges) everything published, held events first: the
+    // LoopDetected events as Loops; LoopCandidates events wait for
+    // TakeCandidates().
     std::vector<Loop> Take() {
-        std::vector<Loop> loops;
-        const auto collect = [&loops](const events::Event& event) {
+        Drain();
+        return std::exchange(loops_, {});
+    }
+
+    // The LoopCandidates events published since the last call (and
+    // acknowledged), oldest first. Take() and this share one drain, so neither
+    // loses the other's events.
+    std::vector<std::shared_ptr<const events::LoopCandidates>> TakeCandidates() {
+        Drain();
+        return std::exchange(candidates_, {});
+    }
+
+    // Moves everything published, held events first, into loops_ / candidates_.
+    void Drain() {
+        const auto collect = [this](const events::EventPtr& shared) {
+            const events::Event& event = *shared;
+            if (event.type == events::EventType::LoopCandidates) {
+                candidates_.push_back(
+                    std::shared_ptr<const events::LoopCandidates>(shared, &static_cast<const events::LoopCandidates&>(event)));
+                return;
+            }
             if (event.type != events::EventType::LoopDetected) return;
             const auto& loop = static_cast<const events::LoopDetected&>(event);
-            loops.push_back({loop.map_id, loop.query_map_id, loop.match_map_id, loop.query_frame,
-                             loop.match_frame, loop.S_query_match, loop.matched_points, loop.priority});
+            loops_.push_back({loop.map_id, loop.query_map_id, loop.match_map_id, loop.query_frame,
+                              loop.match_frame, loop.S_query_match, loop.matched_points, loop.priority});
         };
-        for (const events::EventPtr& event : std::exchange(held_, {})) collect(*event);
-        while (events::EventPtr event = listener_.GetNextEvent()) collect(*event);
-        return loops;
+        for (const events::EventPtr& event : std::exchange(held_, {})) collect(event);
+        while (events::EventPtr event = listener_.GetNextEvent()) collect(event);
     }
 
     // A new MapTransaction counted against pool_size while it is alive.
@@ -441,6 +462,8 @@ public:
     size_t pool_size_;  // the transactions this harness may have alive at once
     std::vector<std::weak_ptr<TTransaction>> in_flight_;  // every transaction sent; alive until the LoopCloser drops it
     std::vector<events::EventPtr> held_;  // published events the consumer keeps while set_hold(true)
+    std::vector<Loop> loops_;  // drained LoopDetected events, until Take()
+    std::vector<std::shared_ptr<const events::LoopCandidates>> candidates_;  // until TakeCandidates()
     std::shared_ptr<const TVocabulary> vocabulary_ = MakeRegionVocabulary();
     events::Observable mapper_;
     events::Observable tracker_;
@@ -1683,6 +1706,104 @@ TEST(LoopCloserDriftTest, PathFollowsFrameOrder) {
     EXPECT_NEAR(culled.median_spacing, spacing(2, 3), 1e-9);
 }
 
+using CandidateEvents = std::vector<std::shared_ptr<const events::LoopCandidates>>;
+
+// EnabledOptions() that also publish the per-candidate records (D-17, D-21).
+LoopCloserOptions PublishingOptions(LoopCloserOptions options = EnabledOptions()) {
+    options.publish_candidates = true;
+    return options;
+}
+
+// The measurement timestamp of the scenes' Frames (ObserveIds).
+double TimestampOf(map::FrameId id) { return 0.05 * static_cast<double>(id.value); }
+
+// The LoopCandidates events of the query `query`, concatenated into one list of records.
+std::vector<events::LoopCandidateRecord> RecordsOf(const CandidateEvents& published, map::FrameId query) {
+    std::vector<events::LoopCandidateRecord> records;
+    for (const auto& event : published) {
+        if (event->query_frame == query) {
+            records.insert(records.end(), event->records.begin(), event->records.end());
+        }
+    }
+    return records;
+}
+
+// Publishes the whole scene L0..L4 and returns every LoopCandidates event,
+// oldest first.
+CandidateEvents RunScene(Harness& harness, LoopScene& scene) {
+    CandidateEvents published;
+    const auto take = [&] {
+        for (auto& event : harness.TakeCandidates()) published.push_back(std::move(event));
+    };
+    EXPECT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+    take();
+    for (size_t k = 0; k < kReturnFrames; ++k) {
+        scene.PublishReturn(harness, k);
+        take();
+    }
+    return published;
+}
+
+// D-17, D-21: asked to (publish_candidates), the LoopCloser publishes one
+// LoopCandidates per query that evaluated a candidate, a plain-data record per
+// candidate: at L0 the true return's candidate passed every gate, with its
+// counts, its drift residual and the Frames' timestamps.
+TEST(LoopCloserTest, PublishesCandidateRecordsWhenAsked) {
+    for (const bool binocular : {false, true}) {
+        SCOPED_TRACE(binocular ? "stereo" : "mono");
+        Harness harness(MakeRegionVocabulary(), PublishingOptions());
+        LoopScene scene(1, Revisit::Drifted, binocular ? StereoDrift() : MonoDrift(), binocular);
+        const CandidateEvents published = RunScene(harness, scene);
+        ASSERT_FALSE(published.empty());
+
+        std::set<uint32_t> queries;
+        for (const auto& event : published) {
+            EXPECT_TRUE(queries.insert(event->query_frame.value).second) << "one event per query";
+            EXPECT_FALSE(event->records.empty()) << "published only with a record";
+            EXPECT_EQ(event->map_id, map::MapId{1});
+            EXPECT_EQ(event->query_map_id, map::MapId{1});
+            EXPECT_EQ(event->query_timestamp, TimestampOf(event->query_frame));
+            EXPECT_FALSE(event->priority);
+        }
+
+        const std::vector<events::LoopCandidateRecord> records = RecordsOf(published, LoopScene::ReturnId(0));
+        const events::LoopCandidateRecord* passed = nullptr;
+        for (const events::LoopCandidateRecord& record : records) {
+            if (record.site == events::LoopCandidateSite::Candidate && record.rejected_by == events::LoopGate::None) {
+                passed = &record;
+                break;
+            }
+        }
+        ASSERT_NE(passed, nullptr) << "L0's candidate";
+        EXPECT_EQ(passed->kind, events::LoopKind::Loop);
+        EXPECT_EQ(passed->match_map_id, map::MapId{1});
+        EXPECT_LT(passed->match_frame.value, kStartFrames);
+        EXPECT_EQ(passed->match_timestamp, TimestampOf(passed->match_frame));
+        EXPECT_GE(passed->bow_matches, LoopCloserOptions{}.min_bow_matches);
+        EXPECT_GE(passed->ransac_inliers, LoopCloserOptions{}.min_sim3_inliers);
+        EXPECT_GE(passed->coarse_projection, LoopCloserOptions{}.min_coarse_projection);
+        EXPECT_GE(passed->optimized_inliers, LoopCloserOptions{}.min_optimized);
+        EXPECT_GE(passed->projection_matches, 80u);
+        EXPECT_TRUE(passed->has_drift);
+        EXPECT_GT(passed->path_length, 0.0);
+        EXPECT_GT(passed->path_frames, 1u);
+        EXPECT_GT(passed->median_spacing, 0.0);
+        EXPECT_GE(passed->normal_pairs, 80u);
+        if (binocular) EXPECT_EQ(passed->sim3_scale, 1.0);
+    }
+}
+
+// D-21: by default nothing is published for the records.
+TEST(LoopCloserTest, NoCandidateEventsByDefault) {
+    for (const bool binocular : {false, true}) {
+        SCOPED_TRACE(binocular ? "stereo" : "mono");
+        Harness harness(MakeRegionVocabulary(), EnabledOptions());
+        LoopScene scene(1, Revisit::Drifted, binocular ? StereoDrift() : MonoDrift(), binocular);
+        EXPECT_TRUE(RunScene(harness, scene).empty());
+        EXPECT_TRUE(harness.TakeCandidates().empty());
+    }
+}
+
 // Loop closing is opt-in (user decision 2026-10-10): with the default
 // options and a vocabulary, the LoopCloser keeps no replica and publishes no
 // loop on a scene where an enabled one does (DetectsLoopAfterThreeConfirmations).
@@ -2271,6 +2392,7 @@ TEST(LoopCloserOptionsTest, OrbSlam3Defaults) {
     const LoopCloserOptions options;
     EXPECT_FALSE(options.enabled);  // opt-in, user decision 2026-10-10
     EXPECT_DOUBLE_EQ(options.max_normal_disagreement, 0.5);  // user decision, not ORB-SLAM3
+    EXPECT_FALSE(options.publish_candidates);  // diagnosis only (D-21)
     // Drift bounds: infinite (measure only) until plan 02-10 sets the corridor1 values (D-13).
     for (const DriftBounds& bounds : {options.monocular_drift, options.binocular_drift}) {
         constexpr double kInf = std::numeric_limits<double>::infinity();
