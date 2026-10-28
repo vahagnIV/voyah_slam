@@ -410,6 +410,72 @@ private:
         bool done_ = false;
     };
 
+    // A merge's scratch maps (MERGE-01, D-09): copies of the absorbed (active)
+    // map and of the target. The merge absorbs the first into the second and
+    // runs every step with Active() redirected to the target copy; the live
+    // maps, the active map and current_map_id() are not touched until Commit().
+    // Leaving the scope without it drops both copies and restores the active map.
+    // Mapper thread only.
+    class MergeWorkingCopy {
+    public:
+        MergeWorkingCopy(Mapper& mapper, map::MapId absorbed_id, map::MapId target_id)
+            : mapper_(mapper),
+              absorbed_id_(absorbed_id),
+              target_id_(target_id),
+              live_absorbed_(mapper.active_state_),
+              live_target_(&mapper.maps_.at(target_id)),
+              saved_active_(mapper.active_) {
+            assert(live_absorbed_ != nullptr && live_absorbed_ != live_target_);
+            const auto start = std::chrono::steady_clock::now();
+            target_ = *live_target_;
+            absorbed_ = *live_absorbed_;
+            copy_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        }
+        ~MergeWorkingCopy() {
+            if (!done_) {
+                mapper_.active_ = saved_active_;
+                mapper_.active_state_ = live_absorbed_;
+            }
+        }
+        MergeWorkingCopy(const MergeWorkingCopy&) = delete;
+        MergeWorkingCopy& operator=(const MergeWorkingCopy&) = delete;
+
+        [[nodiscard]] MapState& absorbed() { return absorbed_; }
+        [[nodiscard]] MapState& target() { return target_; }
+        // After AbsorbMap(absorbed(), target()): the target copy is the active map
+        // (the live maps and current_map_id() are as they were).
+        void SwitchToTarget() {
+            mapper_.active_ = target_id_;
+            mapper_.active_state_ = &target_;
+        }
+        // The merge is accepted: the target copy becomes the target map, the
+        // absorbed map is gone, the target is the active map. The live absorbed
+        // map is invalid afterwards.
+        void Commit() {
+            assert(!done_);
+            *live_target_ = std::move(target_);
+            mapper_.maps_.erase(absorbed_id_);
+            mapper_.active_ = target_id_;
+            mapper_.active_state_ = live_target_;
+            mapper_.current_map_id_.store(target_id_, std::memory_order_release);
+            done_ = true;
+        }
+        // Milliseconds both copies took.
+        [[nodiscard]] double copy_ms() const { return copy_ms_; }
+
+    private:
+        Mapper& mapper_;
+        map::MapId absorbed_id_;
+        map::MapId target_id_;
+        MapState* live_absorbed_;
+        MapState* live_target_;
+        std::optional<map::MapId> saved_active_;
+        MapState absorbed_;
+        MapState target_;
+        double copy_ms_ = 0.0;
+        bool done_ = false;
+    };
+
     // Marks in superseded_ each FrameTracked of batch_ that is followed in the
     // batch by a FrameTracked or a final TrackingLost of the same map.
     void MarkSupersededFrameTracked();
@@ -674,11 +740,16 @@ private:
     // fixed, their alive points and only their observations; outlier =
     // BaResult::inlier false.
     [[nodiscard]] CorrectionCheck MeasureOutliers(const std::vector<map::FrameId>& frames) const;
-    // Publishes a LoopRejected for a dropped loop correction (map_id = the query
-    // map) and counts it.
-    void PublishRejection(const events::LoopDetected& event, events::LoopRejectionReason reason,
-                          const CorrectionCheck& after, const CorrectionCheck& before, double query_timestamp,
-                          double match_timestamp);
+    // The verdict on a correction's check, one rule for loops and merges (D-09):
+    // nullopt accepts it; a check that could not be evaluated fails closed
+    // (EvaluationFailed, D-20); a share above loop.max_outlier_share (a share equal
+    // to it is accepted) is OutlierShare.
+    [[nodiscard]] std::optional<events::LoopRejectionReason> Verdict(const CorrectionCheck& check) const;
+    // Publishes a LoopRejected for a dropped correction of `kind` (map_id = the
+    // query map) and counts it.
+    void PublishRejection(const events::LoopDetected& event, events::LoopKind kind,
+                          events::LoopRejectionReason reason, const CorrectionCheck& after,
+                          const CorrectionCheck& before, double query_timestamp, double match_timestamp);
     // Steps 2-3 (CorrectLoop), the start of every correction: resets the
     // transaction scratch state (ResetTransactionScratch) that FuseLoopPoints
     // and FinishCorrection build on, so the steps must run in order on one
@@ -764,9 +835,13 @@ private:
     // window, merge window)): BundleAdjust of the `free` and `fixed` Frames
     // with every point they observe, through their observations only. Poses
     // and points are applied; outlier observations are removed once the robust
-    // stage has finished, and their points appended to `out_changed`.
-    void WeldWindows(const std::vector<map::FrameId>& free, const std::vector<map::FrameId>& fixed,
-                     events::MapTransaction<TFeatureExtractor>& out_event, std::vector<map::MapPointId>& out_changed);
+    // stage has finished, and their points appended to `out_changed`. Returns
+    // the weld's own check: its observations and the share of them that the BA
+    // marked outliers, counted before any is removed (a share measured after
+    // the removal under-reports); not evaluated if the BA did not run or failed.
+    CorrectionCheck WeldWindows(const std::vector<map::FrameId>& free, const std::vector<map::FrameId>& fixed,
+                                events::MapTransaction<TFeatureExtractor>& out_event,
+                                std::vector<map::MapPointId>& out_changed);
     // Step 6: each Frame of `absorbed_frames` outside the window takes the
     // merge similarity as CorrectWindow gives it, its points moving with their
     // reference Frame; then the essential graph of the absorbed Frames (the

@@ -112,9 +112,8 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
                           FindKeyFrame(frame)->measurement());
     };
     const double max_share = options_.loop.max_outlier_share;
-    if (!after.evaluated || after.outlier_share > max_share) {
-        const events::LoopRejectionReason reason =
-            after.evaluated ? events::LoopRejectionReason::OutlierShare : events::LoopRejectionReason::EvaluationFailed;
+    if (const std::optional<events::LoopRejectionReason> verdict = Verdict(after)) {
+        const events::LoopRejectionReason reason = *verdict;
         // Nothing of it was published: the copy goes, the transaction is not
         // one that was built (num_transactions_built() counts published ones).
         const double query_timestamp = timestamp_of(query);
@@ -122,7 +121,7 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
         work.reset();
         num_transactions_built_.fetch_sub(1, std::memory_order_acq_rel);
         ResetTransactionScratch();
-        PublishRejection(event, reason, after, before, query_timestamp, match_timestamp);
+        PublishRejection(event, events::LoopKind::Loop, reason, after, before, query_timestamp, match_timestamp);
         log_->info(
             "Loop rejected: Frame {} (t={:.3f}) with Frame {} (t={:.3f}): {}, outlier share {:.4f} (before "
             "{:.4f}) of {} observations, bar {:.4f}, work copy {:.1f} ms, {:.1f} ms total",
@@ -215,7 +214,18 @@ auto Mapper<TFeatureExtractor>::MeasureOutliers(const std::vector<map::FrameId>&
 }
 
 template <typename TFeatureExtractor>
-void Mapper<TFeatureExtractor>::PublishRejection(const events::LoopDetected& event,
+std::optional<events::LoopRejectionReason> Mapper<TFeatureExtractor>::Verdict(const CorrectionCheck& check) const {
+    if (!check.evaluated) {
+        return events::LoopRejectionReason::EvaluationFailed;
+    }
+    if (check.outlier_share > options_.loop.max_outlier_share) {
+        return events::LoopRejectionReason::OutlierShare;
+    }
+    return std::nullopt;
+}
+
+template <typename TFeatureExtractor>
+void Mapper<TFeatureExtractor>::PublishRejection(const events::LoopDetected& event, events::LoopKind kind,
                                                  events::LoopRejectionReason reason, const CorrectionCheck& after,
                                                  const CorrectionCheck& before, double query_timestamp,
                                                  double match_timestamp) {
@@ -228,7 +238,7 @@ void Mapper<TFeatureExtractor>::PublishRejection(const events::LoopDetected& eve
     rejected->match_frame = event.match_frame;
     rejected->query_timestamp = query_timestamp;
     rejected->match_timestamp = match_timestamp;
-    rejected->kind = events::LoopKind::Loop;
+    rejected->kind = kind;
     rejected->reason = reason;
     rejected->outlier_share = after.outlier_share;
     rejected->outlier_share_before = before.outlier_share;
@@ -530,9 +540,11 @@ void Mapper<TFeatureExtractor>::FinishCorrection(events::MapTransaction<TFeature
     template void Mapper<FE>::FinishCorrection(events::MapTransaction<FE>&);                              \
     template Mapper<FE>::CorrectionCheck Mapper<FE>::MeasureOutliers(const std::vector<map::FrameId>&)    \
         const;                                                                                            \
-    template void Mapper<FE>::PublishRejection(const events::LoopDetected&, events::LoopRejectionReason,  \
-                                               const CorrectionCheck&, const CorrectionCheck&, double,    \
-                                               double);
+    template std::optional<events::LoopRejectionReason> Mapper<FE>::Verdict(const CorrectionCheck&)       \
+        const;                                                                                            \
+    template void Mapper<FE>::PublishRejection(const events::LoopDetected&, events::LoopKind,             \
+                                               events::LoopRejectionReason, const CorrectionCheck&,       \
+                                               const CorrectionCheck&, double, double);
 
 INSTANTIATE_MAPPER_LOOP(features::OrbFeatureExtractor)
 

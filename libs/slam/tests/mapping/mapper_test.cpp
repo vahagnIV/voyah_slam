@@ -5144,5 +5144,141 @@ TEST_F(MapperMergeTest, ChainedMergesThreeMaps) {
     EXPECT_EQ(TakeCaptured().size(), 2u);
     EXPECT_EQ(mapper_.num_keyframes(), all.size() + 1);
 }
+
+// Verify before publish for merges (MERGE-01, D-09): the merge runs on copies
+// of both maps; a bar of 0 drops it as soon as one observation of the weld is
+// an outlier. The scene's true merge has no weld outlier (the weld absorbs the
+// 1 deg / 4 cm error of MergeS()), so the rejected merge is a false one: every
+// tenth point pair of the detection is matched to a wrong point, as a
+// look-alike place would.
+class MapperMergeRejectTest : public MapperMergeTest {
+protected:
+    explicit MapperMergeRejectTest(double max_outlier_share = 0.0)
+        : MapperMergeTest(RejectOptions(max_outlier_share)) {}
+
+    static MapperOptions RejectOptions(double max_outlier_share) {
+        MapperOptions options = SceneOptions(/*cull_frames=*/false);
+        options.loop.max_outlier_share = max_outlier_share;
+        return options;
+    }
+
+    // Both maps, the active map and the counters of a merge that must not
+    // happen, compared before and after.
+    struct MergeState {
+        MapperTestAccess::MapDigest map_one;
+        MapperTestAccess::MapDigest map_two;
+        std::vector<map::MapId> map_ids;
+        std::optional<map::MapId> active;
+        map::MapId current{0};
+        size_t merges = 0;
+        size_t keyframes = 0;
+        size_t points = 0;
+        uint64_t built = 0;
+    };
+    [[nodiscard]] MergeState StateOfMaps() const {
+        MergeState state;
+        state.map_one = MapperTestAccess::Digest(mapper_, map::MapId{1});
+        state.map_two = MapperTestAccess::Digest(mapper_, map::MapId{2});
+        state.map_ids = MapperTestAccess::MapIds(mapper_);
+        state.active = MapperTestAccess::ActiveMap(mapper_);
+        state.current = mapper_.current_map_id();
+        state.merges = mapper_.num_merges();
+        state.keyframes = mapper_.num_keyframes();
+        state.points = mapper_.num_map_points();
+        state.built = mapper_.num_transactions_built();
+        return state;
+    }
+    void ExpectMergeState(const MergeState& before) const {
+        EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map::MapId{1}) == before.map_one);
+        EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map::MapId{2}) == before.map_two);
+        EXPECT_EQ(MapperTestAccess::MapIds(mapper_), before.map_ids);
+        EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), before.active);
+        EXPECT_EQ(mapper_.current_map_id(), before.current);
+        EXPECT_EQ(mapper_.num_merges(), before.merges);
+        EXPECT_EQ(mapper_.num_keyframes(), before.keyframes);
+        EXPECT_EQ(mapper_.num_map_points(), before.points);
+        EXPECT_EQ(mapper_.num_transactions_built(), before.built);
+        EXPECT_EQ(atlas_.map_ids(), (std::vector<map::MapId>{map::MapId{1}, map::MapId{2}}));
+        EXPECT_EQ(atlas_.active_map(), map::MapId{2});
+    }
+
+    // MergePairs() with every tenth pair's match point exchanged for the next
+    // such pair's.
+    [[nodiscard]] std::vector<std::pair<map::MapPointId, map::MapPointId>> WrongMergePairs() const {
+        auto pairs = MergePairs();
+        std::vector<size_t> wrong;
+        for (size_t i = 0; i < pairs.size(); i += 10) wrong.push_back(i);
+        std::vector<map::MapPointId> match_points;
+        for (const size_t i : wrong) match_points.push_back(pairs[i].second);
+        for (size_t k = 0; k < wrong.size(); ++k) pairs[wrong[k]].second = match_points[(k + 1) % wrong.size()];
+        return pairs;
+    }
+    void PublishFalseMerge() { PublishLoop(Query().id, Match().id, MergeS(), WrongMergePairs(), 2, 1); }
+
+    // The false merge, published and drained: the one LoopRejected it must
+    // give (no MapTransaction).
+    [[nodiscard]] Rejection ExpectOneMergeRejection() {
+        PublishFalseMerge();
+        Drain();
+        const std::vector<Published> published = TakeCaptured();
+        EXPECT_EQ(published.size(), 1u);
+        if (published.size() != 1 || !published[0].rejection) {
+            ADD_FAILURE() << "no LoopRejected";
+            return {};
+        }
+        EXPECT_EQ(published[0].type, events::EventType::LoopRejected);
+        EXPECT_EQ(published[0].map_id, map::MapId{2});  // the absorbed (query) map
+        const Rejection& r = *published[0].rejection;
+        EXPECT_EQ(r.kind, events::LoopKind::Merge);
+        EXPECT_EQ(r.query_map_id, map::MapId{2});
+        EXPECT_EQ(r.match_map_id, map::MapId{1});
+        EXPECT_EQ(r.query_frame, Query().id);
+        EXPECT_EQ(r.match_frame, Match().id);
+        return r;
+    }
+
+    // A later FrameTracked of map 2 (still active, epoch 0) creates a Frame.
+    void ExpectMapTwoKeepsMapping() {
+        const size_t keyframes = mapper_.num_keyframes();
+        PublishReturnFrameTracked(2, 0, replica().keyframe(frames_.back().id)->observations);
+        Drain();
+        const std::vector<Published> created = TakeCaptured();
+        ASSERT_FALSE(created.empty());
+        for (const Published& transaction : created) {
+            EXPECT_EQ(transaction.map_id, map::MapId{2});
+            EXPECT_EQ(transaction.map_epoch, 0u);
+        }
+        EXPECT_EQ(mapper_.num_keyframes(), keyframes + 1);
+    }
+};
+
+TEST_F(MapperMergeRejectTest, RejectedMergeKeepsBothMaps) {
+    BuildMergeScene();
+    ASSERT_FALSE(HasFatalFailure());
+    const MergeState before = StateOfMaps();
+    ASSERT_FALSE(before.map_one.frames.empty());
+    ASSERT_FALSE(before.map_two.frames.empty());
+    ASSERT_EQ(before.active, map::MapId{2});
+    ASSERT_EQ(before.merges, 0u);
+
+    const Rejection r = ExpectOneMergeRejection();
+    ASSERT_FALSE(HasFailure());
+    EXPECT_EQ(r.reason, events::LoopRejectionReason::OutlierShare);
+    EXPECT_TRUE(r.evaluated);
+    EXPECT_TRUE(std::isfinite(r.outlier_share));
+    EXPECT_GT(r.outlier_share, 0.0);
+    EXPECT_TRUE(std::isfinite(r.outlier_share_before));
+    EXPECT_DOUBLE_EQ(r.max_outlier_share, 0.0);
+    EXPECT_GT(r.num_observations, 0u);
+    RecordProperty("weld_share_before",
+                   std::to_string(r.outlier_share) + " (before " + std::to_string(r.outlier_share_before) + ") of " +
+                       std::to_string(r.num_observations));
+
+    ExpectMergeState(before);
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 1u);
+    ExpectReplicaConsistent();
+    ExpectMapTwoKeepsMapping();
+}
+
 } // namespace
 } // namespace voyahslam::mapping
