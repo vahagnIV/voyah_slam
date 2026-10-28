@@ -65,6 +65,12 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
         log_->debug("Merge of Frame {} with Frame {}: invalid similarity, ignored", query.value, match.value);
         return;
     }
+    // The LoopCloser may have published this place pair again before it saw the
+    // Mapper reject it: no copy for a repeat.
+    if (RecentlyRejected(event)) {
+        log_->debug("Merge of Frame {} with Frame {}: region rejected recently, ignored", query.value, match.value);
+        return;
+    }
     const bool fix_scale = detail::BinocularOf<TFeatureExtractor>(query_record->frame.measurement()) != nullptr;
 
     // 1. The windows, each in its map (ORB-SLAM3 builds them before moving
@@ -145,8 +151,11 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
         return std::visit([](const auto& measurement) { return measurement.timestamp(); },
                           FindKeyFrame(frame)->measurement());
     };
-    if (const std::optional<events::LoopRejectionReason> verdict = Verdict(weld)) {
-        const events::LoopRejectionReason reason = *verdict;
+    const std::optional<events::LoopRejectionReason> verdict = Verdict(weld);
+    const bool dry_run = options_.loop.dry_run;
+    if (verdict || dry_run) {
+        // Dropped, or only measured (a dry run discards whatever the verdict was).
+        const events::LoopRejectionReason reason = dry_run ? events::LoopRejectionReason::DryRun : *verdict;
         // Nothing of it was published: both copies go (the live maps and the
         // active map are untouched), the transaction is not one that was built.
         const double query_timestamp = timestamp_of(query);
@@ -155,15 +164,15 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
         num_transactions_built_.fetch_sub(1, std::memory_order_acq_rel);
         ResetTransactionScratch();
         PublishRejection(event, events::LoopKind::Merge, reason, weld, before, query_timestamp, match_timestamp);
+        RememberRejection(event, merge_window);
         log_->info(
-            "Merge rejected: map {} Frame {} (t={:.3f}) with map {} Frame {} (t={:.3f}): {}, outlier share weld "
-            "{:.4f} (before {:.4f}, pre-weld {:.4f}, post-weld {:.4f}) of {} observations, bar {:.4f}, work copy "
-            "{:.1f} ms, {:.1f} ms total",
-            absorbed_id.value, query.value, query_timestamp, target_id.value, match.value, match_timestamp,
-            reason == events::LoopRejectionReason::OutlierShare ? "outlier share above the bar"
-                                                                 : "verification could not be evaluated",
-            weld.outlier_share, before.outlier_share, pre_weld.outlier_share, post_weld.outlier_share,
-            weld.num_observations, options_.loop.max_outlier_share, copy_ms, detail::MillisecondsSince(start));
+            "Merge {}: map {} Frame {} (t={:.3f}) with map {} Frame {} (t={:.3f}): verdict {}, outlier share weld {:.4f} "
+            "(before {:.4f}, pre-weld {:.4f}, post-weld {:.4f}) of {} observations, bar {:.4f}, minimum {} "
+            "observations, work copy {:.1f} ms, {:.1f} ms total",
+            dry_run ? "dry run" : "rejected", absorbed_id.value, query.value, query_timestamp, target_id.value,
+            match.value, match_timestamp, detail::VerdictText(verdict), weld.outlier_share, before.outlier_share,
+            pre_weld.outlier_share, post_weld.outlier_share, weld.num_observations, options_.loop.max_outlier_share,
+            options_.loop.min_verification_observations, copy_ms, detail::MillisecondsSince(start));
         return;
     }
 

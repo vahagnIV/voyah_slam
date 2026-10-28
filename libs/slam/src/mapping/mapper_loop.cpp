@@ -58,6 +58,12 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
         log_->debug("LoopDetected {} -> {}: loop already closed, ignored", query.value, match.value);
         return;
     }
+    // The LoopCloser may have published this place pair again before it saw the
+    // Mapper reject it: no copy for a repeat.
+    if (RecentlyRejected(event)) {
+        log_->debug("LoopDetected {} -> {}: region rejected recently, ignored", query.value, match.value);
+        return;
+    }
     const bool fix_scale = detail::BinocularOf<TFeatureExtractor>(query_record->frame.measurement()) != nullptr;
 
     // 1. The window: the query and its connected Frames (CorrectLoop calls
@@ -68,7 +74,8 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
         window.push_back(frame);
     }
     std::vector<map::FrameId> verified = window;
-    for (const map::FrameId frame : MatchWindow(match)) {
+    const std::vector<map::FrameId> match_window = MatchWindow(match);
+    for (const map::FrameId frame : match_window) {
         if (std::find(verified.begin(), verified.end(), frame) == verified.end()) {
             verified.push_back(frame);
         }
@@ -112,8 +119,11 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
                           FindKeyFrame(frame)->measurement());
     };
     const double max_share = options_.loop.max_outlier_share;
-    if (const std::optional<events::LoopRejectionReason> verdict = Verdict(after)) {
-        const events::LoopRejectionReason reason = *verdict;
+    const std::optional<events::LoopRejectionReason> verdict = Verdict(after);
+    const bool dry_run = options_.loop.dry_run;
+    if (verdict || dry_run) {
+        // Dropped, or only measured (a dry run discards whatever the verdict was).
+        const events::LoopRejectionReason reason = dry_run ? events::LoopRejectionReason::DryRun : *verdict;
         // Nothing of it was published: the copy goes, the transaction is not
         // one that was built (num_transactions_built() counts published ones).
         const double query_timestamp = timestamp_of(query);
@@ -122,14 +132,23 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
         num_transactions_built_.fetch_sub(1, std::memory_order_acq_rel);
         ResetTransactionScratch();
         PublishRejection(event, events::LoopKind::Loop, reason, after, before, query_timestamp, match_timestamp);
-        log_->info(
-            "Loop rejected: Frame {} (t={:.3f}) with Frame {} (t={:.3f}): {}, outlier share {:.4f} (before "
-            "{:.4f}) of {} observations, bar {:.4f}, work copy {:.1f} ms, {:.1f} ms total",
-            query.value, query_timestamp, match.value, match_timestamp,
-            reason == events::LoopRejectionReason::OutlierShare ? "outlier share above the bar"
-                                                                 : "verification could not be evaluated",
-            after.outlier_share, before.outlier_share, after.num_observations, max_share, copy_ms,
-            detail::MillisecondsSince(start));
+        RememberRejection(event, match_window);
+        if (dry_run) {
+            log_->info(
+                "Loop dry run: Frame {} (t={:.3f}) with Frame {} (t={:.3f}): verdict {}, outlier share {:.4f} "
+                "(before {:.4f}) of {} observations, bar {:.4f}, minimum {} observations, work copy {:.1f} ms, "
+                "{:.1f} ms total",
+                query.value, query_timestamp, match.value, match_timestamp, detail::VerdictText(verdict),
+                after.outlier_share, before.outlier_share, after.num_observations, max_share,
+                options_.loop.min_verification_observations, copy_ms, detail::MillisecondsSince(start));
+        } else {
+            log_->info(
+                "Loop rejected: Frame {} (t={:.3f}) with Frame {} (t={:.3f}): {}, outlier share {:.4f} (before "
+                "{:.4f}) of {} observations, bar {:.4f}, work copy {:.1f} ms, {:.1f} ms total",
+                query.value, query_timestamp, match.value, match_timestamp, detail::VerdictText(verdict),
+                after.outlier_share, before.outlier_share, after.num_observations, max_share, copy_ms,
+                detail::MillisecondsSince(start));
+        }
         return;
     }
 
@@ -218,10 +237,56 @@ std::optional<events::LoopRejectionReason> Mapper<TFeatureExtractor>::Verdict(co
     if (!check.evaluated) {
         return events::LoopRejectionReason::EvaluationFailed;
     }
+    if (check.num_observations < options_.loop.min_verification_observations) {
+        return events::LoopRejectionReason::TooFewObservations;
+    }
     if (check.outlier_share > options_.loop.max_outlier_share) {
         return events::LoopRejectionReason::OutlierShare;
     }
     return std::nullopt;
+}
+
+template <typename TFeatureExtractor>
+bool Mapper<TFeatureExtractor>::RecentlyRejected(const events::LoopDetected& event) const {
+    if (recent_rejections_.empty()) {
+        return false;
+    }
+    // The query's covisible Frames, looked up once if a rejection needs them.
+    std::optional<std::set<map::FrameId>> query_covisible;
+    for (const RecentRejection& rejected : recent_rejections_) {
+        if (rejected.query_map != event.query_map_id || rejected.match_map != event.match_map_id ||
+            !rejected.match_window.contains(event.match_frame)) {
+            continue;
+        }
+        if (rejected.query == event.query_frame) {
+            return true;
+        }
+        if (!query_covisible) {
+            query_covisible.emplace();
+            for (const auto& [frame, shared] :
+                 Active().covisibility.Covisible(event.query_frame, std::numeric_limits<size_t>::max())) {
+                query_covisible->insert(frame);
+            }
+        }
+        if (query_covisible->contains(rejected.query)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename TFeatureExtractor>
+void Mapper<TFeatureExtractor>::RememberRejection(const events::LoopDetected& event,
+                                                  const std::vector<map::FrameId>& match_window) {
+    const size_t capacity = options_.loop.max_recent_rejections;
+    if (capacity == 0) {
+        return;
+    }
+    recent_rejections_.push_back({event.query_map_id, event.match_map_id, event.query_frame,
+                                  std::set<map::FrameId>(match_window.begin(), match_window.end())});
+    while (recent_rejections_.size() > capacity) {
+        recent_rejections_.pop_front();
+    }
 }
 
 template <typename TFeatureExtractor>
@@ -542,6 +607,9 @@ void Mapper<TFeatureExtractor>::FinishCorrection(events::MapTransaction<TFeature
         const;                                                                                            \
     template std::optional<events::LoopRejectionReason> Mapper<FE>::Verdict(const CorrectionCheck&)       \
         const;                                                                                            \
+    template bool Mapper<FE>::RecentlyRejected(const events::LoopDetected&) const;                        \
+    template void Mapper<FE>::RememberRejection(const events::LoopDetected&,                              \
+                                                const std::vector<map::FrameId>&);                        \
     template void Mapper<FE>::PublishRejection(const events::LoopDetected&, events::LoopKind,             \
                                                events::LoopRejectionReason, const CorrectionCheck&,       \
                                                const CorrectionCheck&, double, double);

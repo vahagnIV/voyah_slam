@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <variant>
+#include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/features/measurement.h>
 #include <voyahslam/features/stereo_rig.h>
 #include <voyahslam/geometry/rigid_transformation.h>
@@ -89,6 +90,24 @@ inline bool IsValidSim3(const geometry::Sim3& S) {
 inline double MillisecondsSince(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
         .count();
+}
+
+// A correction's verdict as a log phrase (nullopt: accepted).
+inline const char* VerdictText(std::optional<events::LoopRejectionReason> verdict) {
+    if (!verdict) {
+        return "would be accepted";
+    }
+    switch (*verdict) {
+        case events::LoopRejectionReason::OutlierShare:
+            return "outlier share above the bar";
+        case events::LoopRejectionReason::TooFewObservations:
+            return "too few observations to judge it";
+        case events::LoopRejectionReason::EvaluationFailed:
+            return "verification could not be evaluated";
+        case events::LoopRejectionReason::DryRun:
+            return "dry run";
+    }
+    return "unknown";
 }
 
 } // namespace voyahslam::mapping::detail

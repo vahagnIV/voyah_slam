@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -70,6 +71,24 @@ struct LoopCorrectionOptions {
     // cannot be evaluated. 1.0 accepts every evaluated correction, until the
     // corridor1 dry run sets the value (plan 02-10). Fraction in [0, 1].
     double max_outlier_share = 1.0;
+    // A loop or merge whose verified windows hold fewer observations than this
+    // cannot be judged and is dropped as events::LoopRejectionReason::
+    // TooFewObservations (fail closed, D-20). 0 judges any evaluated correction;
+    // the corridor1 dry run sets the value (plan 02-10).
+    size_t min_verification_observations = 0;
+    // Measurement mode, not for production: every loop and merge that passes the
+    // guards is attempted on the copy, measured and always discarded, announced as
+    // LoopRejected with reason DryRun (the shares and the observation count say
+    // what was measured). The map never changes, so true returns and look-alikes
+    // are measured on the uncorrected map; the LoopCloser ignores DryRun, so it
+    // keeps detecting on that map. Discards are counted in num_corrections_rejected().
+    bool dry_run = false;
+    // The Mapper ignores a LoopDetected whose query is a recently rejected query
+    // (or covisible with it) and whose match is in that rejection's match window
+    // (events the LoopCloser published before it saw the rejection), before any
+    // copy. At most this many rejections (dry-run discards included) are kept,
+    // oldest forgotten first; 0 disables the guard.
+    size_t max_recent_rejections = 64;
 };
 
 // The Atlas (map-merging spec sections 1, 5). Values from ORB-SLAM3.
@@ -745,6 +764,21 @@ private:
     // (EvaluationFailed, D-20); a share above loop.max_outlier_share (a share equal
     // to it is accepted) is OutlierShare.
     [[nodiscard]] std::optional<events::LoopRejectionReason> Verdict(const CorrectionCheck& check) const;
+    // A rejected (or dry-run) correction's place pair, kept so that a queued repeat
+    // of it is ignored before it pays for a copy: the query, its map, the match map
+    // and the match's window.
+    struct RecentRejection {
+        map::MapId query_map;
+        map::MapId match_map;
+        map::FrameId query;
+        std::set<map::FrameId> match_window;
+    };
+    // `event` repeats a recent rejection: same maps, its match in the stored match
+    // window, its query the stored query or covisible with it in the active map.
+    [[nodiscard]] bool RecentlyRejected(const events::LoopDetected& event) const;
+    // Remembers the rejection of `event` (whose match window was `match_window`),
+    // keeping at most loop.max_recent_rejections.
+    void RememberRejection(const events::LoopDetected& event, const std::vector<map::FrameId>& match_window);
     // Publishes a LoopRejected for a dropped correction of `kind` (map_id = the
     // query map) and counts it.
     void PublishRejection(const events::LoopDetected& event, events::LoopKind kind,
@@ -891,6 +925,7 @@ private:
     std::atomic<size_t> num_global_ba_rejected_{0};
     std::atomic<size_t> num_merges_{0};
     std::atomic<size_t> num_corrections_rejected_{0};
+    std::deque<RecentRejection> recent_rejections_;  // oldest first; Mapper thread only
 
     std::atomic<MapperState> state_{MapperState::Initializing};  // Mapping iff a map is active
     // The map last made active (0 before the first): the active one while
