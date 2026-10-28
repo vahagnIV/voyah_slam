@@ -127,7 +127,7 @@ Merge scene (4 + 10 Frames windows, 7000 observations in the weld problem), shar
 |---|---|---|---|---|
 | true pairs, 1 deg / 4 cm similarity error | 0.0411 | 0.2839 | **0.0000** | 0.0000 |
 | every 10th pair matched to a wrong point | 0.0411 | 0.2839 | **0.0286** | 0.0000 |
-| every 5th / 3rd / 20th / 50th pair wrong | 0.0411-0.0411 | 0.2839 | 0.0567 / 0.0943 / 0.0143 / 0.0057 | 0.0000 |
+| every 50th / 20th / 5th / 3rd pair wrong | 0.0411 | 0.2839 | 0.0057 / 0.0143 / 0.0567 / 0.0943 | 0.0000 |
 
 Reading: the weld's own share grows with the fraction of wrong pairs, while the share measured after the weld stays 0.0000 (RESEARCH Pitfall 4 confirmed: it under-reports). But the weld also absorbs a wrong similarity: the true pairs with a displaced similarity (tried 0.1 m, nothing larger since a displaced similarity is accepted at bar 0) give weld share 0.0000, so the weld's share separates wrong *pairs* and not a wrong *similarity*. The pre-weld share (0.2839) sees the similarity's error but is the same for the true and the false merge here (it is dominated by the similarity). Neither number is calibrated; the corridor1 dry run decides.
 
