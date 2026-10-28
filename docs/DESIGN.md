@@ -2702,6 +2702,47 @@ still use the vocabulary). Every Frame of
     true return: in the fix-round-1 smoke it rejected 70–188 true-return
     candidates per run, 0.1–1.0 m apart. Large mono rotation drift would do
     the same (TODO).
+- **Drift consistency (LOOP-04, 0.10.0; Phase 2, user decisions 2026-10-11
+  and 2026-10-27; loops only).** The candidate's Sim3 is compared with the
+  map's own relative pose of the two Frames. With `M = T_cw(query) ·
+  T_cw(match)⁻¹` and the candidate's `S_query_match`, the residual is `E =
+  M⁻¹ ∘ S_query_match`: its rotation angle `acos((trace(E.R) − 1) / 2)` (the
+  argument clamped to [−1, 1]; one total angle, no per-axis split: the
+  per-axis guard of ORB-SLAM3's visual-inertial "BAD LOOP" check needs
+  gravity), its translation `‖E.t‖` (= `‖t_S − t_M‖` in query map units) and
+  `|log E.scale|` (0 in stereo, where the scale is fixed to 1).
+  `MeasureDrift` computes it, `ExceedsDrift` compares it (D-10): a candidate
+  is rejected when any component exceeds `floor + rate × path` (the three
+  floors and rates are `DriftBounds`; a residual exactly at the bound
+  passes; a non-finite component fails closed). The **path** (D-11,
+  `MeasurePath`) is the sum of camera-centre distances between consecutive
+  surviving Frames, by FrameId, from the match to the query in the
+  LoopCloser's replica (it also reports the median spacing and the Frame
+  count); a culled Frame is skipped, so culling shortens the polyline (the
+  bound gets stricter, never looser), and after a merge the ids of the two
+  maps interleave, so the sum over-counts (the safe direction for true
+  loops). The bounds are `LoopCloserOptions::monocular_drift` and
+  `binocular_drift` (D-12), chosen by the query's measurement type, so the
+  code path is shared and only the numbers differ; **every field is +∞ by
+  default** (measure only) until plan 02-10 sets the corridor1 values (D-13).
+  The gate runs at the three places the normal gate runs (D-03): on every
+  candidate (`VerifyCandidates`, with the optimized Sim3, **before** the
+  normal gate), on every covisible confirmation (with the neighbour's Sim3
+  over the path to the neighbour) and on every later query's confirmation
+  (`RefineCommonRegion`, with the refined Sim3). A rejected candidate does
+  `continue`, so the next one can still win; rejections go to
+  `CommonRegionStats::drift_rejections` and are logged ("Drift gate: …"), and
+  the winner's residual is `CommonRegion::drift`. Merges are not drift-gated
+  (two maps share no world to drift in). Gate order per loop candidate:
+  ORB-SLAM3's gates, then drift, then normals. Because a neighbour's Sim3 is
+  the query's moved by their relative pose in the map, its residual `E` equals
+  the candidate's (the lever arm cancels); the confirmation site differs from
+  the candidate site only by the path, so its bound is the same line read at
+  a shorter path. Test anchors: a displaced same-heading look-alike (region
+  A moved 40 m, every image that of a true revisit) is published at L3 with
+  the gate off and never collects a confirmation with it; the opposite-facing
+  region (map 180° apart, Sim3 about 0°, like 2262→1587) is rejected by the
+  rotation bound with the normal gate off.
 - **`LoopDetected`** (priority: it interrupts the Mapper's local BA, unless a
   loop was already published at the replica's current epoch — a repeat found
   before its correction arrived, which the Mapper drops anyway; 2026-10-10):
@@ -3797,6 +3838,9 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-10-27 | **Verification fails closed on thin windows (D-20).** `min_verification_observations` (0 until plan 02-10): fewer observations in the checked windows drops a loop or merge as `TooFewObservations`. | A share over a handful of observations is not evidence; with the unevaluable case (`EvaluationFailed`) it completes the fail-closed rule. The value is measured, not guessed. |
 | 2026-10-27 | **Dry-run measurement mode.** `LoopCorrectionOptions::dry_run` attempts every guarded loop and merge on the copy, measures it and always discards it as `DryRun`; the LoopCloser ignores `DryRun`. Off by default, set only behind an app flag. | After one false correction later true returns are measured in a corrupted map, so a run that corrects cannot measure the bar; the dry run measures true returns and look-alikes on the uncorrected map (RESEARCH Critical Finding 2). |
 | 2026-10-27 | **Recently rejected guard in the Mapper.** The Mapper remembers the last 64 rejected or dry-run place pairs (query, maps, match window) and ignores a `LoopDetected` of the same pair or a covisible query before any copy (`max_recent_rejections`, 0 disables). | The LoopCloser's memory (D-07) acts only on candidates it has not yet published; events already queued at the Mapper would each cost a copy and a correction (RESEARCH Pitfall 9). The two memories are independent, so neither depends on the other's timing. |
+| 2026-10-27 | **Drift-consistency check (Phase 2, D-03, D-10, D-11, D-12; LOOP-04).** Implemented in the LoopCloser as `MeasurePath` / `MeasureDrift` / `ExceedsDrift` over `LoopCloserOptions::monocular_drift` and `binocular_drift` (`DriftBounds`: floor + rate × path for rotation angle, translation and \|log scale\|); applied to every candidate, covisible confirmation and later-query refinement of a loop, before the normal gate; merges are not gated. Bounds are +∞ until plan 02-10. | The alternative is LOOP-02's distance-only bound, out of scope by D-02; ORB-SLAM3's per-axis guard needs gravity, so one total angle. The path is the Frame-order polyline (D-11), cheap and available in the replica; the cost is that culling shortens it and merges interleave ids (documented in "Detection (LoopCloser)"). |
+| 2026-10-27 | **Normal gate kept unchanged (D-04).** `max_normal_disagreement` stays 0.5 and the normal gate is not bypassed; its removal is a later decision on corridor1 numbers (TODO). | The drift gate and the normal gate overlap on the opposite-facing case; whether the normal gate is then redundant is for the numbers to show. |
+| 2026-10-27 | **Gate composition: the drift gate is added alongside the normal gate.** A loop candidate now passes three geometric tests in order: ORB-SLAM3's gates, drift, normals (assumption-delta decision of plan 02-06). Accepted debt: two geometric loop gates overlap. What would force a promote (drop one): corridor1 numbers showing the normal gate rejects nothing the drift gate does not. | D-04 (locked) keeps the normal gate and D-01 builds both mechanisms; plan 02-07's per-candidate records carry a drift measurement for every candidate and confirmation, so the overlap can be measured. |
 
 ## 9. Open Questions
 

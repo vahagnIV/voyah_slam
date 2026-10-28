@@ -736,7 +736,11 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
 
       The normal gate's map-frame weakness (see "Loop closing") disappears
       once no false correction gets through, so retest the gate after the fix.
-- [ ] **Drift-consistency check for loops (user decision, 2026-10-11).**
+- [x] **Drift-consistency check for loops (user decision, 2026-10-11).**
+      Implemented in Phase 2 plan 02-06 (`MeasureDrift` / `ExceedsDrift`, bounds
+      in `LoopCloserOptions::monocular_drift` / `binocular_drift`, infinite
+      until measured); the defaults are measured in plans 02-09 / 02-10.
+      Original item:
       Reject a loop whose correction cannot be explained by drift. Compare
       the loop's Sim3 with the map's own estimate of the query–match pose,
       and reject the loop when the difference exceeds what drift could
@@ -756,6 +760,10 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
         idea.
       - **Merges:** the check does not apply, because two maps share no
         world. They need verify-before-publish instead (item 2 above).
+- [ ] **Remove the normal gate if drift consistency makes it redundant.**
+      Decide on the corridor1 numbers in a later phase (Phase 2 D-04, deferred):
+      if the normal gate rejects nothing the drift gate does not, drop it and
+      its map-frame weakness (see "Loop closing").
 
 ## Relocalization (roadmap step 3, 2026-10-08)
 
