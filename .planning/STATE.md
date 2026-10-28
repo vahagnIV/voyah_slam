@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
 status: executing
-stopped_at: Completed 02-06-PLAN.md
-last_updated: "2026-10-28T01:39:56.802Z"
+stopped_at: Completed 02-07-PLAN.md
+last_updated: "2026-10-28T02:19:13.548Z"
 last_activity: 2026-10-28
 last_activity_desc: Phase 02 execution started
-state_head: 6cf0bc295d4b8df6b19dcc2db63583466f047409
+state_head: 63a47420e4417a273e7818b34d2888e16304ccc5
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 29
+  completed_plans: 30
   percent: 14
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-10-12)
 ## Current Position
 
 Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
-Plan: 7 of 13
+Plan: 8 of 13
 Status: Ready to execute
 Last activity: 2026-10-28 — Phase 02 execution started
 
@@ -85,6 +85,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 02 P04 | 50 min | 3 tasks | 9 files |
 | Phase 02 P05 | 65min | 3 tasks | 8 files |
 | Phase 02 P06 | 65 min | 3 tasks | 7 files |
+| Phase 02 P07 | 50min | 3 tasks | 14 files |
 
 ## Accumulated Context
 
@@ -142,6 +143,7 @@ Recent decisions affecting current work:
 - [Phase 02]: Open for plan 02-09 review: should EvaluationFailed / TooFewObservations rejections be remembered (suppressed) or retried later?
 - [Phase 02]: D-10/D-12 (02-06): drift residual E = M^-1 o S_query_match; rotation acos clamped, translation, |log scale|; rejected when strictly above floor + rate x Frame-order path; non-finite fails closed; bounds infinite until 02-10
 - [Phase 02]: D-03/D-04 (02-06): drift gate at candidate, covisible confirmation and refinement sites, loops only, before the normal gate; normal gate unchanged (add alongside, removal deferred)
+- [Phase 02]: D-17/D-21: the LoopCloser records every candidate, covisible confirmation and later-query refinement as plain data (gates reached, normals, drift residual with path, timestamps, rejecting LoopGate) and publishes them as one opt-in events::LoopCandidates per query (LoopCloserOptions::publish_candidates, false by default); EventType::LoopCandidates sits after LoopRejected, before TrackingLost
 
 ### Pending Todos
 
@@ -168,6 +170,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-28T01:39:56.754Z
-Stopped at: Completed 02-06-PLAN.md
+Last session: 2026-10-28T02:19:13.499Z
+Stopped at: Completed 02-07-PLAN.md
 Resume file: None
