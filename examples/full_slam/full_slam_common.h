@@ -2,6 +2,7 @@
 #define VOYAHSLAM_EXAMPLES_FULL_SLAM_FULL_SLAM_COMMON_H
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -12,13 +13,20 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <utility>
+#include <vector>
 #include <Eigen/Geometry>
 #include <voyahslam/bow/vocabulary.h>
 #include <voyahslam/events/async_observer.h>
 #include <voyahslam/events/frame_tracked.h>
+#include <voyahslam/events/loop_candidates.h>
+#include <voyahslam/events/loop_detected.h>
+#include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/mapping/map_follower.h>
 #include <voyahslam/mapping/map_snapshot.h>
 #include <voyahslam/mapping/mapper.h>
@@ -58,6 +66,13 @@ struct Options {
     // Frames fed as measurements without features, at their own timestamps
     // (a simulated camera blackout); empty: none.
     std::optional<FrameRange> drop_frames;
+    // Loop diagnosis: every loop / merge candidate, detection and Mapper
+    // rejection as one CSV row (needs loop closing); empty: none.
+    std::filesystem::path loop_csv;
+    // Measurement mode: every loop and merge correction is attempted, measured
+    // and discarded (MapperOptions::loop.dry_run); changes nothing without loop
+    // closing.
+    bool loop_dry_run = false;
 };
 
 // True if the key returned by voyahviz::ImageWindow::WaitKey() asks to quit.
@@ -80,12 +95,12 @@ inline std::optional<FrameRange> ParseFrameRange(const std::string& text) {
 
 // Usage: <program> <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]
 //                  [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]
-//                  [--no_global_ba] [--drop_frames a:b]
+//                  [--no_global_ba] [--drop_frames a:b] [--loop_csv <file>] [--loop_dry_run]
 inline Options ParseOptions(int argc, char** argv) {
     auto usage = [argv]() {
         std::cerr << "Usage: " << argv[0] << " <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]"
                   << " [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]"
-                  << " [--no_global_ba] [--drop_frames a:b]\n"
+                  << " [--no_global_ba] [--drop_frames a:b] [--loop_csv <file>] [--loop_dry_run]\n"
                   << "  --rate=R                  playback speed (1 = real time, 0 = as fast as possible)\n"
                   << "  --max-frames=N            stop after N frames\n"
                   << "  --show                    show frames with keypoints (q / Esc to quit)\n"
@@ -94,7 +109,10 @@ inline Options ParseOptions(int argc, char** argv) {
                   << "  --vocabulary <file.bin>   bag-of-words vocabulary (binary, see convert_vocabulary)\n"
                   << "  --loop_closing            enable loop closing (needs --vocabulary; off by default)\n"
                   << "  --no_global_ba            no global BA after a loop correction (essential graph only)\n"
-                  << "  --drop_frames a:b         feed frames a..b (inclusive, 0-based) without features\n";
+                  << "  --drop_frames a:b         feed frames a..b (inclusive, 0-based) without features\n"
+                  << "  --loop_csv <file>         write loop candidates, detections and rejections (CSV; needs --loop_closing)\n"
+                  << "  --loop_dry_run            measurement mode: attempt every loop and merge correction, measure,"
+                  << " discard (needs --loop_closing)\n";
         std::exit(EXIT_FAILURE);
     };
     Options options;
@@ -120,6 +138,12 @@ inline Options ParseOptions(int argc, char** argv) {
             options.loop_closing = true;
         } else if (arg == "--no_global_ba") {
             options.global_ba = false;
+        } else if (arg == "--loop_csv" && i + 1 < argc) {
+            options.loop_csv = argv[++i];
+        } else if (arg.rfind("--loop_csv=", 0) == 0) {
+            options.loop_csv = arg.substr(11);
+        } else if (arg == "--loop_dry_run") {
+            options.loop_dry_run = true;
         } else if (arg == "--drop_frames" || arg.rfind("--drop_frames=", 0) == 0) {
             if (arg == "--drop_frames" && i + 1 >= argc) usage();
             options.drop_frames = ParseFrameRange(arg == "--drop_frames" ? argv[++i] : arg.substr(14));
@@ -223,6 +247,273 @@ private:
     events::Listener listener_ = inbox_.GetListener();
     std::optional<uint32_t> section_;
     size_t num_poses_ = 0;
+};
+
+// Writes the loop diagnosis as CSV, one row per event: `candidate` for each
+// LoopCandidateRecord of a LoopCandidates (the LoopCloser's; needs
+// LoopCloserOptions::publish_candidates), `detected` for each LoopDetected (the
+// LoopCloser's), `rejected` for each LoopRejected (the Mapper's, dry-run
+// discards included). Timestamps are the Frames' measurement times in seconds,
+// so a row maps to an image index; a cell that does not apply is empty. Reads
+// the events through its own inbox, polled on the caller's thread; every other
+// event (MapTransactions, ...) is released untouched at each poll.
+class LoopCsvWriter {
+public:
+    explicit LoopCsvWriter(const std::filesystem::path& path) : out_(path), inbox_("LoopCsvWriter") {
+        if (!out_) throw std::runtime_error("cannot write " + path.string());
+        for (size_t i = 0; i < kColumns.size(); ++i) out_ << (i == 0 ? "" : ",") << kColumns[i];
+        out_ << "\n";
+    }
+
+    // Before the LoopCloser and the Mapper start.
+    events::AsyncObserver& inbox() { return inbox_; }
+
+    // Writes every pending event; each is released after its turn. A LoopDetected
+    // carries no timestamps and the LoopCloser publishes it just before the
+    // LoopCandidates of the same query, so it waits for them: written when they
+    // arrive, or without timestamps at the end of the next Poll().
+    void Poll() {
+        while (events::EventPtr event = listener_.GetNextEvent()) {
+            switch (event->type) {
+                case events::EventType::LoopCandidates:
+                    Write(static_cast<const events::LoopCandidates&>(*event));
+                    break;
+                case events::EventType::LoopDetected:
+                    Write(static_cast<const events::LoopDetected&>(*event));
+                    break;
+                case events::EventType::LoopRejected:
+                    Write(static_cast<const events::LoopRejected&>(*event));
+                    break;
+                default:
+                    break;
+            }
+        }
+        std::vector<Detected> still_waiting;
+        for (Detected& detected : waiting_) {
+            if (detected.polls_waited >= 1) {
+                WriteDetected(detected, nullptr);
+            } else {
+                ++detected.polls_waited;
+                still_waiting.push_back(detected);
+            }
+        }
+        waiting_ = std::move(still_waiting);
+    }
+
+    // After Stop(): the last Poll(), then every LoopDetected still waiting.
+    void Finish() {
+        Poll();
+        for (const Detected& detected : std::exchange(waiting_, {})) WriteDetected(detected, nullptr);
+        out_.flush();
+    }
+
+    [[nodiscard]] size_t num_rows() const { return num_rows_; }
+
+private:
+    static constexpr std::array<std::string_view, 34> kColumns = {
+        "event", "query_map", "query_frame", "query_t", "match_map", "match_frame", "match_t", "kind", "site",
+        "confirming_frame", "rejected_by", "bow", "ransac", "coarse", "optimized", "projection", "normal_pairs",
+        "normal_disagreement", "has_drift", "rotation_deg", "translation", "log_scale", "map_distance",
+        "claimed_distance", "path_length", "median_spacing", "path_frames", "sim3_scale", "reason",
+        "outlier_share", "outlier_share_before", "max_outlier_share", "num_observations", "evaluated"};
+
+    // One row: cells by column name, empty unless set.
+    class Row {
+    public:
+        explicit Row(std::string_view event) : cells_(kColumns.size()) { Set("event", event); }
+
+        void Set(std::string_view column, std::string_view text) { cells_[Index(column)] = std::string(text); }
+        void SetCount(std::string_view column, uint64_t value) { Set(column, std::to_string(value)); }
+        void SetNumber(std::string_view column, double value) {
+            std::ostringstream text;
+            text << std::setprecision(9) << value;
+            Set(column, text.str());
+        }
+        void SetTime(std::string_view column, double seconds) {
+            std::ostringstream text;
+            text << std::fixed << std::setprecision(9) << seconds;
+            Set(column, text.str());
+        }
+
+        void WriteTo(std::ostream& out) const {
+            for (size_t i = 0; i < cells_.size(); ++i) out << (i == 0 ? "" : ",") << cells_[i];
+            out << "\n";
+        }
+
+    private:
+        static size_t Index(std::string_view column) {
+            for (size_t i = 0; i < kColumns.size(); ++i) {
+                if (kColumns[i] == column) return i;
+            }
+            throw std::logic_error("unknown CSV column " + std::string(column));
+        }
+
+        std::vector<std::string> cells_;
+    };
+
+    // A LoopDetected's fields, kept while it waits for timestamps.
+    struct Detected {
+        map::MapId query_map{0};
+        map::MapId match_map{0};
+        map::FrameId query_frame{};
+        map::FrameId match_frame{};
+        double scale = 1.0;
+        int polls_waited = 0;
+    };
+
+    // The timestamps of the latest LoopCandidates.
+    struct LastCandidates {
+        map::MapId query_map{0};
+        map::FrameId query_frame{};
+        double query_t = 0.0;
+        std::vector<std::tuple<map::MapId, map::FrameId, double>> matches;
+    };
+
+    static const char* KindName(events::LoopKind kind) { return kind == events::LoopKind::Loop ? "Loop" : "Merge"; }
+
+    static const char* SiteName(events::LoopCandidateSite site) {
+        switch (site) {
+            case events::LoopCandidateSite::Candidate: return "Candidate";
+            case events::LoopCandidateSite::CovisibleConfirmation: return "CovisibleConfirmation";
+            case events::LoopCandidateSite::Refinement: return "Refinement";
+        }
+        return "?";
+    }
+
+    static const char* GateName(events::LoopGate gate) {
+        switch (gate) {
+            case events::LoopGate::None: return "None";
+            case events::LoopGate::NearQuery: return "NearQuery";
+            case events::LoopGate::BowMatches: return "BowMatches";
+            case events::LoopGate::Ransac: return "Ransac";
+            case events::LoopGate::CoarseProjection: return "CoarseProjection";
+            case events::LoopGate::Optimized: return "Optimized";
+            case events::LoopGate::Projection: return "Projection";
+            case events::LoopGate::Drift: return "Drift";
+            case events::LoopGate::Normals: return "Normals";
+        }
+        return "?";
+    }
+
+    static const char* ReasonName(events::LoopRejectionReason reason) {
+        switch (reason) {
+            case events::LoopRejectionReason::OutlierShare: return "OutlierShare";
+            case events::LoopRejectionReason::TooFewObservations: return "TooFewObservations";
+            case events::LoopRejectionReason::EvaluationFailed: return "EvaluationFailed";
+            case events::LoopRejectionReason::DryRun: return "DryRun";
+        }
+        return "?";
+    }
+
+    void Emit(const Row& row) {
+        row.WriteTo(out_);
+        ++num_rows_;
+    }
+
+    void Write(const events::LoopCandidates& candidates) {
+        last_ = LastCandidates{candidates.query_map_id, candidates.query_frame, candidates.query_timestamp, {}};
+        for (const events::LoopCandidateRecord& record : candidates.records) {
+            last_.matches.emplace_back(record.match_map_id, record.match_frame, record.match_timestamp);
+            Row row("candidate");
+            row.SetCount("query_map", candidates.query_map_id.value);
+            row.SetCount("query_frame", candidates.query_frame.value);
+            row.SetTime("query_t", candidates.query_timestamp);
+            row.SetCount("match_map", record.match_map_id.value);
+            row.SetCount("match_frame", record.match_frame.value);
+            row.SetTime("match_t", record.match_timestamp);
+            row.Set("kind", KindName(record.kind));
+            row.Set("site", SiteName(record.site));
+            row.SetCount("confirming_frame", record.confirming_frame.value);
+            row.Set("rejected_by", GateName(record.rejected_by));
+            row.SetCount("bow", record.bow_matches);
+            row.SetCount("ransac", record.ransac_inliers);
+            row.SetCount("coarse", record.coarse_projection);
+            row.SetCount("optimized", record.optimized_inliers);
+            row.SetCount("projection", record.projection_matches);
+            row.SetCount("normal_pairs", record.normal_pairs);
+            row.SetNumber("normal_disagreement", record.normal_disagreement);
+            row.SetCount("has_drift", record.has_drift ? 1 : 0);
+            if (record.has_drift) {
+                constexpr double kRadToDeg = 57.29577951308232;
+                row.SetNumber("rotation_deg", record.rotation_rad * kRadToDeg);
+                row.SetNumber("translation", record.translation);
+                row.SetNumber("log_scale", record.log_scale);
+                row.SetNumber("map_distance", record.map_distance);
+                row.SetNumber("claimed_distance", record.claimed_distance);
+                row.SetNumber("path_length", record.path_length);
+                row.SetNumber("median_spacing", record.median_spacing);
+                row.SetCount("path_frames", record.path_frames);
+            }
+            row.SetNumber("sim3_scale", record.sim3_scale);
+            Emit(row);
+        }
+        // The LoopDetected of this query, published just before.
+        std::vector<Detected> still_waiting;
+        for (const Detected& detected : waiting_) {
+            if (detected.query_map == candidates.query_map_id && detected.query_frame == candidates.query_frame) {
+                WriteDetected(detected, &last_);
+            } else {
+                still_waiting.push_back(detected);
+            }
+        }
+        waiting_ = std::move(still_waiting);
+    }
+
+    void Write(const events::LoopDetected& event) {
+        const Detected detected{event.query_map_id, event.match_map_id, event.query_frame, event.match_frame,
+                                event.S_query_match.scale, 0};
+        if (last_.query_map == detected.query_map && last_.query_frame == detected.query_frame) {
+            WriteDetected(detected, &last_);
+        } else {
+            waiting_.push_back(detected);
+        }
+    }
+
+    void WriteDetected(const Detected& detected, const LastCandidates* candidates) {
+        Row row("detected");
+        row.SetCount("query_map", detected.query_map.value);
+        row.SetCount("query_frame", detected.query_frame.value);
+        row.SetCount("match_map", detected.match_map.value);
+        row.SetCount("match_frame", detected.match_frame.value);
+        row.Set("kind", KindName(detected.query_map == detected.match_map ? events::LoopKind::Loop
+                                                                           : events::LoopKind::Merge));
+        row.SetNumber("sim3_scale", detected.scale);
+        if (candidates != nullptr) {
+            row.SetTime("query_t", candidates->query_t);
+            for (const auto& [map_id, frame, timestamp] : candidates->matches) {
+                if (map_id == detected.match_map && frame == detected.match_frame) {
+                    row.SetTime("match_t", timestamp);
+                    break;
+                }
+            }
+        }
+        Emit(row);
+    }
+
+    void Write(const events::LoopRejected& event) {
+        Row row("rejected");
+        row.SetCount("query_map", event.query_map_id.value);
+        row.SetCount("query_frame", event.query_frame.value);
+        row.SetTime("query_t", event.query_timestamp);
+        row.SetCount("match_map", event.match_map_id.value);
+        row.SetCount("match_frame", event.match_frame.value);
+        row.SetTime("match_t", event.match_timestamp);
+        row.Set("kind", KindName(event.kind));
+        row.Set("reason", ReasonName(event.reason));
+        row.SetNumber("outlier_share", event.outlier_share);
+        row.SetNumber("outlier_share_before", event.outlier_share_before);
+        row.SetNumber("max_outlier_share", event.max_outlier_share);
+        row.SetCount("num_observations", event.num_observations);
+        row.SetCount("evaluated", event.evaluated ? 1 : 0);
+        Emit(row);
+    }
+
+    std::ofstream out_;
+    events::AsyncObserver inbox_;
+    events::Listener listener_ = inbox_.GetListener();
+    LastCandidates last_;
+    std::vector<Detected> waiting_;
+    size_t num_rows_ = 0;
 };
 
 // Collects how late frames were delivered and how long loading and feature

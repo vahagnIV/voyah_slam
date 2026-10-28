@@ -10,6 +10,9 @@
 #   count  number of runs (>= 1)
 #   app flags are passed to the app after the fixed ones (--rate=0,
 #   --vocabulary, --trajectory_out), e.g. --loop_closing or --max-frames=300.
+#   The token RUNDIR in an app flag is replaced by the run's own directory
+#   (<output root>/<label>/run<N>), so `--loop_csv RUNDIR/loops.csv` gives each
+#   run its own CSV (for tools/loop_report.py).
 #
 # Environment (defaults in brackets):
 #   VOYAHSLAM_CORRIDOR1    dataset root [$HOME/Downloads/dataset-corridor1_1024_16]
@@ -101,7 +104,9 @@ for ((i = 1; i <= count; i++)); do
     busy_check
     run_dir=$out_dir/run$i
     mkdir -p "$run_dir"
-    cmd=("$binary" "$dataset" --rate=0 --vocabulary "$vocabulary" --trajectory_out "$run_dir/trajectory.txt" "$@")
+    app_flags=()
+    for flag in "$@"; do app_flags+=("${flag//RUNDIR/$run_dir}"); done
+    cmd=("$binary" "$dataset" --rate=0 --vocabulary "$vocabulary" --trajectory_out "$run_dir/trajectory.txt" "${app_flags[@]}")
     {
         printf '%q ' /usr/bin/time -v -o "$run_dir/time.txt" "${cmd[@]}"
         printf '\n'

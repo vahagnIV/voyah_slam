@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
 
         std::cout << "Loop closing: " << (options.loop_closing && vocabulary ? "on" : "off")
                   << (options.loop_closing && !vocabulary ? " (--loop_closing needs --vocabulary)" : "") << "\n";
+        if (options.loop_dry_run) std::cout << "Loop dry run: on\n";
         if (options.drop_frames) {
             std::cout << "Dropping frames " << options.drop_frames->first << ".."
                       << options.drop_frames->last << " (no features)\n";
@@ -53,6 +54,10 @@ int main(int argc, char** argv) {
         if (options.show) window.emplace("monocular_full_slam");
         std::optional<full_slam::TrajectoryWriter<TFeatureExtractor>> trajectory;
         if (!options.trajectory_out.empty()) trajectory.emplace(options.trajectory_out);
+        // The loop diagnosis (needs loop closing). Declared before the wires, so it
+        // outlives them; nothing is subscribed or published without --loop_csv.
+        std::optional<full_slam::LoopCsvWriter> loop_csv;
+        if (!options.loop_csv.empty()) loop_csv.emplace(options.loop_csv);
         // The app's own read path to the map: updated on this thread every frame
         // and once more after Stop().
         // Declared before the wires, so it outlives them.
@@ -61,7 +66,11 @@ int main(int argc, char** argv) {
         // ~Slam stops every producer first, so an exception unwinding past this
         // point never destroys a Subscription of a running producer.
         std::vector<events::Subscription> subscriptions;
-        TSlam slam({}, {}, vocabulary, loop_closing::LoopCloserOptions{.enabled = options.loop_closing},
+        mapping::MapperOptions mapper_options;
+        mapper_options.loop.dry_run = options.loop_dry_run;
+        TSlam slam(mapper_options, {}, vocabulary,
+                   loop_closing::LoopCloserOptions{.enabled = options.loop_closing,
+                                                   .publish_candidates = loop_csv.has_value()},
                    global_ba::GlobalBaOptions{.enabled = options.global_ba});
         // From the object: Slam creates a GlobalBA only with loop closing in effect.
         std::cout << "Global BA: " << (slam.global_ba() != nullptr ? "on" : "off") << "\n";
@@ -70,6 +79,10 @@ int main(int argc, char** argv) {
         subscriptions.push_back(slam.mapper().AddObserver(viewer.inbox()));
         subscriptions.push_back(slam.mapper().AddObserver(follower.inbox()));
         if (trajectory) subscriptions.push_back(slam.tracker().AddObserver(trajectory->inbox()));
+        if (loop_csv) {
+            subscriptions.push_back(slam.loop_closer().AddObserver(loop_csv->inbox()));
+            subscriptions.push_back(slam.mapper().AddObserver(loop_csv->inbox()));
+        }
         viewer.Start();
         slam.Start();
 
@@ -99,6 +112,7 @@ int main(int argc, char** argv) {
             }
             slam.tracker().Track(std::move(measurement));
             if (trajectory) trajectory->Poll();
+            if (loop_csv) loop_csv->Poll();
             // Drained every frame, on this thread (the follower's owner): its inbox
             // holds at most the transactions published during one frame.
             follower.Update();
@@ -130,6 +144,11 @@ int main(int argc, char** argv) {
             std::cout << "trajectory: " << trajectory->num_poses() << " poses written to "
                       << options.trajectory_out << "\n";
         }
+        if (loop_csv) {
+            loop_csv->Finish();
+            std::cout << "loop csv: " << loop_csv->num_rows() << " rows written to " << options.loop_csv << "\n";
+        }
+        std::cout << "corrections rejected: " << slam.mapper().num_corrections_rejected() << "\n";
         std::cout << "tracker state: " << full_slam::StateName(slam.tracker().state()) << "\n"
                   << "mapper state: " << full_slam::StateName(slam.mapper().state()) << "\n"
                   << "map: " << slam.mapper().num_keyframes() << " Frames, " << slam.mapper().num_map_points()
