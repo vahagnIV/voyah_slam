@@ -1793,6 +1793,141 @@ TEST(LoopCloserTest, PublishesCandidateRecordsWhenAsked) {
     }
 }
 
+// D-17: a drifted revisit leaves a record at each site: the candidate, its
+// covisible confirmations (a covisible Frame of the query confirming) and, once a
+// region is pending, the later queries' refinements (the query confirming).
+// Loop records that got to the drift gate carry the residual.
+TEST(LoopCloserTest, RecordsCoverEverySite) {
+    Harness harness(MakeRegionVocabulary(), PublishingOptions());
+    LoopScene scene(1, Revisit::Drifted, MonoDrift(), /*binocular=*/false);
+    const CandidateEvents published = RunScene(harness, scene);
+
+    size_t num_candidates = 0;
+    size_t num_confirmations = 0;
+    size_t num_refinements = 0;
+    for (size_t k = 0; k <= 3; ++k) {
+        SCOPED_TRACE("L" + std::to_string(k));
+        const map::FrameId query = LoopScene::ReturnId(k);
+        for (const events::LoopCandidateRecord& record : RecordsOf(published, query)) {
+            EXPECT_EQ(record.kind, events::LoopKind::Loop);
+            if (record.rejected_by == events::LoopGate::None || record.rejected_by == events::LoopGate::Drift ||
+                record.rejected_by == events::LoopGate::Normals) {
+                EXPECT_TRUE(record.has_drift);
+                EXPECT_GT(record.path_length, 0.0);
+            }
+            switch (record.site) {
+                case events::LoopCandidateSite::Candidate:
+                    // Other Frames of the database hits may fail early (region B).
+                    num_candidates += record.rejected_by == events::LoopGate::None ? 1 : 0;
+                    EXPECT_EQ(record.confirming_frame, query);
+                    break;
+                case events::LoopCandidateSite::CovisibleConfirmation:
+                    ++num_confirmations;
+                    EXPECT_NE(record.confirming_frame, query);
+                    EXPECT_GE(record.confirming_frame.value, LoopScene::ReturnId(0).value);
+                    EXPECT_LT(record.confirming_frame.value, query.value);
+                    EXPECT_EQ(record.rejected_by, events::LoopGate::None);
+                    EXPECT_GE(record.projection_matches, LoopCloserOptions{}.confirmation_projection);
+                    EXPECT_TRUE(record.has_drift);
+                    break;
+                case events::LoopCandidateSite::Refinement:
+                    ++num_refinements;
+                    EXPECT_EQ(record.confirming_frame, query);
+                    EXPECT_EQ(record.rejected_by, events::LoopGate::None);
+                    EXPECT_GT(record.optimized_inliers, LoopCloserOptions{}.refine_min_optimized);
+                    EXPECT_GE(record.projection_matches, LoopCloserOptions{}.refine_min_projection);
+                    EXPECT_TRUE(record.has_drift);
+                    break;
+            }
+        }
+    }
+    EXPECT_GE(num_candidates, 2u);     // that passed: L0, and L1 (the pending region has no confirmation yet)
+    EXPECT_GE(num_confirmations, 1u);  // L1's covisible Frame L0 confirms
+    EXPECT_GE(num_refinements, 2u);    // L2 and L3 refine the pending region
+}
+
+// D-17: a displaced same-heading look-alike passes every ORB-SLAM3 gate and the
+// normal gate: its records name the drift gate as the one that stopped them
+// (translation about the 40 m shift); a look-alike with another 3-D layout is
+// stopped before the optimized projection and never reaches the drift gate.
+TEST(LoopCloserTest, LookAlikeRecordsNameTheDriftGate) {
+    {
+        Harness harness(MakeRegionVocabulary(), PublishingOptions(DriftGateOptions()));
+        LoopScene scene(1, Revisit::Displaced, MonoDrift(), /*binocular=*/false);
+        const CandidateEvents published = RunScene(harness, scene);
+        for (size_t k = 0; k < kReturnFrames; ++k) {
+            SCOPED_TRACE("L" + std::to_string(k));
+            bool drift_record = false;
+            for (const events::LoopCandidateRecord& record : RecordsOf(published, LoopScene::ReturnId(k))) {
+                if (record.rejected_by != events::LoopGate::Drift) continue;
+                drift_record = true;
+                EXPECT_TRUE(record.has_drift);
+                EXPECT_GE(record.translation, 30.0);
+                EXPECT_GE(record.projection_matches, LoopCloserOptions{}.min_projection);
+            }
+            EXPECT_TRUE(drift_record);
+        }
+    }
+    Harness harness(MakeRegionVocabulary(), PublishingOptions());
+    LoopScene scene(1, Revisit::LookAlike, MonoDrift(), /*binocular=*/false);
+    const CandidateEvents published = RunScene(harness, scene);
+    for (size_t k = 0; k < kReturnFrames; ++k) {
+        SCOPED_TRACE("L" + std::to_string(k));
+        const std::vector<events::LoopCandidateRecord> records = RecordsOf(published, LoopScene::ReturnId(k));
+        ASSERT_FALSE(records.empty());
+        size_t num_verified = 0;  // the look-alike's candidates; the others fail the BoW gate
+        for (const events::LoopCandidateRecord& record : records) {
+            if (record.rejected_by == events::LoopGate::BowMatches) continue;
+            ++num_verified;
+            EXPECT_GE(record.bow_matches, 2 * LoopCloserOptions{}.min_bow_matches);
+            EXPECT_TRUE(record.rejected_by == events::LoopGate::Ransac ||
+                        record.rejected_by == events::LoopGate::CoarseProjection ||
+                        record.rejected_by == events::LoopGate::Optimized ||
+                        record.rejected_by == events::LoopGate::Projection)
+                << static_cast<int>(record.rejected_by);
+            EXPECT_FALSE(record.has_drift);
+        }
+        EXPECT_GE(num_verified, 1u);
+    }
+}
+
+// Every field of two records.
+bool SameRecord(const events::LoopCandidateRecord& a, const events::LoopCandidateRecord& b) {
+    return a.match_map_id == b.match_map_id && a.match_frame == b.match_frame &&
+           a.match_timestamp == b.match_timestamp && a.confirming_frame == b.confirming_frame && a.kind == b.kind &&
+           a.site == b.site && a.rejected_by == b.rejected_by && a.bow_matches == b.bow_matches &&
+           a.ransac_inliers == b.ransac_inliers && a.coarse_projection == b.coarse_projection &&
+           a.optimized_inliers == b.optimized_inliers && a.projection_matches == b.projection_matches &&
+           a.normal_pairs == b.normal_pairs && a.normal_disagreement == b.normal_disagreement &&
+           a.has_drift == b.has_drift && a.rotation_rad == b.rotation_rad && a.translation == b.translation &&
+           a.log_scale == b.log_scale && a.map_distance == b.map_distance &&
+           a.claimed_distance == b.claimed_distance && a.path_length == b.path_length &&
+           a.median_spacing == b.median_spacing && a.path_frames == b.path_frames && a.sim3_scale == b.sim3_scale;
+}
+
+// LOOP-04 ordering edge: the records of a query are in evaluation order and the
+// same scene run twice gives the same sequences, field for field.
+TEST(LoopCloserTest, RecordsAreDeterministic) {
+    const auto run = [] {
+        Harness harness(MakeRegionVocabulary(), PublishingOptions(DriftGateOptions()));
+        LoopScene scene(1, Revisit::Displaced, MonoDrift(), /*binocular=*/false);
+        return RunScene(harness, scene);
+    };
+    const CandidateEvents first = run();
+    const CandidateEvents second = run();
+    ASSERT_FALSE(first.empty());
+    ASSERT_EQ(first.size(), second.size());
+    for (size_t i = 0; i < first.size(); ++i) {
+        SCOPED_TRACE("event " + std::to_string(i));
+        EXPECT_EQ(first[i]->query_frame, second[i]->query_frame);
+        EXPECT_EQ(first[i]->query_timestamp, second[i]->query_timestamp);
+        ASSERT_EQ(first[i]->records.size(), second[i]->records.size());
+        for (size_t j = 0; j < first[i]->records.size(); ++j) {
+            EXPECT_TRUE(SameRecord(first[i]->records[j], second[i]->records[j])) << "record " << j;
+        }
+    }
+}
+
 // D-21: by default nothing is published for the records.
 TEST(LoopCloserTest, NoCandidateEventsByDefault) {
     for (const bool binocular : {false, true}) {

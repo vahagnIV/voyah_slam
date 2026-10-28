@@ -211,6 +211,57 @@ TEST(EventSystemTest, LoopDetectedTypeTag) {
     EXPECT_EQ(event->type, EventType::LoopDetected);
 }
 
+TEST(EventSystemTest, LoopCandidatesTypeTag) {
+    static_assert(static_cast<uint8_t>(EventType::LoopRejected) < static_cast<uint8_t>(EventType::LoopCandidates),
+                  "LoopCandidates sits after LoopRejected");
+    static_assert(static_cast<uint8_t>(EventType::LoopCandidates) < static_cast<uint8_t>(EventType::TrackingLost),
+                  "TrackingLost stays the last EventType: consumers size per-type tables by it");
+
+    const auto defaults = std::make_shared<LoopCandidates>();
+    EXPECT_EQ(defaults->type, EventType::LoopCandidates);
+    EXPECT_TRUE(defaults->records.empty());
+    EXPECT_EQ(defaults->query_map_id, map::MapId{0});
+    EXPECT_EQ(defaults->query_frame, map::FrameId{0});
+    EXPECT_EQ(defaults->query_timestamp, 0.0);
+    EXPECT_FALSE(defaults->priority);
+
+    const LoopCandidateRecord record;
+    EXPECT_EQ(record.site, LoopCandidateSite::Candidate);
+    EXPECT_EQ(record.rejected_by, LoopGate::None);
+    EXPECT_EQ(record.kind, LoopKind::Loop);
+    EXPECT_FALSE(record.has_drift);
+    EXPECT_EQ(record.sim3_scale, 1.0);
+
+    auto event = std::make_shared<LoopCandidates>();
+    event->query_map_id = map::MapId{2};
+    event->query_frame = map::FrameId{9};
+    event->query_timestamp = 3.5;
+    event->records.resize(2);
+    event->records[1].site = LoopCandidateSite::Refinement;
+    event->records[1].rejected_by = LoopGate::Drift;
+    event->records[1].translation = 31.5;
+    const Event* const sent = event.get();
+
+    Observable observable;
+    AsyncObserver observer;
+    auto subscription = observable.ConnectAsync(observer);
+    observable.Notify(std::move(event));
+
+    auto listener = observer.GetListener();
+    const EventPtr got = listener.GetNextEvent();
+    ASSERT_NE(got, nullptr);
+    EXPECT_EQ(got.get(), sent);
+    ASSERT_EQ(got->type, EventType::LoopCandidates);
+    const auto& candidates = static_cast<const LoopCandidates&>(*got);
+    EXPECT_EQ(candidates.query_map_id, map::MapId{2});
+    EXPECT_EQ(candidates.query_frame, map::FrameId{9});
+    EXPECT_EQ(candidates.query_timestamp, 3.5);
+    ASSERT_EQ(candidates.records.size(), 2u);
+    EXPECT_EQ(candidates.records[1].site, LoopCandidateSite::Refinement);
+    EXPECT_EQ(candidates.records[1].rejected_by, LoopGate::Drift);
+    EXPECT_EQ(candidates.records[1].translation, 31.5);
+}
+
 TEST(EventSystemTest, LoopRejectedTypeTag) {
     static_assert(static_cast<uint8_t>(EventType::LoopRejected) < static_cast<uint8_t>(EventType::TrackingLost),
                   "TrackingLost stays the last EventType: consumers size per-type tables by it");
