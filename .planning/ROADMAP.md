@@ -144,7 +144,7 @@ Plans:
   3. The merge smoke (`--drop_frames` on corridor1) shows no false merge, and the thin merge integration margins are wider than today (map 1 holds 10-11 Frames against the keep threshold 10; stereo whole-run ratio 1.33-1.40 against the 1.5 bar).
   4. The normal-consistency gate is retested after the fix and no longer rejects true returns (in the 2026-10-09 smoke it rejected 178 stereo and 70 mono return candidates after a false correction), and the synthetic `SlamTest.{Mono,Stereo}ClosesLoop` / `*MergesMaps` integration tests still pass.
 
-**Plans**: 7/13 plans executed (sequential; one release, voyahslam 0.10.0 on branch `feat/phase2-loop-rejection`, merged only on the user's "merge and push")
+**Plans**: 8/13 plans executed (sequential; one release, voyahslam 0.10.0 on branch `feat/phase2-loop-rejection`, merged only on the user's "merge and push")
 
 Plans:
 **Wave 1**
@@ -169,7 +169,7 @@ Plans:
 - [x] 02-07-PLAN.md — per-candidate records and the opt-in LoopCandidates event (D-17, D-21)
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 02-08-PLAN.md — apps write the loop CSV (--loop_csv, --loop_dry_run); tools/loop_report.py
+- [x] 02-08-PLAN.md — apps write the loop CSV (--loop_csv, --loop_dry_run); tools/loop_report.py
 
 **Wave 9** *(blocked on Wave 8 completion)*
 - [ ] 02-09-PLAN.md — M2 dry-run measurement on corridor1, docs/loop-closing-diagnosis.md, user decides the defaults
@@ -269,7 +269,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 (decimal 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. API Ownership and Lifetime Contracts | 23/23 | Complete    | 2026-10-27 |
-| 2. Loop-Closing False-Positive Rejection | 7/13 | In Progress | - |
+| 2. Loop-Closing False-Positive Rejection | 8/13 | In Progress | - |
 | 3. Multi-Map and Global BA Hardening | 0/TBD | Not started | - |
 | 4. Feature Front-End and Geometry Robustness | 0/TBD | Not started | - |
 | 5. Consumer Runtime and Platform Readiness | 0/TBD | Not started | - |

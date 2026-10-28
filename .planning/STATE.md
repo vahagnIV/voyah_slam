@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
 status: executing
-stopped_at: Completed 02-07-PLAN.md
-last_updated: "2026-10-28T02:19:13.548Z"
+stopped_at: Completed 02-08-PLAN.md
+last_updated: "2026-10-28T02:53:49.076Z"
 last_activity: 2026-10-28
 last_activity_desc: Phase 02 execution started
-state_head: 63a47420e4417a273e7818b34d2888e16304ccc5
+state_head: efa2a502d88926d1486027bb686af0063c913693
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 30
+  completed_plans: 31
   percent: 14
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-10-12)
 ## Current Position
 
 Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
-Plan: 8 of 13
+Plan: 9 of 13
 Status: Ready to execute
 Last activity: 2026-10-28 — Phase 02 execution started
 
@@ -86,6 +86,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 02 P05 | 65min | 3 tasks | 8 files |
 | Phase 02 P06 | 65 min | 3 tasks | 7 files |
 | Phase 02 P07 | 50min | 3 tasks | 14 files |
+| Phase 02 P08 | 45 min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -144,6 +145,8 @@ Recent decisions affecting current work:
 - [Phase 02]: D-10/D-12 (02-06): drift residual E = M^-1 o S_query_match; rotation acos clamped, translation, |log scale|; rejected when strictly above floor + rate x Frame-order path; non-finite fails closed; bounds infinite until 02-10
 - [Phase 02]: D-03/D-04 (02-06): drift gate at candidate, covisible confirmation and refinement sites, loops only, before the normal gate; normal gate unchanged (add alongside, removal deferred)
 - [Phase 02]: D-17/D-21: the LoopCloser records every candidate, covisible confirmation and later-query refinement as plain data (gates reached, normals, drift residual with path, timestamps, rejecting LoopGate) and publishes them as one opt-in events::LoopCandidates per query (LoopCloserOptions::publish_candidates, false by default); EventType::LoopCandidates sits after LoopRejected, before TrackingLost
+- [Phase 02]: D-17 app side: apps write the loop diagnosis CSV (--loop_csv); LoopDetected rows wait for their query's LoopCandidates (published just after it) for timestamps
+- [Phase 02]: loop_report.py classifies by the stereo baseline run 1 reference: true ref <= 1 m, false >= 2 m, start room by mocap intervals; 5100-frame stereo dry run: look-alike outlier share 0.40/0.70 vs true returns 0.01-0.05
 
 ### Pending Todos
 
@@ -170,6 +173,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-28T02:19:13.499Z
-Stopped at: Completed 02-07-PLAN.md
+Last session: 2026-10-28T02:53:49.028Z
+Stopped at: Completed 02-08-PLAN.md
 Resume file: None
