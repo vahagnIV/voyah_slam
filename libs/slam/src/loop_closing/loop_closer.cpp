@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <utility>
@@ -289,6 +290,7 @@ bool LoopCloser<TFeatureExtractor>::ConfirmPending(std::optional<PendingRegion>&
         confirmed = RefineCommonRegion(map_replica(), query, *match_map, out_pending->match_frame, S_query_world, options_,
                                        &refine_stats);
         LogNormalRejections(refine_stats);
+        LogDriftRejections(refine_stats);
     }
     if (confirmed) {
         ++out_pending->num_coincidences;
@@ -317,6 +319,7 @@ void LoopCloser<TFeatureExtractor>::DetectPending(map::FrameId query, const std:
     const CommonRegionResult result = DetectCommonRegion(atlas_, query, candidates, options_);
     out_stats = result.stats;
     LogNormalRejections(result.stats);
+    LogDriftRejections(result.stats);
     if (!result.region) {
         return;
     }
@@ -325,6 +328,13 @@ void LoopCloser<TFeatureExtractor>::DetectPending(map::FrameId query, const std:
                 "normals disagree",
                 query.value, kind, region.match_frame.value, region.match_map.value, region.num_matches,
                 region.num_coincidences, region.normals.disagreement, region.normals.pairs);
+    if (region.drift) {
+        log_->debug("Frame {} against the {} region of Frame {}: drift rotation {:.1f} deg, translation {:.2f} over "
+                    "path {:.1f} ({} Frames), |log s| {:.3f}",
+                    query.value, kind, region.match_frame.value,
+                    region.drift->rotation_rad * 180.0 / std::numbers::pi, region.drift->translation,
+                    region.drift->path.length, region.drift->path.num_frames, region.drift->log_scale);
+    }
     out_pending = PendingRegion{region.match_frame,
                                 region.match_map,
                                 atlas_.map(region.match_map)->map_epoch(),
@@ -341,6 +351,17 @@ void LoopCloser<TFeatureExtractor>::LogNormalRejections(const CommonRegionStats&
         log_->debug("Normal gate: Frame {} against the region of Frame {} rejected ({:.2f} of {} pairs disagree)",
                     rejection.frame.value, rejection.match_frame.value, rejection.agreement.disagreement,
                     rejection.agreement.pairs);
+    }
+}
+
+template <typename TFeatureExtractor>
+void LoopCloser<TFeatureExtractor>::LogDriftRejections(const CommonRegionStats& stats) {
+    for (const DriftRejection& rejection : stats.drift_rejections) {
+        log_->debug("Drift gate: Frame {} against the region of Frame {} rejected (rotation {:.1f} deg, translation "
+                    "{:.2f} over path {:.1f} ({} Frames), |log s| {:.3f})",
+                    rejection.frame.value, rejection.match_frame.value,
+                    rejection.residual.rotation_rad * 180.0 / std::numbers::pi, rejection.residual.translation,
+                    rejection.residual.path.length, rejection.residual.path.num_frames, rejection.residual.log_scale);
     }
 }
 

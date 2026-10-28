@@ -2,9 +2,11 @@
 #define VOYAHSLAM_LOOP_CLOSING_COMMON_REGION_H
 
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <vector>
 #include <voyahslam/features/projection_matcher.h>
+#include <voyahslam/geometry/rigid_transformation.h>
 #include <voyahslam/geometry/sim3.h>
 #include <voyahslam/map/frame_id.h>
 #include <voyahslam/map/map_id.h>
@@ -13,6 +15,22 @@
 #include <voyahslam/tracking/map_replica.h>
 
 namespace voyahslam::loop_closing {
+
+// Drift consistency bounds (LOOP-04, D-10, D-12): a loop candidate is rejected
+// when its rotation, translation or |log scale| residual against the map's own
+// relative pose of the two Frames exceeds floor + rate times the path length
+// between them (map units: metres in stereo, the map's own unit in mono). A
+// residual exactly at its bound passes. Infinite until the corridor1 dry run
+// sets them (plan 02-10, D-13), so by default the residuals are measured and
+// logged but nothing is rejected.
+struct DriftBounds {
+    double rotation_floor_rad = std::numeric_limits<double>::infinity();
+    double rotation_rate_rad = std::numeric_limits<double>::infinity();  // per unit of path
+    double translation_floor = std::numeric_limits<double>::infinity();
+    double translation_rate = std::numeric_limits<double>::infinity();   // per unit of path
+    double scale_floor = std::numeric_limits<double>::infinity();
+    double scale_rate = std::numeric_limits<double>::infinity();         // of |log scale|, per unit of path
+};
 
 // Place recognition (spec sections 2 and 4; ORB-SLAM3 NewDetectCommonRegions).
 // Values from the ORB-SLAM3 source (LoopClosing.cc, KeyFrameDatabase.cc).
@@ -57,6 +75,14 @@ struct LoopCloserOptions {
     // apart; pairs with an undefined normal do not count. Opposite-facing
     // false loops measured >= 0.89 on corridor1, true loops <= 0.05.
     double max_normal_disagreement = 0.5;
+    // Drift consistency (LOOP-04, user decisions 2026-10-11 and 2026-10-27;
+    // loops only, not merges): the candidate's Sim3 against the map's own
+    // relative pose of the two Frames; the visual-only stand-in for
+    // ORB-SLAM3's visual-inertial "BAD LOOP" guard. Chosen by the query's
+    // measurement type: a binocular map is metric, a monocular one has its own
+    // scale.
+    DriftBounds monocular_drift;
+    DriftBounds binocular_drift;
     // Confirmations before a region is a loop (mnLoopNumCoincidences); later
     // queries in a row that fail to confirm before it is dropped
     // (mnLoopNumNotFound).
@@ -117,6 +143,34 @@ struct NormalRejection {
     NormalAgreement agreement;
 };
 
+// The path between two Frames of a map (D-11): the sum of the camera-centre
+// distances between consecutive surviving Frames, by FrameId, from the match to
+// the query; the median of those distances; the Frames counted.
+struct PathMeasure {
+    double length = 0.0;
+    double median_spacing = 0.0;
+    size_t num_frames = 0;
+};
+
+// The drift residual E = M^-1 o S_query_match of a candidate's Sim3 against the
+// map's own relative pose M = T_cw(query) T_cw(match)^-1 (D-10, D-12).
+struct DriftResidual {
+    double rotation_rad = 0.0;      // the angle of E's rotation
+    double translation = 0.0;       // ||E.t|| = ||t_S - t_M|| (query map units)
+    double log_scale = 0.0;         // |log E.scale| (0 in stereo, scale fixed to 1)
+    double map_distance = 0.0;      // ||M.t||: how far apart the map puts the Frames
+    double claimed_distance = 0.0;  // ||S.t|| / S.scale: how far apart the Sim3 puts them
+    PathMeasure path;
+};
+
+// A region, or a confirmation of one, that the drift gate rejected: `frame`'s
+// Sim3 against `match_frame`.
+struct DriftRejection {
+    map::FrameId frame;
+    map::FrameId match_frame;
+    DriftResidual residual;
+};
+
 // How far a detection got: the candidates, and per gate the most any of them
 // reached.
 struct CommonRegionStats {
@@ -128,6 +182,9 @@ struct CommonRegionStats {
     size_t projection_matches = 0;         // with the optimized Sim3
     // Candidates and covisible confirmations rejected by the normal gate.
     std::vector<NormalRejection> normal_rejections;
+    // Candidates and covisible confirmations of a loop rejected by the drift
+    // gate, in evaluation order.
+    std::vector<DriftRejection> drift_rejections;
 };
 
 // A Frame of map `map` that DetectNBestCandidates chose.
@@ -165,12 +222,37 @@ struct CommonRegion {
     size_t num_coincidences = 0;
     // The normal gate's measurement over `matches`.
     NormalAgreement normals;
+    // The drift gate's measurement of the Sim3 (loops only).
+    std::optional<DriftResidual> drift;
 };
 
 struct CommonRegionResult {
     std::optional<CommonRegion> region;
     CommonRegionStats stats;
 };
+
+// D-11: walks the FrameIds from min(from, to) to max(from, to) in
+// `replica`, sums the distances between the camera centres of consecutive
+// Frames present, and takes the median of those distances. A range with one
+// Frame has length 0; a culled Frame is skipped (the polyline shortens, never
+// lengthens, RESEARCH Pitfall 10). O(id range x log n) without a new replica
+// accessor. After a merge the ids of the two maps interleave, so the sum
+// over-counts, the safe direction for true loops.
+template <typename TFeatureExtractor>
+[[nodiscard]] PathMeasure MeasurePath(const tracking::MapReplica<TFeatureExtractor>& replica, map::FrameId from,
+                                      map::FrameId to);
+
+// D-10: the residual of `S_query_match` (x_query = S x_match in camera
+// coordinates) against the map's own relative pose of the two Frames. The
+// rotation is acos((trace(E.R) - 1) / 2) with the argument clamped to [-1, 1].
+[[nodiscard]] DriftResidual MeasureDrift(const geometry::Sim3& S_query_match,
+                                         const geometry::RigidTransformation& T_cw_query,
+                                         const geometry::RigidTransformation& T_cw_match, const PathMeasure& path);
+
+// True when a component of `residual` is above floor + rate x path length of
+// `bounds` (strictly: a residual at its bound passes). A non-finite component
+// always exceeds, whatever the bounds (fail closed).
+[[nodiscard]] bool ExceedsDrift(const DriftResidual& residual, const DriftBounds& bounds);
 
 // ORB-SLAM3 DetectNBestCandidates for Frame `query_frame` of the atlas'
 // active map: the hits of every live map's FrameDatabase that are neither the

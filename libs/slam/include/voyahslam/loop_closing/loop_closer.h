@@ -219,6 +219,7 @@ private:
     }
     void PublishLoop(map::FrameId query, const PendingRegion& region);
     void LogNormalRejections(const CommonRegionStats& stats);
+    void LogDriftRejections(const CommonRegionStats& stats);
 
     const LoopCloserOptions options_;
     const std::shared_ptr<const TVocabulary> vocabulary_;

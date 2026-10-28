@@ -325,6 +325,7 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
     const map::CovisibilityIndex& covisibility = replica.covisibility();
     const TMonocular<TFeatureExtractor>& query_left = LeftOf<TFeatureExtractor>(query->measurement());
     const bool fix_scale = FixesScale(*query);
+    const DriftBounds& drift_bounds = fix_scale ? options.binocular_drift : options.monocular_drift;
     const PointMatches query_points = PointsOf(replica, *query);
     std::set<map::FrameId> connected;
     for (const auto& [frame, shared] : covisibility.Covisible(query_frame, std::numeric_limits<size_t>::max())) {
@@ -339,6 +340,7 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
             continue;
         }
         const TReplica<TFeatureExtractor>& match_replica = *match_side;
+        const bool is_loop = replica.map_id() == match_replica.map_id();
         // 1. The window, unless it touches the query's neighbourhood
         // (bAbortByNearKF); then SearchByBoW against each of its Frames.
         const std::vector<map::FrameId> window =
@@ -434,7 +436,17 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
         if (num_matches < options.min_projection) {
             continue;
         }
-        // The normal gate (not in ORB-SLAM3).
+        // The drift gate (not in ORB-SLAM3; loops only: two maps share no
+        // world to drift in), then the normal gate.
+        std::optional<DriftResidual> drift;
+        if (is_loop) {
+            drift = MeasureDrift(optimized->S_12, query->T_cw, match.T_cw,
+                                 MeasurePath(replica, candidate, query_frame));
+            if (ExceedsDrift(*drift, drift_bounds)) {
+                result.stats.drift_rejections.push_back({query_frame, candidate, *drift});
+                continue;
+            }
+        }
         const NormalAgreement normals = CompareNormals(replica, query_points, match_replica, matches);
         if (Disagrees(normals, replica, match_replica, options)) {
             result.stats.normal_rejections.push_back({query_frame, candidate, normals});
@@ -471,7 +483,7 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
 
         if (!result.region || num_matches > result.region->num_matches) {
             result.region = CommonRegion{candidate,   match_map,        optimized->S_12, S_query_world,
-                                         std::move(matches), num_matches, num_coincidences, normals};
+                                         std::move(matches), num_matches, num_coincidences, normals, drift};
         }
     }
     return result;
@@ -560,6 +572,68 @@ std::optional<CommonRegion> RefineCommonRegion(const tracking::MapReplica<TFeatu
                         num_matches, 0,                      normals};
 }
 
+template <typename TFeatureExtractor>
+PathMeasure MeasurePath(const tracking::MapReplica<TFeatureExtractor>& replica, map::FrameId from, map::FrameId to) {
+    const uint32_t first = std::min(from.value, to.value);
+    const uint32_t last = std::max(from.value, to.value);
+    PathMeasure path;
+    std::vector<double> spacings;
+    std::optional<geometry::TVector3DF> previous;
+    // 64-bit counter: `last` may be UINT32_MAX.
+    for (uint64_t value = first; value <= last; ++value) {
+        const TKeyFrame<TFeatureExtractor>* keyframe = replica.keyframe(map::FrameId{static_cast<uint32_t>(value)});
+        if (keyframe == nullptr) {
+            continue;
+        }
+        ++path.num_frames;
+        const geometry::TVector3DF centre = keyframe->T_cw.Inverse().translation();
+        if (previous) {
+            spacings.push_back((centre - *previous).norm());
+            path.length += spacings.back();
+        }
+        previous = centre;
+    }
+    if (!spacings.empty()) {
+        std::sort(spacings.begin(), spacings.end());
+        const size_t middle = spacings.size() / 2;
+        path.median_spacing =
+            spacings.size() % 2 == 1 ? spacings[middle] : 0.5 * (spacings[middle - 1] + spacings[middle]);
+    }
+    return path;
+}
+
+DriftResidual MeasureDrift(const geometry::Sim3& S_query_match, const geometry::RigidTransformation& T_cw_query,
+                           const geometry::RigidTransformation& T_cw_match, const PathMeasure& path) {
+    // M maps the match camera to the query camera in the map; E is what the
+    // Sim3 adds to it.
+    const geometry::RigidTransformation M = T_cw_query * T_cw_match.Inverse();
+    const geometry::Sim3 E = geometry::Compose(geometry::Inverse(ToSim3(M)), S_query_match);
+    DriftResidual residual;
+    // Rounding can put the argument just outside [-1, 1]; a NaN trace stays
+    // NaN through clamp and acos, and ExceedsDrift rejects it.
+    residual.rotation_rad = std::acos(std::clamp(0.5 * (E.R.trace() - 1.0), -1.0, 1.0));
+    residual.translation = E.t.norm();
+    residual.log_scale = std::abs(std::log(E.scale));
+    residual.map_distance = M.translation().norm();
+    residual.claimed_distance = S_query_match.t.norm() / S_query_match.scale;
+    residual.path = path;
+    return residual;
+}
+
+bool ExceedsDrift(const DriftResidual& residual, const DriftBounds& bounds) {
+    if (!std::isfinite(residual.rotation_rad) || !std::isfinite(residual.translation) ||
+        !std::isfinite(residual.log_scale)) {
+        return true;
+    }
+    // An infinite rate over no path adds nothing (inf x 0 would be NaN).
+    const auto bound = [&](double floor, double rate) {
+        return residual.path.length > 0.0 ? floor + rate * residual.path.length : floor;
+    };
+    return residual.rotation_rad > bound(bounds.rotation_floor_rad, bounds.rotation_rate_rad) ||
+           residual.translation > bound(bounds.translation_floor, bounds.translation_rate) ||
+           residual.log_scale > bound(bounds.scale_floor, bounds.scale_rate);
+}
+
 #define INSTANTIATE_COMMON_REGION(FE)                                                                          \
     template RegionCandidates DetectNBestCandidates<FE>(const tracking::AtlasReplica<FE>&, map::FrameId,        \
                                                         const LoopCloserOptions&);                             \
@@ -571,7 +645,8 @@ std::optional<CommonRegion> RefineCommonRegion(const tracking::MapReplica<TFeatu
     template std::optional<CommonRegion> RefineCommonRegion<FE>(const tracking::MapReplica<FE>&, map::FrameId,    \
                                                                 const tracking::MapReplica<FE>&, map::FrameId,    \
                                                                 const geometry::Sim3&, const LoopCloserOptions&, \
-                                                                CommonRegionStats*);
+                                                                CommonRegionStats*);                              \
+    template PathMeasure MeasurePath<FE>(const tracking::MapReplica<FE>&, map::FrameId, map::FrameId);
 
 INSTANTIATE_COMMON_REGION(features::OrbFeatureExtractor)
 

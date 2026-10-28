@@ -485,6 +485,13 @@ enum class Revisit {
     // is that of a true revisit, so every ORB-SLAM3 gate passes, but the place
     // faces the other way (the corridor seen from its other end).
     Opposite,
+    // Through new points of region A moved kLookAlikeShift along x, seen from
+    // return poses moved alike: every image is that of a true revisit, so every
+    // ORB-SLAM3 gate and the normal gate pass (the normals agree: same heading),
+    // but the place is somewhere else (a same-heading look-alike: the map puts
+    // the return Frames 40 m from the start Frames, the images say they are
+    // back at it).
+    Displaced,
 };
 
 // The rigid turn of a Revisit::Opposite scene: 180 deg about the vertical
@@ -494,6 +501,15 @@ RigidTransformation Opposite() {
         Eigen::AngleAxis<double>(std::numbers::pi, geometry::TVector3DF::UnitY()).toRotationMatrix();
     const geometry::TVector3DF pivot(0.0, 0.0, 12.0);
     return {R, pivot - R * pivot};
+}
+
+// The shift of a Revisit::Displaced scene: 40 m along x, a path of about 200 m
+// from the start to the return Frames (ratio about 0.2, inside the corridor1
+// look-alikes' 0.15-0.69 of RESEARCH's table).
+constexpr double kLookAlikeShift = 40.0;
+
+RigidTransformation Shift() {
+    return {geometry::TMatrix33F::Identity(), geometry::TVector3DF(kLookAlikeShift, 0.0, 0.0)};
 }
 
 constexpr size_t kStartFrames = 5;   // E0..E4 map region A
@@ -515,6 +531,9 @@ public:
         revisited_ = revisit == Revisit::LookAlike ? LookAlike(region_a_, rng_) : region_a_;
         if (revisit == Revisit::Opposite) {
             for (ScenePoint& point : revisited_) point.X = Opposite().Transform(point.X);
+        }
+        if (revisit == Revisit::Displaced) {
+            for (ScenePoint& point : revisited_) point.X = Shift().Transform(point.X);
         }
     }
 
@@ -558,8 +577,9 @@ public:
 
     // Publishes return frame L_k; returns what the LoopCloser published.
     std::vector<Loop> PublishReturn(Harness& harness, size_t k) {
-        const RigidTransformation T_true =
-            revisit_ == Revisit::Opposite ? ReturnPose(k) * Opposite().Inverse() : ReturnPose(k);
+        RigidTransformation T_true = ReturnPose(k);
+        if (revisit_ == Revisit::Opposite) T_true = T_true * Opposite().Inverse();
+        if (revisit_ == Revisit::Displaced) T_true = T_true * Shift().Inverse();
         if (revisit_ == Revisit::Tracked) {
             return harness.Publish(Observe(ReturnId(k), T_true, T_true, region_a_, 0, binocular_, rng_));
         }
@@ -1193,6 +1213,31 @@ LoopCloserOptions WithoutNormalGate() {
     return options;
 }
 
+// The drift gate off: infinite bounds (the defaults) on EnabledOptions().
+LoopCloserOptions WithoutDriftGate() { return EnabledOptions(); }
+
+// The drift bounds of the synthetic scenes, mono and stereo alike: chosen so
+// that MonoDrift's true loop (4 deg, about 0.5 m, 10 % of scale over about
+// 200 m of path) passes and a 40 m displacement fails; not defaults (plan
+// 02-10 measures those on corridor1).
+DriftBounds SceneDriftBounds() {
+    DriftBounds bounds;
+    bounds.rotation_floor_rad = 0.1;
+    bounds.rotation_rate_rad = 0.001;
+    bounds.translation_floor = 1.0;
+    bounds.translation_rate = 0.02;
+    bounds.scale_floor = 0.15;
+    bounds.scale_rate = 0.001;
+    return bounds;
+}
+
+LoopCloserOptions DriftGateOptions() {
+    LoopCloserOptions options = EnabledOptions();
+    options.monocular_drift = SceneDriftBounds();
+    options.binocular_drift = SceneDriftBounds();
+    return options;
+}
+
 // The normal gate (an addition to ORB-SLAM3): region A seen again from the
 // opposite side through new points passes every ORB-SLAM3 gate (without the
 // normal gate it is a loop at L3), but nearly all its pairs' normals are
@@ -1263,6 +1308,121 @@ TEST(LoopCloserTest, RefinementRejectedByNormals) {
     ASSERT_EQ(stats.normal_rejections.size(), 1u);
     EXPECT_EQ(stats.normal_rejections[0].frame, LoopScene::ReturnId(1));
     EXPECT_GE(stats.normal_rejections[0].agreement.disagreement, 0.9);
+}
+
+// The drift residual (LOOP-04, D-10): a candidate's Sim3 against the map's own
+// relative pose of the two Frames.
+geometry::TMatrix33F AxisAngle(double deg, const geometry::TVector3DF& axis) {
+    return Eigen::AngleAxis<double>(deg * std::numbers::pi / 180.0, axis.normalized()).toRotationMatrix();
+}
+
+constexpr double kRad = std::numbers::pi / 180.0;
+
+TEST(LoopCloserDriftTest, ResidualOfKnownDrift) {
+    const RigidTransformation T_cw_match(AxisAngle(20.0, {0.3, 1.0, 0.2}), geometry::TVector3DF(1.0, -2.0, 3.0));
+    const RigidTransformation M(AxisAngle(-35.0, {1.0, 0.5, -0.4}), geometry::TVector3DF(4.0, 0.5, -7.0));
+    const RigidTransformation T_cw_query = M * T_cw_match;
+    const Sim3 E_known{1.07, AxisAngle(5.0, {0.4, -0.7, 0.2}), geometry::TVector3DF(0.3, -0.2, 0.4)};
+    const Sim3 S = geometry::Compose(Sim3{1.0, M.rotation(), M.translation()}, E_known);
+
+    PathMeasure path;
+    path.length = 123.0;
+    path.num_frames = 9;
+    const DriftResidual residual = MeasureDrift(S, T_cw_query, T_cw_match, path);
+    EXPECT_NEAR(residual.rotation_rad, 5.0 * kRad, 1e-9);
+    EXPECT_NEAR(residual.translation, std::sqrt(0.09 + 0.04 + 0.16), 1e-9);
+    EXPECT_NEAR(residual.log_scale, std::log(1.07), 1e-12);
+    EXPECT_NEAR(residual.map_distance, M.translation().norm(), 1e-12);
+    EXPECT_NEAR(residual.claimed_distance, S.t.norm() / S.scale, 1e-12);
+    EXPECT_EQ(residual.path.length, 123.0);
+    EXPECT_EQ(residual.path.num_frames, 9u);
+
+    // A scale below 1 is symmetric in |log s|.
+    const Sim3 E_small{1.0 / 1.07, E_known.R, E_known.t};
+    const DriftResidual shrunk =
+        MeasureDrift(geometry::Compose(Sim3{1.0, M.rotation(), M.translation()}, E_small), T_cw_query, T_cw_match, path);
+    EXPECT_NEAR(shrunk.log_scale, std::log(1.07), 1e-12);
+}
+
+TEST(LoopCloserDriftTest, IdentityResidualIsZero) {
+    const RigidTransformation T_cw_match(AxisAngle(20.0, {0.3, 1.0, 0.2}), geometry::TVector3DF(1.0, -2.0, 3.0));
+    for (const bool exact_identity_rotation : {false, true}) {
+        const RigidTransformation M(exact_identity_rotation ? geometry::TMatrix33F::Identity()
+                                                            : AxisAngle(-35.0, {1.0, 0.5, -0.4}),
+                                    geometry::TVector3DF(4.0, 0.5, -7.0));
+        const RigidTransformation T_cw_query = M * T_cw_match;
+        const Sim3 S{1.0, M.rotation(), M.translation()};
+        const DriftResidual residual = MeasureDrift(S, T_cw_query, T_cw_match, {});
+        EXPECT_FALSE(std::isnan(residual.rotation_rad));
+        EXPECT_GE(residual.rotation_rad, 0.0);
+        // acos is ill-conditioned at 1: a rounding error of 1e-16 in the trace
+        // is 1.5e-8 rad.
+        EXPECT_LT(residual.rotation_rad, 1e-6);
+        if (exact_identity_rotation) {
+            EXPECT_EQ(residual.rotation_rad, 0.0);
+        }
+        EXPECT_LT(residual.translation, 1e-9);
+        EXPECT_NEAR(residual.log_scale, 0.0, 1e-12);
+    }
+    // A rotation whose trace rounds above 3 must not give a NaN.
+    const Sim3 near_identity{1.0, geometry::TMatrix33F::Identity() * (1.0 + 4e-16), geometry::TVector3DF::Zero()};
+    const DriftResidual clamped = MeasureDrift(near_identity, RigidTransformation{}, RigidTransformation{}, {});
+    EXPECT_FALSE(std::isnan(clamped.rotation_rad));
+    EXPECT_EQ(clamped.rotation_rad, 0.0);
+}
+
+// A displaced same-heading look-alike (the scene's region A moved 40 m, every
+// image that of a true revisit): all of ORB-SLAM3's gates and the normal gate
+// pass, so without the drift gate it is a loop at L3; the map puts the return
+// Frames 40 m from the start ones, and the drift gate stops every candidate at
+// its first site, before any confirmation or pending slot.
+void ExpectDisplacedLookAlikeRejected(uint32_t seed, bool binocular) {
+    SCOPED_TRACE("seed " + std::to_string(seed) + (binocular ? " stereo" : " mono"));
+    const Sim3 drift = binocular ? StereoDrift() : MonoDrift();
+    {
+        Harness harness(MakeRegionVocabulary(), WithoutDriftGate());
+        LoopScene scene(seed, Revisit::Displaced, drift, binocular);
+        ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+        std::vector<Loop> loops;
+        for (size_t k = 0; k <= 3; ++k) {
+            for (Loop& loop : scene.PublishReturn(harness, k)) loops.push_back(std::move(loop));
+        }
+        ASSERT_EQ(loops.size(), 1u) << "without the drift gate";
+        EXPECT_LT(loops[0].match_frame.value, kStartFrames);
+        EXPECT_EQ(loops[0].query_frame, LoopScene::ReturnId(3));
+    }
+    Harness harness(MakeRegionVocabulary(), DriftGateOptions());
+    LoopScene scene(seed, Revisit::Displaced, drift, binocular);
+    ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+    for (size_t k = 0; k < kReturnFrames; ++k) {
+        EXPECT_TRUE(scene.PublishReturn(harness, k).empty()) << "L" << k;
+        EXPECT_EQ(LoopCloserTestAccess::NumCoincidences(harness.loop_closer()), 0u) << "L" << k;
+        const CommonRegionStats& stats = LoopCloserTestAccess::LastStats(harness.loop_closer());
+        EXPECT_GE(stats.projection_matches, LoopCloserOptions{}.min_projection) << "L" << k;
+        EXPECT_TRUE(stats.normal_rejections.empty()) << "L" << k;
+        ASSERT_FALSE(stats.drift_rejections.empty()) << "L" << k;
+        for (const DriftRejection& rejection : stats.drift_rejections) {
+            EXPECT_EQ(rejection.frame, LoopScene::ReturnId(k));
+            EXPECT_LT(rejection.match_frame.value, kStartFrames);
+            EXPECT_GE(rejection.residual.translation, 30.0) << "L" << k;
+            EXPECT_GT(rejection.residual.path.length, 100.0) << "L" << k;
+            if (seed == 1 && k == 0) {
+                ::testing::Test::RecordProperty(
+                    std::string("seed1_L0_") + (binocular ? "stereo" : "mono"),
+                    "translation " + std::to_string(rejection.residual.translation) + " rotation_deg " +
+                        std::to_string(rejection.residual.rotation_rad / kRad) + " path " +
+                        std::to_string(rejection.residual.path.length) + " frames " +
+                        std::to_string(rejection.residual.path.num_frames));
+            }
+        }
+    }
+}
+
+TEST(LoopCloserTest, DisplacedLookAlikeRejectedByDrift) {
+    for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+        ExpectDisplacedLookAlikeRejected(seed, /*binocular=*/false);
+        ExpectDisplacedLookAlikeRejected(seed, /*binocular=*/true);
+    }
 }
 
 // Loop closing is opt-in (user decision 2026-10-10): with the default
@@ -1826,6 +1986,16 @@ TEST(LoopCloserOptionsTest, OrbSlam3Defaults) {
     const LoopCloserOptions options;
     EXPECT_FALSE(options.enabled);  // opt-in, user decision 2026-10-10
     EXPECT_DOUBLE_EQ(options.max_normal_disagreement, 0.5);  // user decision, not ORB-SLAM3
+    // Drift bounds: infinite (measure only) until plan 02-10 sets the corridor1 values (D-13).
+    for (const DriftBounds& bounds : {options.monocular_drift, options.binocular_drift}) {
+        constexpr double kInf = std::numeric_limits<double>::infinity();
+        EXPECT_EQ(bounds.rotation_floor_rad, kInf);
+        EXPECT_EQ(bounds.rotation_rate_rad, kInf);
+        EXPECT_EQ(bounds.translation_floor, kInf);
+        EXPECT_EQ(bounds.translation_rate, kInf);
+        EXPECT_EQ(bounds.scale_floor, kInf);
+        EXPECT_EQ(bounds.scale_rate, kInf);
+    }
     EXPECT_EQ(options.min_map_frames, 12u);
     EXPECT_EQ(options.num_candidates, 3u);
     EXPECT_EQ(options.num_covisibles, 10u);
