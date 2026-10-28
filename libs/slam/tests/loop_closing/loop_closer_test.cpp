@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <optional>
@@ -895,6 +896,81 @@ TEST(LoopCloserTest, CorrectionDropsPendingRegion) {
     EXPECT_EQ(LoopCloserTestAccess::MapReplica(harness.loop_closer()).map_epoch(), 1u);
 }
 
+// A rejection that must change nothing: the Task-1 sequence (the Mapper
+// answers L0's region with `reject`) still publishes the loop at L3, as an
+// unrejected drifted revisit does.
+void ExpectLoopStillAtThirdConfirmation(const LoopCloserOptions& options, size_t expected_remembered,
+                                        const std::vector<events::LoopRejected>& rejections) {
+    Harness harness(MakeRegionVocabulary(), options);
+    LoopScene scene(1, Revisit::Drifted, MonoDrift(), /*binocular=*/false);
+    ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+    const LoopCloser<Extractor>& loop_closer = harness.loop_closer();
+    ASSERT_TRUE(scene.PublishReturn(harness, 0).empty());
+    for (const events::LoopRejected& rejected : rejections) {
+        EXPECT_TRUE(harness.PublishRejected(rejected).empty());
+    }
+    EXPECT_EQ(LoopCloserTestAccess::NumRejectedRegions(loop_closer), expected_remembered);
+    for (size_t k = 1; k < 3; ++k) {
+        EXPECT_TRUE(scene.PublishReturn(harness, k).empty()) << "L" << k;
+    }
+    const std::vector<Loop> loops = scene.PublishReturn(harness, 3);
+    ASSERT_EQ(loops.size(), 1u);
+    EXPECT_EQ(loops[0].query_frame, LoopScene::ReturnId(3));
+}
+
+// The Mapper measured the correction but held it back on purpose (a dry run):
+// nothing is remembered, so every true return and look-alike keeps being
+// measured.
+TEST(LoopCloserTest, DryRunRejectionDoesNotSuppress) {
+    ExpectLoopStillAtThirdConfirmation(
+        EnabledOptions(), 0,
+        {MakeRejection(LoopScene::ReturnId(0), LoopScene::StartId(2), events::LoopKind::Loop, map::MapId{1},
+                       map::MapId{1}, events::LoopRejectionReason::DryRun)});
+}
+
+// A rejection of region B (Frame 7's window) leaves region A's loop alone.
+TEST(LoopCloserTest, RejectionOfOtherRegionKeepsLoop) {
+    const map::FrameId region_b_frame{static_cast<uint32_t>(kStartFrames + 2)};
+    ExpectLoopStillAtThirdConfirmation(EnabledOptions(), 1,
+                                       {MakeRejection(LoopScene::ReturnId(0), region_b_frame)});
+}
+
+// A rejection is plain data that a remote producer may send: a non-finite
+// share, an unknown map, an unknown match Frame, and a kind that contradicts
+// its map ids are each ignored (logged at debug) and remembered nowhere.
+TEST(LoopCloserTest, InvalidRejectionIgnored) {
+    const map::FrameId query = LoopScene::ReturnId(0);
+    const map::FrameId match = LoopScene::StartId(2);
+    events::LoopRejected not_a_number = MakeRejection(query, match);
+    not_a_number.outlier_share = std::numeric_limits<double>::quiet_NaN();
+    events::LoopRejected infinite_before = MakeRejection(query, match);
+    infinite_before.outlier_share_before = std::numeric_limits<double>::infinity();
+    const events::LoopRejected unknown_map =
+        MakeRejection(query, match, events::LoopKind::Loop, map::MapId{9}, map::MapId{9});
+    const events::LoopRejected unknown_match_map =
+        MakeRejection(query, match, events::LoopKind::Merge, map::MapId{1}, map::MapId{9});
+    const events::LoopRejected unknown_frame = MakeRejection(query, map::FrameId{999});
+    const events::LoopRejected merge_of_one_map = MakeRejection(query, match, events::LoopKind::Merge);
+    const events::LoopRejected loop_of_two_maps =
+        MakeRejection(query, match, events::LoopKind::Loop, map::MapId{1}, map::MapId{2});
+    ExpectLoopStillAtThirdConfirmation(EnabledOptions(), 0,
+                                       {not_a_number, infinite_before, unknown_map, unknown_match_map,
+                                        unknown_frame, merge_of_one_map, loop_of_two_maps});
+}
+
+// The memory holds max_rejected_regions: rejections of region A's Frame 2,
+// then region B's Frames 7 and 9, forget region A (the oldest), so its loop is
+// published again.
+TEST(LoopCloserTest, RejectedRegionMemoryIsBounded) {
+    LoopCloserOptions options = EnabledOptions();
+    options.max_rejected_regions = 2;
+    const map::FrameId query = LoopScene::ReturnId(0);
+    ExpectLoopStillAtThirdConfirmation(
+        options, 2,
+        {MakeRejection(query, LoopScene::StartId(2)), MakeRejection(query, map::FrameId{7}),
+         MakeRejection(query, map::FrameId{9})});
+}
+
 // Frames of one place, each a query (min_map_frames 1): Frame 0 adds the
 // place's points.
 class QueryFeed {
@@ -1633,6 +1709,51 @@ TEST(LoopCloserMergeTest, SearchesMergeWhileLoopConfirms) {
     }
 }
 
+// A rejected merge region is dropped and not found again, and the pending
+// loop region (kind Loop) is not touched: after R0 and R1 (both regions, one
+// confirmation each) the Mapper rejects the merge. The merge is no candidate
+// from R2 on, the loop's confirmations go on, and its third (R3) publishes the
+// loop alone.
+TEST(LoopCloserMergeTest, RejectedMergeKeepsPendingLoop) {
+    for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+        SCOPED_TRACE("seed " + std::to_string(seed));
+        Harness harness(MakeRegionVocabulary());
+        MergeScene scene(seed, MonoDrift(), /*binocular=*/false);
+        ASSERT_TRUE(scene.PublishUpTo(harness, 2, Sees::Both).empty());
+        const LoopCloser<Extractor>& loop_closer = harness.loop_closer();
+        ASSERT_EQ(LoopCloserTestAccess::NumCoincidences(loop_closer), 1u);
+        ASSERT_EQ(LoopCloserTestAccess::NumMergeCoincidences(loop_closer), 1u);
+        const std::optional<map::FrameId> merge_match =
+            LoopCloserTestAccess::PendingMatchFrame(loop_closer, events::LoopKind::Merge);
+        const std::optional<map::FrameId> loop_match =
+            LoopCloserTestAccess::PendingMatchFrame(loop_closer, events::LoopKind::Loop);
+        ASSERT_TRUE(merge_match.has_value());
+        ASSERT_TRUE(loop_match.has_value());
+
+        EXPECT_TRUE(harness
+                        .PublishRejected(MakeRejection(MergeScene::ReturnId(1), *merge_match, events::LoopKind::Merge,
+                                                       MergeScene::kMap2, MergeScene::kMap1))
+                        .empty());
+        EXPECT_EQ(LoopCloserTestAccess::NumMergeCoincidences(loop_closer), 0u);
+        EXPECT_FALSE(LoopCloserTestAccess::PendingMatchFrame(loop_closer, events::LoopKind::Merge).has_value());
+        EXPECT_EQ(LoopCloserTestAccess::NumCoincidences(loop_closer), 1u);
+        EXPECT_EQ(LoopCloserTestAccess::PendingMatchFrame(loop_closer, events::LoopKind::Loop), loop_match);
+        EXPECT_EQ(LoopCloserTestAccess::NumRejectedRegions(loop_closer), 1u);
+
+        EXPECT_TRUE(scene.PublishReturn(harness, 2, Sees::Both).empty());
+        const CommonRegionStats& merge_stats = LoopCloserTestAccess::LastMergeStats(loop_closer);
+        EXPECT_TRUE(std::none_of(merge_stats.candidates.begin(), merge_stats.candidates.end(), IsStartFrame));
+        EXPECT_EQ(LoopCloserTestAccess::NumMergeCoincidences(loop_closer), 0u);
+        EXPECT_EQ(LoopCloserTestAccess::NumCoincidences(loop_closer), 2u);
+        EXPECT_GT(LoopCloserTestAccess::Queries(loop_closer).suppressed_candidates, 0u);
+
+        const std::vector<Loop> loops = scene.PublishReturn(harness, 3, Sees::Both);
+        ASSERT_EQ(loops.size(), 1u);
+        EXPECT_EQ(loops[0].match_map_id, MergeScene::kMap2);  // the loop, not the merge
+        EXPECT_EQ(LoopCloserTestAccess::NumMergeCoincidences(loop_closer), 0u);
+    }
+}
+
 // A merge and a loop confirmed at the same query (R3, the third of both):
 // only the merge is published, and the loop's pending region is dropped
 // (ORB-SLAM3 handles mbMergeDetected first and resets the loop).
@@ -1719,6 +1840,7 @@ TEST(LoopCloserOptionsTest, OrbSlam3Defaults) {
     EXPECT_EQ(options.required_coincidences, 3u);
     EXPECT_EQ(options.max_unconfirmed_queries, 2u);
     EXPECT_EQ(options.max_query_backlog, 8u);  // ours: ORB-SLAM3's queue is unbounded
+    EXPECT_EQ(options.max_rejected_regions, 256u);  // ours: ORB-SLAM3 has no verification
     EXPECT_EQ(options.ransac_iterations, 300);
     EXPECT_DOUBLE_EQ(options.ransac_confidence, 0.99);
     EXPECT_DOUBLE_EQ(options.ransac_chi2, 9.21);
