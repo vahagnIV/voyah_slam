@@ -290,6 +290,25 @@ build/build/Release/examples/full_slam/binocular_full_slam <dataset_root> [optio
   instead of 2.3 GB). The app prints "Global BA: on" only when it runs (it needs `--loop_closing`
   and `--vocabulary`)
 - `--drop_frames a:b`: feed frames a..b (inclusive, 0-based) without features (a simulated blackout)
+- `--loop_csv <file>`: with `--loop_closing`, write the loop diagnosis as CSV: one row per loop or
+  merge candidate the LoopCloser evaluated (`candidate`, with the counts of every gate it reached,
+  the drift residual and the gate that rejected it), per published loop (`detected`) and per
+  correction the Mapper dropped (`rejected`), each with the Frames' timestamps so a row maps to an
+  image index. The app prints "loop csv: N rows written to <file>". `tools/loop_report.py` turns
+  one or more of these files into the diagnosis report (see below)
+- `--loop_dry_run`: with `--loop_closing`, a measurement mode: every loop and merge correction is
+  attempted on a copy of the map, measured and discarded, so the map is never corrected (the
+  Mapper logs "Loop dry run:" and `--loop_csv` gets a `rejected` row with reason `DryRun`). The app
+  prints "Loop dry run: on". Without `--loop_closing` it changes nothing
+
+Corridor1 runs and the loop diagnosis. `tools/corridor1_runs.sh <mono|stereo> <label> <count>
+[app flags]` runs an app on corridor1 `count` times, one at a time, and scores each trajectory
+(`tools/ate.py`); the token `RUNDIR` in an app flag is replaced by the run's own directory, so
+`--loop_csv RUNDIR/loops.csv` gives every run its own CSV. `tools/loop_report.py <run_dir>...
+--dataset <root> --reference <trajectory.txt> [--mode mono|stereo] [--markdown]` reads the runs'
+`loops.csv` and `app.log` and prints, symptom first, whether the documented corridor1 look-alikes
+and the return to the start room were corrected, every published loop with its reference distance
+and class, and the per-class distributions of the drift residual and the outlier share.
 
 ### Vocabulary (ORB-SLAM3's `ORBvoc.txt`)
 

@@ -3033,6 +3033,52 @@ master's about 1.7 GB: the shared measurements (Task 1 measured 1.21 GB).
 it needs `--vocabulary`). Without it the vocabulary serves relocalization and
 triangulation only. The apps print whether loop closing is on.
 
+`--loop_csv <file>` (also `--loop_csv=<file>`) writes the loop diagnosis (D-17).
+The apps build a `LoopCsvWriter` (`examples/full_slam/full_slam_common.h`), a
+`TrajectoryWriter`-style consumer: its own `events::AsyncObserver` inbox,
+subscribed to `slam.loop_closer()` and `slam.mapper()` before `Start()`, drained
+on the main thread every frame and once after `Stop()` (every event, the
+Mapper's `MapTransaction`s included, is released at each poll); an unwritable
+path throws `std::runtime_error("cannot write <path>")`. The flag also sets
+`LoopCloserOptions::publish_candidates`; without it nothing is subscribed and
+nothing is published. One row per `LoopCandidateRecord` (event `candidate`), per
+`LoopDetected` (`detected`; it has no timestamps, so the writer waits for the
+`LoopCandidates` of the same query, which the LoopCloser publishes just after
+it) and per `LoopRejected` (`rejected`). Columns, by group: identity
+(`event`, `query_map`, `query_frame`, `query_t`, `match_map`, `match_frame`,
+`match_t`, `kind`, `site`, `confirming_frame`); the gates (`rejected_by`, `bow`,
+`ransac`, `coarse`, `optimized`, `projection`, `normal_pairs`,
+`normal_disagreement`); the drift residual (`has_drift`, `rotation_deg`,
+`translation`, `log_scale`, `map_distance`, `claimed_distance`, `path_length`,
+`median_spacing`, `path_frames`, `sim3_scale`); the Mapper's verdict (`reason`,
+`outlier_share`, `outlier_share_before`, `max_outlier_share`,
+`num_observations`, `evaluated`). Cells that do not apply are empty; times are
+seconds with nine decimals. `--loop_dry_run` sets `MapperOptions::loop.dry_run`
+(measurement mode: every attempted correction is measured and discarded, so the
+map is never corrected; the app prints "Loop dry run: on"; without
+`--loop_closing` it changes nothing). At the end the apps print "loop csv: N rows
+written to <file>" and "corrections rejected: K"
+(`Mapper::num_corrections_rejected()`).
+
+`tools/corridor1_runs.sh` runs an app on corridor1 N times one at a time and
+replaces the token `RUNDIR` in the app flags by the run's directory, so
+`--loop_csv RUNDIR/loops.csv` gives each run its own CSV. `tools/loop_report.py`
+(standard-library Python, like `tools/ate.py`) reads the runs' `loops.csv` and
+`app.log` and prints the diagnosis, symptom first: for each documented
+look-alike (2215-2236 vs 692-807, 3210 to 792, 4666 to 4029, 5017 to 2950,
+2262 to 1587; image indices) whether it was corrected, whether the return to the
+start room was detected and corrected, every published loop and merge with its
+verdict, the true returns the normal gate rejected, and per class the
+distributions the defaults are fitted from. Its rules: the Frames' timestamps
+map to image indices through `mav0/cam0/data.csv` (nearest row within 1 ms);
+"ref" is the distance and rotation between the two Frames on a reference
+trajectory without loop closing (stereo baseline run 1, poses within 50 ms); a
+loop is **true** at ref ≤ 1 m, **false** at ≥ 2 m and between otherwise (the
+2026-10-09 smoke's rule); the **start room** return is a query in the last
+interval of `mav0/mocap0/data.csv` (intervals split at gaps above 1 s) with its
+match in the first; accepted corrections are read from the Mapper's
+`Loop corrected:` and `merged into map` info lines.
+
 **Tests.**
 - **`voyah_algs`:**
   - `SolveSim3Ransac`: a noise-free Sim3 recovered to 1e-9 with or without
@@ -3869,6 +3915,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-10-27 | **Gate composition: the drift gate is added alongside the normal gate.** A loop candidate now passes three geometric tests in order: ORB-SLAM3's gates, drift, normals (assumption-delta decision of plan 02-06). Accepted debt: two geometric loop gates overlap. What would force a promote (drop one): corridor1 numbers showing the normal gate rejects nothing the drift gate does not. | D-04 (locked) keeps the normal gate and D-01 builds both mechanisms; plan 02-07's per-candidate records carry a drift measurement for every candidate and confirmation, so the overlap can be measured. |
 | 2026-10-27 | **Per-candidate records (D-17).** The LoopCloser records every candidate, covisible confirmation and later-query confirmation it evaluates as plain data (`events::LoopCandidateRecord`: identity and timestamps, the counts of the gates reached, normal pairs and disagreement, the drift residual with path length, median spacing and Frame count, the rejecting `LoopGate`), in `CommonRegionStats::records`, in evaluation order. | The 2026-10-09 diagnosis of the false loops was built from logs and is lost; `CommonRegionStats` held only per-gate maxima, which say nothing about the candidate that was rejected. The D-13 defaults are measured from drift residuals of true returns against look-alikes, and the normal gate's retest counts its rejections of true returns, both from these records. Timestamps are included because Frame ids are not image indices. |
 | 2026-10-27 | **One opt-in event per query for the records (D-21).** The records leave the LoopCloser thread as `events::LoopCandidates`, one per query that holds at least one record, published only when `LoopCloserOptions::publish_candidates` is set (false by default); `EventType::LoopCandidates` sits after `LoopRejected` and before `TrackingLost`, which stays last (another ABI change, folded into the 0.10.0 release, D-19); `MapReplica::Apply` and `SceneState::Apply` name it in their no-op groups. Alternatives: the records inside `LoopDetected` (published only for the one query that confirms, never for the look-alikes that are rejected, which are the point); a log-only path (the lost diagnosis was exactly that). | A separate event, off by default, keeps the Mapper's inbox free of anything it does not use unless asked; `Slam` subscribes the Mapper to the LoopCloser, which ignores the type (`default: return`). Plain data keeps it gRPC-pluggable (DEC-2026-10-10-9); voyah_jni's marshaller ignores unknown types. Bounded: one event per query, a few dozen fixed-size records. |
+| 2026-10-28 | **The apps write the loop diagnosis as CSV behind `--loop_csv` (D-17).** A `LoopCsvWriter` (own inbox on the LoopCloser and the Mapper, polled on the main thread) writes one row per record, detection and rejection; `--loop_dry_run` sets `MapperOptions::loop.dry_run`. A `LoopDetected` has no timestamps and is published just before its query's `LoopCandidates`, so the writer holds it until those arrive (at most one more poll, then it is written without timestamps). `tools/loop_report.py` classifies by a reference trajectory without loop closing (true ref <= 1 m, false >= 2 m), the start room by the mocap intervals. Alternatives: log scraping (the lost diagnosis), adding timestamps to `LoopDetected`. | The old diagnosis lived in an excluded directory; a committed writer and report tool make it reproducible by anyone. The writer is a plain consumer like `TrajectoryWriter`, so the library gained nothing for it. |
 
 ## 9. Open Questions
 
