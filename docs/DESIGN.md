@@ -469,6 +469,9 @@ The example apps print the Atlas from a snapshot taken after `Stop()`.
 - Consumes `LoopRejected` (the Mapper dropped a correction) and remembers the
   rejected region, so the same look-alike is not published again (see
   "Loop Closing", "Detection (LoopCloser)").
+- Publishes `LoopCandidates` only when `LoopCloserOptions::publish_candidates`
+  is set (off by default): one plain-data record per candidate and
+  confirmation it evaluated, for diagnosis.
 
 ### GlobalBA
 - Created by `Slam` only with loop closing in effect. Owns a replica fed by
@@ -528,6 +531,7 @@ The distortion models now live in `geometry/distortion_models/` (moved from
 | `LoopDetected` | LoopCloser → Mapper | `query_map_id` (the active map), `match_map_id` (equal for a loop; an inactive map's id for a merge, since map merging Task 4), `query_frame`, `match_frame`, `S_query_match` (`geometry::Sim3`, x_query = S · x_match in camera coordinates, ORB Scm; scale 1 for stereo), `matched_points` ((query point, match point) pairs). `priority` (interrupts a running local BA) unless a loop was already published at the LoopCloser replica's epoch. Published unbounded (no drop limit since 2026-10-13: the Mapper's transactions pace the LoopCloser, which keeps `max_query_backlog`). See "Loop Closing" |
 | `GlobalBAFinished` | GlobalBA → Mapper | `map_id`, `map_epoch` (N, the correction epoch optimized), `frame_poses` ((FrameId, T_cw) of every Frame of the run), `point_positions` ((MapPointId, world position) of every point of the run): plain data only. `priority` (interrupts a running local BA). Published unbounded and never dropped (since 2026-10-13). The Mapper merges it as one `MapTransaction` at N + 1, or rejects it (another map or epoch). About 1.2 MB for a corridor1 map of 600 Frames and 38k points. See "Global BA" |
 | `LoopRejected` | Mapper → LoopCloser | A loop correction (since plan 02-03) or merge (since plan 02-05) the Mapper attempted and dropped; nothing was committed, so no replica applies anything for it. `query_map_id` / `match_map_id`, `query_frame` / `match_frame` (the `Event`'s `map_id` is `query_map_id`), `query_timestamp` / `match_timestamp` (the Frames' measurement timestamps, so an app can map them to image indices: Frame ids are not image indices), `kind` (`LoopKind` `Loop` / `Merge`, own header `loop_kind.h`), `reason` (`OutlierShare` / `TooFewObservations` / `EvaluationFailed` / `DryRun`), `outlier_share` (after the attempted correction), `outlier_share_before` (the same windows before it), `max_outlier_share` (the bar), `num_observations`, `evaluated` (false if the check could not run, the shares are then not valid). Plain data only (no pointer, map object or callback); not `priority`. Sits before `TrackingLost` in `EventType`. See "Loop Closing" |
+| `LoopCandidates` | LoopCloser → subscribers (opt-in) | Published only when `LoopCloserOptions::publish_candidates` is set (off by default), once per query that evaluated at least one candidate or confirmation; the Mapper ignores it. `query_map_id` (the `Event`'s `map_id`), `query_frame`, `query_timestamp`, `records`: one `LoopCandidateRecord` per candidate, per covisible confirmation and per later query's confirmation, in evaluation order (candidates by score, each followed by its confirmations; a pending region's later-query confirmations first). A record: `match_map_id`, `match_frame`, `match_timestamp`, `confirming_frame`, `kind` (`LoopKind`), `site` (`LoopCandidateSite` `Candidate` / `CovisibleConfirmation` / `Refinement`), `rejected_by` (`LoopGate`: the first gate that rejected it, `None` if it passed: `NearQuery`, `BowMatches`, `Ransac`, `CoarseProjection`, `Optimized`, `Projection`, `Drift`, `Normals`), the counts of the gates it reached (`bow_matches`, `ransac_inliers`, `coarse_projection`, `optimized_inliers`, `projection_matches`), `normal_pairs` / `normal_disagreement`, the drift residual of a loop (`has_drift`, `rotation_rad`, `translation`, `log_scale`, `map_distance`, `claimed_distance`) with its path (`path_length`, `median_spacing`, `path_frames`) and `sim3_scale`. Timestamps are measurement timestamps, so an app can map Frames to image indices. Plain data only; not `priority`. Sits after `LoopRejected` and before `TrackingLost` in `EventType`. See "Loop Closing" |
 | `InitializationMeasurement<FE>` | Tracker → Mapper (+ other Tracker observers) | `features::TMeasurement<FE>` (`map_id` 0) |
 | `TrackingLost` | Tracker → all | timestamp, `final` (`map_id` = the lost map). Since 2026-10-08: `final = false` on entering `RecentlyLost` (the Mapper ignores it and keeps the map), `final = true` on entering `Lost` (only this one clears the Mapper's map) |
 
@@ -2743,6 +2747,28 @@ still use the vocabulary). Every Frame of
   the gate off and never collects a confirmation with it; the opposite-facing
   region (map 180° apart, Sim3 about 0°, like 2262→1587) is rejected by the
   rotation bound with the normal gate off.
+- **Per-candidate records (D-17, D-21; plan 02-07).** `VerifyCandidates` and
+  `RefineCommonRegion` add one `events::LoopCandidateRecord` to
+  `CommonRegionStats::records` for every candidate (site `Candidate`, at the
+  point it leaves the candidate loop: rejected at a gate or kept), every
+  covisible confirmation (site `CovisibleConfirmation`, after its candidate's
+  record) and every later-query confirmation that reaches a verdict (site
+  `Refinement`), in evaluation order, so the sequence is deterministic. A
+  record carries the identity (map, Frames, `kind`, the **timestamps**, since
+  Frame ids are not image indices), the count of each gate it reached (0 for
+  one it did not), the normal pairs and disagreement, the drift residual with
+  its path length, median spacing and Frame count (loops, once measured), the
+  optimized Sim3's scale, and `rejected_by`, the first gate that stopped it
+  (`LoopGate::None` if it passed). A confirmation carries its candidate's BoW,
+  RANSAC, coarse and optimized counts and its own count by projection. With
+  `LoopCloserOptions::publish_candidates` (false by default) the LoopCloser
+  collects the records of one query (the pending regions' refinements, then
+  the loop and merge detections) and publishes them as one
+  `events::LoopCandidates` when there is at least one; by default no event is
+  built and none reaches the Mapper's inbox (which ignores it anyway). The
+  records are measured on the same instruments as the gates, so the D-13
+  bounds and the normal gate's overlap with the drift gate (success criterion
+  4) are read off them (plan 02-09; the apps write them as CSV, plan 02-08).
 - **`LoopDetected`** (priority: it interrupts the Mapper's local BA, unless a
   loop was already published at the replica's current epoch — a repeat found
   before its correction arrived, which the Mapper drops anyway; 2026-10-10):
@@ -3841,6 +3867,8 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-10-27 | **Drift-consistency check (Phase 2, D-03, D-10, D-11, D-12; LOOP-04).** Implemented in the LoopCloser as `MeasurePath` / `MeasureDrift` / `ExceedsDrift` over `LoopCloserOptions::monocular_drift` and `binocular_drift` (`DriftBounds`: floor + rate × path for rotation angle, translation and \|log scale\|); applied to every candidate, covisible confirmation and later-query refinement of a loop, before the normal gate; merges are not gated. Bounds are +∞ until plan 02-10. | The alternative is LOOP-02's distance-only bound, out of scope by D-02; ORB-SLAM3's per-axis guard needs gravity, so one total angle. The path is the Frame-order polyline (D-11), cheap and available in the replica; the cost is that culling shortens it and merges interleave ids (documented in "Detection (LoopCloser)"). |
 | 2026-10-27 | **Normal gate kept unchanged (D-04).** `max_normal_disagreement` stays 0.5 and the normal gate is not bypassed; its removal is a later decision on corridor1 numbers (TODO). | The drift gate and the normal gate overlap on the opposite-facing case; whether the normal gate is then redundant is for the numbers to show. |
 | 2026-10-27 | **Gate composition: the drift gate is added alongside the normal gate.** A loop candidate now passes three geometric tests in order: ORB-SLAM3's gates, drift, normals (assumption-delta decision of plan 02-06). Accepted debt: two geometric loop gates overlap. What would force a promote (drop one): corridor1 numbers showing the normal gate rejects nothing the drift gate does not. | D-04 (locked) keeps the normal gate and D-01 builds both mechanisms; plan 02-07's per-candidate records carry a drift measurement for every candidate and confirmation, so the overlap can be measured. |
+| 2026-10-27 | **Per-candidate records (D-17).** The LoopCloser records every candidate, covisible confirmation and later-query confirmation it evaluates as plain data (`events::LoopCandidateRecord`: identity and timestamps, the counts of the gates reached, normal pairs and disagreement, the drift residual with path length, median spacing and Frame count, the rejecting `LoopGate`), in `CommonRegionStats::records`, in evaluation order. | The 2026-10-09 diagnosis of the false loops was built from logs and is lost; `CommonRegionStats` held only per-gate maxima, which say nothing about the candidate that was rejected. The D-13 defaults are measured from drift residuals of true returns against look-alikes, and the normal gate's retest counts its rejections of true returns, both from these records. Timestamps are included because Frame ids are not image indices. |
+| 2026-10-27 | **One opt-in event per query for the records (D-21).** The records leave the LoopCloser thread as `events::LoopCandidates`, one per query that holds at least one record, published only when `LoopCloserOptions::publish_candidates` is set (false by default); `EventType::LoopCandidates` sits after `LoopRejected` and before `TrackingLost`, which stays last (another ABI change, folded into the 0.10.0 release, D-19); `MapReplica::Apply` and `SceneState::Apply` name it in their no-op groups. Alternatives: the records inside `LoopDetected` (published only for the one query that confirms, never for the look-alikes that are rejected, which are the point); a log-only path (the lost diagnosis was exactly that). | A separate event, off by default, keeps the Mapper's inbox free of anything it does not use unless asked; `Slam` subscribes the Mapper to the LoopCloser, which ignores the type (`default: return`). Plain data keeps it gRPC-pluggable (DEC-2026-10-10-9); voyah_jni's marshaller ignores unknown types. Bounded: one event per query, a few dozen fixed-size records. |
 
 ## 9. Open Questions
 
