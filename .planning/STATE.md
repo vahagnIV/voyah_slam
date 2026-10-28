@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
 status: executing
-stopped_at: Completed 02-03-PLAN.md
-last_updated: "2026-10-28T00:15:03.306Z"
+stopped_at: Completed 02-04-PLAN.md
+last_updated: "2026-10-28T00:39:10.207Z"
 last_activity: 2026-10-28
 last_activity_desc: Phase 02 execution started
-state_head: bdce7da3f5ec59522cf55a3eff310b32416a23f4
+state_head: cccf7d0455eaa1f095d32295b5b16220a44ac693
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 26
+  completed_plans: 27
   percent: 14
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-10-12)
 ## Current Position
 
 Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
-Plan: 4 of 13
+Plan: 5 of 13
 Status: Ready to execute
 Last activity: 2026-10-28 — Phase 02 execution started
 
@@ -82,6 +82,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 02 P01 | 2h | 3 tasks | 6 files |
 | Phase 02 P02 | 15min | 2 tasks | 9 files |
 | Phase 02 P03 | 70min | 3 tasks | 7 files |
+| Phase 02 P04 | 50 min | 3 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -133,6 +134,7 @@ Recent decisions affecting current work:
 - [Phase 02]: D-06: copy-and-swap WorkingCopy for loop verification (undo journal kept as fallback)
 - [Phase 02]: D-08: outlier share by evaluate-only BundleAdjust over query and match windows; bar exclusive, default 1.0
 - [Phase 02]: D-20: unevaluable verification fails closed (EvaluationFailed)
+- [Phase 02]: D-07 LoopCloser side: rejected regions remembered as (kind, match map, match Frame window, rejected query) in a FIFO of max_rejected_regions (256), not tied to the map epoch; candidates suppressed for the rejected query and Frames covisible with it — A look-alike persists over many consecutive queries, so a single (query, match) pair would be found again; whether two places look alike is a property of the world, not of the correction state
 
 ### Pending Todos
 
@@ -159,6 +161,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-28T00:15:03.259Z
-Stopped at: Completed 02-03-PLAN.md
+Last session: 2026-10-28T00:39:04.570Z
+Stopped at: Completed 02-04-PLAN.md
 Resume file: None

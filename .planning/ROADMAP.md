@@ -144,7 +144,7 @@ Plans:
   3. The merge smoke (`--drop_frames` on corridor1) shows no false merge, and the thin merge integration margins are wider than today (map 1 holds 10-11 Frames against the keep threshold 10; stereo whole-run ratio 1.33-1.40 against the 1.5 bar).
   4. The normal-consistency gate is retested after the fix and no longer rejects true returns (in the 2026-10-09 smoke it rejected 178 stereo and 70 mono return candidates after a false correction), and the synthetic `SlamTest.{Mono,Stereo}ClosesLoop` / `*MergesMaps` integration tests still pass.
 
-**Plans**: 3/13 plans executed (sequential; one release, voyahslam 0.10.0 on branch `feat/phase2-loop-rejection`, merged only on the user's "merge and push")
+**Plans**: 4/13 plans executed (sequential; one release, voyahslam 0.10.0 on branch `feat/phase2-loop-rejection`, merged only on the user's "merge and push")
 
 Plans:
 **Wave 1**
@@ -157,7 +157,7 @@ Plans:
 - [x] 02-03-PLAN.md — tracer: verify-before-publish for loops on a work copy of the map, outlier share, evaluate-only BA check; corridor1 copy cost
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 02-04-PLAN.md — LoopCloser consumes LoopRejected: bounded, validated rejected-region memory
+- [x] 02-04-PLAN.md — LoopCloser consumes LoopRejected: bounded, validated rejected-region memory
 
 **Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 02-05-PLAN.md — merges verified on copies of both maps (MERGE-01), fail closed on thin windows, dry-run mode, recently-rejected guard
@@ -269,7 +269,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 (decimal 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. API Ownership and Lifetime Contracts | 23/23 | Complete    | 2026-10-27 |
-| 2. Loop-Closing False-Positive Rejection | 3/13 | In Progress | - |
+| 2. Loop-Closing False-Positive Rejection | 4/13 | In Progress | - |
 | 3. Multi-Map and Global BA Hardening | 0/TBD | Not started | - |
 | 4. Feature Front-End and Geometry Robustness | 0/TBD | Not started | - |
 | 5. Consumer Runtime and Platform Readiness | 0/TBD | Not started | - |
