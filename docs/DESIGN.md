@@ -2755,7 +2755,7 @@ loop edge). Otherwise:
 
 `MapperOptions::loop` (`LoopCorrectionOptions`) holds `min_connection_weight`
 15, `fuse_radius` 4, `min_essential_weight` 100, `essential_iterations` 20,
-`max_outlier_share` 1.0 (below). Steps 3–6 are Mapper functions taking a
+`max_outlier_share` 1.0, `min_verification_observations` 0, `dry_run` false, `max_recent_rejections` 64 (below). Steps 3–6 are Mapper functions taking a
 window and a Sim3, for map merging.
 
 **Verify before publish (Mapper; LOOP-03, 0.10.0).** Steps 2–6 do not work
@@ -2795,6 +2795,64 @@ correction accepted) until the corridor1 dry run sets it (plan 02-10). The
 info line `Loop corrected:` reports both Frames' timestamps, the share after
 and before, the observation count and the copy time; a drop logs `Loop
 rejected:` with the same figures and the bar.
+
+*Merges (MERGE-01, D-09; plan 02-05).* A merge gets the same check and the
+same bar on **two** copies: `Mapper::MergeWorkingCopy` copies the absorbed
+(active) map and the target; `AbsorbMap` runs on the copies and `Active()` is
+the target copy for every later step (windows' correction, `ReRootTree`,
+`FuseLoopPoints`, `WeldWindows`, `MoveRestOfMap`, the loop edge). `maps_`,
+`current_map_id()`, `num_merges()` and the absorbed map's activity are touched
+only by `Commit()` in the accept branch (the target copy replaces the target,
+the absorbed map is erased, the target becomes the active map). A rejected
+merge leaves both live maps bit-for-bit as they were, the absorbed map active,
+and publishes one `LoopRejected` (kind `Merge`, `Event::map_id` the absorbed
+map) and no `MapTransaction` (`MapperMergeRejectTest` compares both maps'
+digests, the active map, the counters and the replicas). Loops and merges
+share one rule, `Mapper::Verdict`. The gated value of a merge is the weld's
+**own** outlier share (`WeldWindows` returns a `CorrectionCheck`): the BA's
+final `inlier == false` over the observations of both windows, counted
+**before** the weld removes its outliers. A share measured after the weld
+under-reports (RESEARCH Pitfall 4): in the synthetic scene a merge with every
+tenth point pair matched to a wrong point has a weld share of 0.029 and a
+share of **0.0000** when measured again after the weld. Three more shares are
+measured and logged (not gated): before the merge (each window's own health,
+the windows not yet joined), pre-weld (after the similarity and the fusion)
+and post-weld. Whether the gate should be the weld's share, the pre-weld share
+or another is RESEARCH Open Question 4; the plan 02-09 review decides it from
+corridor1 numbers. Observed in the synthetic scene: the scene's *true* merge
+has weld share 0.0000 (the weld absorbs the 1 degree / 4 cm error that
+gives a pre-weld share of 0.284), and a displaced similarity with the true
+pairs is absorbed as well, so a bar of 0 only separates wrong *pairs*.
+The info lines are `Map N merged into map M: ...` (extended with the shares,
+the observation count and the work-copy time, D-18) and `Merge rejected: ...`.
+
+*Thin windows (D-20, second half).* `LoopCorrectionOptions::
+min_verification_observations` (0 until plan 02-10 sets the measured value):
+a loop or merge whose checked windows hold fewer observations is dropped with
+reason `TooFewObservations`. The verdict order is not evaluated
+(`EvaluationFailed`), too few observations, share above the bar.
+
+*Dry run (measurement mode).* `LoopCorrectionOptions::dry_run` (off by
+default; not for production): every loop and merge that passes the guards is
+attempted on the copy, measured and **always** discarded, announced as
+`LoopRejected` with reason `DryRun` carrying the shares and the observation
+count (log `Loop dry run:` / `Merge dry run:` with the verdict it would have
+had). The LoopCloser ignores `DryRun` rejections, so it keeps detecting on the
+uncorrected map. It exists because after one false correction every later true
+return is measured in a corrupted map: the bar of D-08 has to be measured on
+the map no correction changed. `num_corrections_rejected()` counts the
+discards. Apps set it only behind a flag (plan 02-08).
+
+*Recently rejected guard (Pitfall 9).* The Mapper keeps the last
+`max_recent_rejections` (64; 0 disables) place pairs it rejected or discarded
+in a dry run (query, query map, match map, the match's window: `MatchWindow`
+for a loop, the merge window for a merge). A `LoopDetected` whose query is a
+remembered query or covisible with it in the active map, and whose match is in
+that rejection's window, is ignored right after the cheap guards and before
+any copy: the LoopCloser published it before it saw the rejection, and each
+would cost a copy and a correction. A dry run therefore measures each place
+pair once. `MapperLoopRetryTest` covers it (the same pair and a covisible
+query), `MapperLoopRetryDisabledTest` the switch.
 
 *Measured (stereo corridor1, Release, `--loop_closing`, bar 1.0, 2026-10-28,
 plan 02-03).* Six corrections were accepted; the copy took 15.9–47.5 ms for
@@ -3735,6 +3793,10 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-10-27 | **Accepted corrections report their share in the info line (D-18).** `Loop corrected:` now carries both Frames' timestamps (`t=`), the outlier share after and before, the observation count and the work-copy time; a drop logs `Loop rejected:` (the text `tools/corridor1_runs.sh` counts). No verdict event for accepted corrections. | The old diagnosis was built from logs; `LoopRejected` stays a rejection-only event (D-07). |
 | 2026-10-27 | **Verification fails closed (D-20).** A loop correction whose verification cannot be evaluated (no observation in the two windows, or `BundleAdjust` fails) is dropped with reason `EvaluationFailed`. The observation minimum for the share to count (`TooFewObservations`) follows with merges in plan 02-05. | A check that cannot run is no evidence the correction is right; letting it through would make the safety depend on the input being easy. |
 | 2026-10-27 | **The LoopCloser remembers rejected regions (D-07; shape and lifetime at Claude's discretion, CONTEXT).** On `LoopRejected` the LoopCloser drops the pending region of that kind in the rejected window and keeps (kind, match map, the match Frame's window, the rejected query) in a FIFO of `LoopCloserOptions::max_rejected_regions` (256); later candidates of that kind in the window are erased before verification for the rejected query and the Frames covisible with it. `DryRun` rejections and malformed ones (kind against map ids, unknown map or Frame, non-finite share) are ignored. A remembered rejection resets `last_loop_epoch_`. `QueryStats` gets `rejections_received` and `suppressed_candidates`. | A look-alike persists over many consecutive queries (Frames 2215-2236 against 692-807 on corridor1), so a single (query, match) pair would be found again by the very next query, each repeat costing the Mapper a map copy and a correction. It is not tied to the map epoch because whether two places look alike is a property of the place, not of the correction state (consistent with the 2026-10-11 ruling that `LoopDetected` carries no epoch). Bounded so a long run or a flood of rejections cannot grow it. Ignoring `DryRun` keeps plan 02-05's dry run measuring every return. |
+| 2026-10-27 | **Merges share the loop check and bar (D-09).** A merge runs on copies of both maps (`MergeWorkingCopy`, absorbed + target); the live maps, `current_map_id()` and the active map change only on accept. The verdict is `Mapper::Verdict`, the same rule and `max_outlier_share` as for loops; the gated value is the weld's own outlier share, counted before it removes its outliers. The shares before the merge, pre-weld and post-weld are logged. Alternatives considered: the share after the weld (under-reports, 0.0000 where the weld's own is 0.029 in the synthetic false merge), the share before the weld (the similarity's error, 0.284 for a true merge). Provisional until the corridor1 numbers of plan 02-09 decide RESEARCH Open Question 4. | Two maps share no world, so the check is on the welded windows rather than a drift comparison, and one rule keeps one bar to calibrate. Copying both maps costs a transient doubling of memory for the merge; merges are rare (the `--drop_frames` smoke has one). |
+| 2026-10-27 | **Verification fails closed on thin windows (D-20).** `min_verification_observations` (0 until plan 02-10): fewer observations in the checked windows drops a loop or merge as `TooFewObservations`. | A share over a handful of observations is not evidence; with the unevaluable case (`EvaluationFailed`) it completes the fail-closed rule. The value is measured, not guessed. |
+| 2026-10-27 | **Dry-run measurement mode.** `LoopCorrectionOptions::dry_run` attempts every guarded loop and merge on the copy, measures it and always discards it as `DryRun`; the LoopCloser ignores `DryRun`. Off by default, set only behind an app flag. | After one false correction later true returns are measured in a corrupted map, so a run that corrects cannot measure the bar; the dry run measures true returns and look-alikes on the uncorrected map (RESEARCH Critical Finding 2). |
+| 2026-10-27 | **Recently rejected guard in the Mapper.** The Mapper remembers the last 64 rejected or dry-run place pairs (query, maps, match window) and ignores a `LoopDetected` of the same pair or a covisible query before any copy (`max_recent_rejections`, 0 disables). | The LoopCloser's memory (D-07) acts only on candidates it has not yet published; events already queued at the Mapper would each cost a copy and a correction (RESEARCH Pitfall 9). The two memories are independent, so neither depends on the other's timing. |
 
 ## 9. Open Questions
 

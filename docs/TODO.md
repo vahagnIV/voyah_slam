@@ -474,7 +474,23 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       the merge is applied). Phase 2: the shared verify-before-publish check
       (outlier share over the two windows on a work copy) exists for loops
       since plan 02-03 (`LoopCorrectionOptions::max_outlier_share`,
-      `LoopRejected`); merges follow in plan 02-05.
+      `LoopRejected`); verify-before-publish for merges is implemented
+      (plan 02-05, on copies of both maps, gated on the weld's own outlier
+      share); ticked when the merge smoke of plan 02-12 shows no false merge.
+- [ ] **`BundleAdjust` aborts when the plain stage keeps only edges of fixed
+      Frames (found in plan 02-05):** a merge whose point pairs are all wrong
+      makes the robust stage deactivate every edge of the free window, and g2o
+      asserts (`_sizePoses > 0`, Debug; undefined in Release) in `WeldWindows`.
+      Pre-existing. Fix idea: `run_pass` returns false when no level-0 edge
+      touches a free pose, so the weld reports "BA failed" and the merge is
+      dropped as `EvaluationFailed`; needs a `BundleAdjustTest`.
+- [ ] **Should a failed evaluation / too-few-observations rejection be
+      remembered? (plan 02-09 review, from plans 02-04 / 02-05):** the
+      LoopCloser remembers `EvaluationFailed` and `TooFewObservations`
+      rejections like `OutlierShare` ones (only `DryRun` is ignored), and the
+      Mapper's recently-rejected guard does the same. If those mean "could not
+      judge", retrying later (more observations after the map grows) may be
+      better than silencing the region.
 - [ ] **Work-copy cost grows with the map (plan 02-03, D-06 note):** a loop
       correction runs on a copy of the active `MapState`. Corridor1 stereo
       (2026-10-28): 15.9-47.5 ms for 36 k-97 k points (Frames 729-2064), at
