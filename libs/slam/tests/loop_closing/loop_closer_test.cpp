@@ -1425,6 +1425,264 @@ TEST(LoopCloserTest, DisplacedLookAlikeRejectedByDrift) {
     }
 }
 
+// LOOP-04 acceptance anchor: region A seen again from the opposite side (the
+// map says the Frames face 180 deg apart, the Sim3 says about 0 deg: like 2262
+// to 1587 on corridor1, map 9.2 m / 176 deg against Sim3 0.2 m / 6 deg) is
+// rejected by the rotation bound with the normal gate off.
+TEST(LoopCloserTest, OppositeFacingRegionRejectedByDrift) {
+    LoopCloserOptions options = DriftGateOptions();
+    options.max_normal_disagreement = 1.0;
+    for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+        for (const bool binocular : {false, true}) {
+            SCOPED_TRACE("seed " + std::to_string(seed) + (binocular ? " stereo" : " mono"));
+            Harness harness(MakeRegionVocabulary(), options);
+            LoopScene scene(seed, Revisit::Opposite, Sim3{}, binocular);
+            ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+            for (size_t k = 0; k < kReturnFrames; ++k) {
+                EXPECT_TRUE(scene.PublishReturn(harness, k).empty()) << "L" << k;
+                EXPECT_EQ(LoopCloserTestAccess::NumCoincidences(harness.loop_closer()), 0u) << "L" << k;
+                const CommonRegionStats& stats = LoopCloserTestAccess::LastStats(harness.loop_closer());
+                EXPECT_GE(stats.projection_matches, LoopCloserOptions{}.min_projection) << "L" << k;
+                EXPECT_TRUE(stats.normal_rejections.empty()) << "L" << k;
+                ASSERT_FALSE(stats.drift_rejections.empty()) << "L" << k;
+                for (const DriftRejection& rejection : stats.drift_rejections) {
+                    EXPECT_EQ(rejection.frame, LoopScene::ReturnId(k));
+                    EXPECT_GE(rejection.residual.rotation_rad, 170.0 * kRad) << "L" << k;
+                }
+            }
+        }
+    }
+}
+
+// A later query's confirmation (RefineCommonRegion) passes the drift gate
+// too: the displaced region found at L0 without the gate is confirmed by L1
+// without it, but not with it.
+TEST(LoopCloserTest, RefinementRejectedByDrift) {
+    Harness harness(MakeRegionVocabulary(), WithoutDriftGate());
+    LoopScene scene(1, Revisit::Displaced, MonoDrift(), /*binocular=*/false);
+    ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+    ASSERT_TRUE(scene.PublishReturn(harness, 0).empty());
+    ASSERT_TRUE(scene.PublishReturn(harness, 1).empty());
+    const auto& replica = LoopCloserTestAccess::MapReplica(harness.loop_closer());
+    const CommonRegionResult found = DetectCommonRegion(replica, LoopScene::ReturnId(0), WithoutDriftGate());
+    ASSERT_TRUE(found.region.has_value());
+    // L1's guess: L0's similarity moved by their relative pose.
+    const RigidTransformation T_10 =
+        replica.keyframe(LoopScene::ReturnId(1))->T_cw * replica.keyframe(LoopScene::ReturnId(0))->T_cw.Inverse();
+    const Sim3 S_1w = geometry::Compose(Sim3{1.0, T_10.rotation(), T_10.translation()}, found.region->S_query_world);
+
+    const std::optional<CommonRegion> without_gate = RefineCommonRegion(
+        replica, LoopScene::ReturnId(1), replica, found.region->match_frame, S_1w, WithoutDriftGate());
+    ASSERT_TRUE(without_gate.has_value());
+    ASSERT_TRUE(without_gate->drift.has_value());  // measured, not rejected
+    CommonRegionStats stats;
+    EXPECT_FALSE(RefineCommonRegion(replica, LoopScene::ReturnId(1), replica, found.region->match_frame, S_1w,
+                                    DriftGateOptions(), &stats)
+                     .has_value());
+    ASSERT_EQ(stats.drift_rejections.size(), 1u);
+    EXPECT_EQ(stats.drift_rejections[0].frame, LoopScene::ReturnId(1));
+    EXPECT_EQ(stats.drift_rejections[0].match_frame, found.region->match_frame);
+    EXPECT_GE(stats.drift_rejections[0].residual.translation, 30.0);
+    EXPECT_TRUE(stats.normal_rejections.empty());
+}
+
+// Sim3 of a rigid transformation, as the production code does it.
+Sim3 AsSim3(const RigidTransformation& T) { return {1.0, T.rotation(), T.translation()}; }
+
+// The covisible confirmations of a candidate are drift-gated too (D-03). A
+// neighbour's Sim3 is the query's moved by their relative pose in the map, so
+// its residual E = M_n^-1 S_n = M_q^-1 S_q equals the candidate's (the lever
+// arm cancels, RESEARCH): the confirmations can only differ from the
+// candidate by their path (a neighbour is earlier than the query, so its
+// path is shorter). A translation bound that the candidate meets at its path
+// and a neighbour misses at its own therefore rejects the confirmations alone.
+TEST(LoopCloserTest, ConfirmationsAreDriftGated) {
+    for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+        SCOPED_TRACE("seed " + std::to_string(seed));
+        Harness harness(MakeRegionVocabulary(), WithoutDriftGate());
+        LoopScene scene(seed, Revisit::Drifted, MonoDrift(), /*binocular=*/false);
+        ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+        for (size_t k = 0; k <= 3; ++k) {
+            scene.PublishReturn(harness, k);
+        }
+        const auto& replica = LoopCloserTestAccess::MapReplica(harness.loop_closer());
+        const map::FrameId query = LoopScene::ReturnId(3);
+        const CommonRegionResult open = DetectCommonRegion(replica, query, WithoutDriftGate());
+        ASSERT_TRUE(open.region.has_value());
+        ASSERT_TRUE(open.region->drift.has_value());
+        ASSERT_GE(open.region->num_coincidences, 1u);
+        const DriftResidual& candidate = *open.region->drift;
+        const auto* match = replica.keyframe(open.region->match_frame);
+        const auto* query_keyframe = replica.keyframe(query);
+        ASSERT_NE(match, nullptr);
+
+        // Each covisible neighbour's residual, measured here from the
+        // candidate's Sim3, equals the candidate's.
+        size_t neighbours = 0;
+        for (const auto& [frame, shared] : replica.covisibility().Covisible(query, LoopCloserOptions{}.num_covisibles)) {
+            const auto* neighbour = replica.keyframe(frame);
+            ASSERT_NE(neighbour, nullptr);
+            const Sim3 S_neighbour_match = geometry::Compose(
+                geometry::Compose(AsSim3(neighbour->T_cw * query_keyframe->T_cw.Inverse()),
+                                  open.region->S_query_world),
+                AsSim3(match->T_cw.Inverse()));
+            const DriftResidual residual =
+                MeasureDrift(S_neighbour_match, neighbour->T_cw, match->T_cw,
+                             MeasurePath(replica, open.region->match_frame, frame));
+            EXPECT_NEAR(residual.translation, candidate.translation, 1e-6) << "Frame " << frame.value;
+            EXPECT_NEAR(residual.rotation_rad, candidate.rotation_rad, 1e-6) << "Frame " << frame.value;
+            EXPECT_NEAR(residual.log_scale, candidate.log_scale, 1e-6) << "Frame " << frame.value;
+            EXPECT_LT(residual.path.length, candidate.path.length) << "Frame " << frame.value;
+            ++neighbours;
+        }
+        ASSERT_GE(neighbours, 1u);
+
+        // The bound the candidate just meets at its path (a margin of 1e-4 of
+        // itself): a neighbour, on a path shorter by at least a spacing, misses.
+        LoopCloserOptions options = EnabledOptions();
+        DriftBounds bounds;
+        bounds.translation_floor = 0.0;
+        bounds.translation_rate = candidate.translation * (1.0 + 1e-4) / candidate.path.length;
+        options.monocular_drift = bounds;
+        options.binocular_drift = bounds;
+        const CommonRegionResult gated = DetectCommonRegion(replica, query, options);
+        ASSERT_TRUE(gated.region.has_value());  // the candidate passed
+        EXPECT_EQ(gated.region->num_coincidences, 0u);
+        ASSERT_GE(gated.stats.drift_rejections.size(), open.region->num_coincidences);
+        for (const DriftRejection& rejection : gated.stats.drift_rejections) {
+            EXPECT_NE(rejection.frame, query);  // a neighbour, not the candidate's own query
+            EXPECT_EQ(rejection.match_frame, open.region->match_frame);
+            EXPECT_LT(rejection.residual.path.length, candidate.path.length);
+            EXPECT_NEAR(rejection.residual.translation, candidate.translation, 1e-6);
+        }
+    }
+}
+
+// A scale jump (mono): MonoDrift's 10 % (|log 1.1| = 0.095) against a scale
+// floor of 0.05 with no rate is rejected; against 0.2 the loop is published at
+// L3.
+TEST(LoopCloserTest, ScaleJumpRejectedByDrift) {
+    const auto options_with = [](double scale_floor) {
+        LoopCloserOptions options = EnabledOptions();
+        DriftBounds bounds;
+        bounds.scale_floor = scale_floor;
+        bounds.scale_rate = 0.0;
+        options.monocular_drift = bounds;
+        return options;
+    };
+    for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+        SCOPED_TRACE("seed " + std::to_string(seed));
+        {
+            Harness harness(MakeRegionVocabulary(), options_with(0.05));
+            LoopScene scene(seed, Revisit::Drifted, MonoDrift(), /*binocular=*/false);
+            ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+            for (size_t k = 0; k < kReturnFrames; ++k) {
+                EXPECT_TRUE(scene.PublishReturn(harness, k).empty()) << "L" << k;
+                const CommonRegionStats& stats = LoopCloserTestAccess::LastStats(harness.loop_closer());
+                ASSERT_FALSE(stats.drift_rejections.empty()) << "L" << k;
+                for (const DriftRejection& rejection : stats.drift_rejections) {
+                    EXPECT_NEAR(rejection.residual.log_scale, std::log(1.1), 0.03) << "L" << k;
+                    EXPECT_GT(rejection.residual.log_scale, 0.05) << "L" << k;
+                }
+            }
+        }
+        Harness harness(MakeRegionVocabulary(), options_with(0.2));
+        LoopScene scene(seed, Revisit::Drifted, MonoDrift(), /*binocular=*/false);
+        ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+        std::vector<Loop> loops;
+        for (size_t k = 0; k <= 3; ++k) {
+            for (Loop& loop : scene.PublishReturn(harness, k)) loops.push_back(std::move(loop));
+        }
+        ASSERT_EQ(loops.size(), 1u);
+        EXPECT_EQ(loops[0].query_frame, LoopScene::ReturnId(3));
+    }
+}
+
+// A residual exactly at floor + rate x path passes, 1e-9 above fails, for each
+// of the three components (values exactly representable); infinite bounds
+// never exceed a finite residual; a non-finite component always exceeds.
+TEST(LoopCloserDriftTest, BoundIsInclusive) {
+    DriftBounds bounds;
+    bounds.rotation_floor_rad = bounds.translation_floor = bounds.scale_floor = 0.5;
+    bounds.rotation_rate_rad = bounds.translation_rate = bounds.scale_rate = 0.25;
+    DriftResidual residual;
+    residual.path.length = 8.0;  // floor + rate x path = 2.5
+    constexpr double kBound = 0.5 + 0.25 * 8.0;
+    for (double DriftResidual::*component :
+         {&DriftResidual::rotation_rad, &DriftResidual::translation, &DriftResidual::log_scale}) {
+        DriftResidual at = residual;
+        at.*component = kBound;
+        EXPECT_FALSE(ExceedsDrift(at, bounds));
+        at.*component = kBound + 1e-9;
+        EXPECT_TRUE(ExceedsDrift(at, bounds));
+        at.*component = 0.0;
+        EXPECT_FALSE(ExceedsDrift(at, bounds));
+    }
+    // No path: only the floor.
+    DriftResidual nowhere;
+    nowhere.translation = 0.5;
+    EXPECT_FALSE(ExceedsDrift(nowhere, bounds));
+    nowhere.translation = 0.5 + 1e-9;
+    EXPECT_TRUE(ExceedsDrift(nowhere, bounds));
+
+    // Infinite bounds (the defaults) never exceed a finite residual, with or
+    // without a path.
+    DriftResidual huge;
+    huge.rotation_rad = huge.translation = huge.log_scale = 1e300;
+    EXPECT_FALSE(ExceedsDrift(huge, DriftBounds{}));
+    huge.path.length = 1e6;
+    EXPECT_FALSE(ExceedsDrift(huge, DriftBounds{}));
+
+    // Fail closed (T-02-15): NaN or infinite components exceed, bounds or not.
+    for (double DriftResidual::*component :
+         {&DriftResidual::rotation_rad, &DriftResidual::translation, &DriftResidual::log_scale}) {
+        for (const double bad : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+            DriftResidual broken;
+            broken.*component = bad;
+            EXPECT_TRUE(ExceedsDrift(broken, DriftBounds{}));
+            EXPECT_TRUE(ExceedsDrift(broken, bounds));
+        }
+    }
+}
+
+// D-11: the path is the polyline of the surviving Frames' centres in FrameId
+// order, whichever end is named first.
+TEST(LoopCloserDriftTest, PathFollowsFrameOrder) {
+    Harness harness(MakeRegionVocabulary());
+    LoopScene scene(1, Revisit::Drifted, MonoDrift(), /*binocular=*/false);
+    ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+    const auto& replica = LoopCloserTestAccess::MapReplica(harness.loop_closer());
+    const auto spacing = [](size_t a, size_t b) {
+        return (Centre(LoopScene::StartPose(b)) - Centre(LoopScene::StartPose(a))).norm();
+    };
+
+    const double full = spacing(0, 1) + spacing(1, 2) + spacing(2, 3) + spacing(3, 4);
+    for (const auto& [from, to] : {std::pair{0u, 4u}, std::pair{4u, 0u}}) {
+        const PathMeasure path = MeasurePath(replica, map::FrameId{from}, map::FrameId{to});
+        EXPECT_NEAR(path.length, full, 1e-9);
+        EXPECT_EQ(path.num_frames, 5u);
+        EXPECT_NEAR(path.median_spacing, spacing(0, 1), 1e-9);
+    }
+    // A Frame with itself: no path, one Frame.
+    const PathMeasure single = MeasurePath(replica, LoopScene::StartId(2), LoopScene::StartId(2));
+    EXPECT_EQ(single.length, 0.0);
+    EXPECT_EQ(single.num_frames, 1u);
+    EXPECT_EQ(single.median_spacing, 0.0);
+    // Adjacent Frames: their centre distance.
+    const PathMeasure adjacent = MeasurePath(replica, LoopScene::StartId(0), LoopScene::StartId(1));
+    EXPECT_NEAR(adjacent.length, spacing(0, 1), 1e-9);
+    EXPECT_EQ(adjacent.num_frames, 2u);
+
+    // A culled Frame is skipped: the polyline goes E0-E2-E3-E4.
+    harness.SendCull(LoopScene::StartId(1));
+    harness.Run();
+    ASSERT_EQ(replica.keyframe(LoopScene::StartId(1)), nullptr);
+    const PathMeasure culled = MeasurePath(replica, LoopScene::StartId(0), LoopScene::StartId(4));
+    EXPECT_NEAR(culled.length, spacing(0, 2) + spacing(2, 3) + spacing(3, 4), 1e-9);
+    EXPECT_EQ(culled.num_frames, 4u);
+    EXPECT_NEAR(culled.median_spacing, spacing(2, 3), 1e-9);
+}
+
 // Loop closing is opt-in (user decision 2026-10-10): with the default
 // options and a vocabulary, the LoopCloser keeps no replica and publishes no
 // loop on a scene where an enabled one does (DetectsLoopAfterThreeConfirmations).
@@ -1686,9 +1944,10 @@ TEST(LoopCloserMergeTest, FindsMergeOnlyInInactiveMap) {
 // merge on R3, its third, close to the true similarity; mono with a free
 // scale, stereo with scale 1. Its pairs match map 2's return points to map
 // 1's region A points.
-void ExpectMergeAtThirdConfirmation(uint32_t seed, const Sim3& drift, bool binocular) {
+void ExpectMergeAtThirdConfirmation(uint32_t seed, const Sim3& drift, bool binocular,
+                                    const LoopCloserOptions& options = EnabledOptions()) {
     SCOPED_TRACE("seed " + std::to_string(seed) + (binocular ? " stereo" : " mono"));
-    Harness harness(MakeRegionVocabulary());
+    Harness harness(MakeRegionVocabulary(), options);
     MergeScene scene(seed, drift, binocular);
     ASSERT_TRUE(scene.PublishUpTo(harness, 0, Sees::A).empty());
     const LoopCloser<Extractor>& loop_closer = harness.loop_closer();
@@ -1700,6 +1959,8 @@ void ExpectMergeAtThirdConfirmation(uint32_t seed, const Sim3& drift, bool binoc
                 "seed" + std::to_string(seed) + (binocular ? "_stereo" : "_mono") + "_scale" +
                     std::to_string(drift.scale) + "_merge",
                 GateCounts(LoopCloserTestAccess::LastMergeStats(loop_closer)));
+            // A merge is never drift-gated: two maps share no world to drift in.
+            EXPECT_TRUE(LoopCloserTestAccess::LastMergeStats(loop_closer).drift_rejections.empty());
         }
     }
     const std::vector<Loop> loops = scene.PublishReturn(harness, 3, Sees::A);
@@ -1771,6 +2032,30 @@ TEST(LoopCloserMergeTest, AcceptsMergeAcrossRotatedWorlds) {
                   drift.R;
         for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
             ExpectMergeAtThirdConfirmation(seed, drift, binocular);
+        }
+    }
+}
+
+// D-03/D-04: merges are not drift-gated (map 2's world is turned 120 deg
+// against map 1's, so the "residual" of the true merge is huge): with finite
+// bounds, even all zero, the merge is confirmed and published, mono and
+// stereo, and its detection holds no drift rejection.
+TEST(LoopCloserMergeTest, MergeIsNotDriftGated) {
+    for (const bool zero_bounds : {false, true}) {
+        SCOPED_TRACE(zero_bounds ? "all bounds zero" : "scene bounds");
+        LoopCloserOptions options = DriftGateOptions();
+        if (zero_bounds) {
+            options.monocular_drift = DriftBounds{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            options.binocular_drift = options.monocular_drift;
+        }
+        for (const bool binocular : {false, true}) {
+            Sim3 drift = binocular ? StereoDrift() : MonoDrift();
+            drift.R = Eigen::AngleAxis<double>(120.0 * std::numbers::pi / 180.0, geometry::TVector3DF::UnitY())
+                          .toRotationMatrix() *
+                      drift.R;
+            for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+                ExpectMergeAtThirdConfirmation(seed, drift, binocular, options);
+            }
         }
     }
 }

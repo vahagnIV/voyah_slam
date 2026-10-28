@@ -472,6 +472,18 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
             if (Count(confirming) < options.confirmation_projection) {
                 continue;
             }
+            if (is_loop) {
+                // The neighbour's own pair of Frames: its Sim3 against the
+                // candidate, over the path from the candidate to it.
+                const geometry::Sim3 S_neighbour_match =
+                    geometry::Compose(S_neighbour_world, ToSim3(match.T_cw.Inverse()));
+                const DriftResidual neighbour_drift = MeasureDrift(S_neighbour_match, neighbour->T_cw, match.T_cw,
+                                                                   MeasurePath(replica, candidate, frame));
+                if (ExceedsDrift(neighbour_drift, drift_bounds)) {
+                    result.stats.drift_rejections.push_back({frame, candidate, neighbour_drift});
+                    continue;
+                }
+            }
             const NormalAgreement confirming_normals =
                 CompareNormals(replica, PointsOf(replica, *neighbour), match_replica, confirming);
             if (Disagrees(confirming_normals, replica, match_replica, options)) {
@@ -559,7 +571,18 @@ std::optional<CommonRegion> RefineCommonRegion(const tracking::MapReplica<TFeatu
     if (num_matches < options.refine_min_projection) {
         return std::nullopt;
     }
-    // The normal gate (not in ORB-SLAM3).
+    // The drift gate (loops only), then the normal gate (neither is in
+    // ORB-SLAM3).
+    std::optional<DriftResidual> drift;
+    if (replica.map_id() == match_replica.map_id()) {
+        drift = MeasureDrift(optimized->S_12, query->T_cw, match->T_cw, MeasurePath(replica, match_frame, query_frame));
+        if (ExceedsDrift(*drift, FixesScale(*query) ? options.binocular_drift : options.monocular_drift)) {
+            if (out_stats != nullptr) {
+                out_stats->drift_rejections.push_back({query_frame, match_frame, *drift});
+            }
+            return std::nullopt;
+        }
+    }
     const NormalAgreement normals =
         CompareNormals(replica, PointsOf(replica, *query), match_replica, refined_matches);
     if (Disagrees(normals, replica, match_replica, options)) {
@@ -569,7 +592,7 @@ std::optional<CommonRegion> RefineCommonRegion(const tracking::MapReplica<TFeatu
         return std::nullopt;
     }
     return CommonRegion{match_frame, match_replica.map_id(), optimized->S_12, refined, std::move(refined_matches),
-                        num_matches, 0,                      normals};
+                        num_matches, 0,                      normals,         drift};
 }
 
 template <typename TFeatureExtractor>
