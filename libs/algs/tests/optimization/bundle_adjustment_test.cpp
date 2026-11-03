@@ -250,6 +250,51 @@ TEST(BundleAdjustTest, EvaluateOnlyReportsInputChi2) {
     EXPECT_GE(num_outliers, 1u);
 }
 
+// Plan 02-10 (g2o `_sizePoses > 0` crash): every observation of the free keyframe is a wrong
+// pair (random points far from where the pose can explain them, with a tight sigma so that no chance fit survives), so the robust stage deactivates all of its
+// edges and the plain stage would keep only the edges of the fixed keyframe: no free pose block,
+// where g2o asserts in a Debug build. BundleAdjust reports failure instead.
+TEST(BundleAdjustTest, AllPairsWrongOfTheFreeKeyframeFailsInsteadOfAborting) {
+    const test::TwoViewScene scene =
+        test::MakeGeneralScene(200, 0.0, 0.0, 1, test::DefaultTransform());
+    BaProblem problem = MakePerturbedStart(scene, 11);
+    problem.keyframe_cameras = {kNormalizedCamera, kNormalizedCamera};
+    const double sigma = test::NormalizedSigma(0.01);
+    const Eigen::Index num_points = scene.points.cols();
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<double> wrong(-3.0, 3.0);
+    for (Eigen::Index i = 0; i < num_points; ++i) {
+        const auto point = static_cast<size_t>(i);
+        problem.observations.push_back({0, point, scene.correspondences.x1.col(i), sigma});
+        problem.observations.push_back(
+            {1, point, TPoint2DF(wrong(rng), wrong(rng)), sigma});
+    }
+
+    BundleAdjustmentOptions options;
+    options.robust_iterations = 10;
+    options.iterations = 10;
+    const BaResult result = BundleAdjust(problem, options);
+    EXPECT_FALSE(result.success);
+}
+
+// Every edge of the problem touches only fixed keyframes: nothing to optimize, so an
+// optimizing run fails (it used to abort in g2o); evaluating only still works.
+TEST(BundleAdjustTest, AllKeyframesFixedFailsWhenOptimizing) {
+    const test::TwoViewScene scene =
+        test::MakeGeneralScene(20, 0.0, 0.0, 21, test::DefaultTransform());
+    BaProblem problem = MakePerturbedProblem(scene, 22);
+    problem.keyframe_fixed = {true, true};
+
+    BundleAdjustmentOptions optimizing;
+    optimizing.iterations = 5;
+    EXPECT_FALSE(BundleAdjust(problem, optimizing).success);
+
+    BundleAdjustmentOptions evaluating;
+    evaluating.robust_iterations = 0;
+    evaluating.iterations = 0;
+    EXPECT_TRUE(BundleAdjust(problem, evaluating).success);
+}
+
 TEST(BundleAdjustTest, RejectsInvalidInput) {
     EXPECT_FALSE(BundleAdjust(BaProblem{}, BundleAdjustmentOptions{}).success);
 

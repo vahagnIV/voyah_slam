@@ -320,6 +320,17 @@ BaResult BundleAdjust(const BaProblem& problem, const BundleAdjustmentOptions& o
         if (iterations == 0) {
             return true;
         }
+        // g2o asserts (Debug) or is undefined (Release) in a problem without a free
+        // pose block: every level-0 edge then touches only fixed keyframes (e.g. the
+        // robust stage deactivated all the edges of the free ones). Nothing to optimize.
+        bool any_free_pose = false;
+        for (size_t i = 0; i < edges.size() && !any_free_pose; ++i) {
+            any_free_pose = edges[i]->level() == 0 && !problem.keyframe_fixed[problem.observations[i].keyframe];
+        }
+        if (!any_free_pose) {
+            Log()->debug("BA {} stage failed: no active edge touches a free keyframe", stage);
+            return false;
+        }
         const double cost_before = active_cost();
         if (!optimizer.initializeOptimization(0)) {
             Log()->debug("BA {} stage failed: optimizer could not initialize (no active edges?)", stage);
