@@ -157,6 +157,20 @@ void LoopCloser<TFeatureExtractor>::OnLoopRejected(const events::LoopRejected& r
         return;
     }
 
+    // Too few observations to judge the correction says nothing about the place:
+    // later Frames add observations, so the region is neither remembered nor its
+    // pending region dropped, and it is found and tried again. Nothing was
+    // applied, so the next loop is urgent again.
+    if (rejected.reason == events::LoopRejectionReason::TooFewObservations) {
+        last_loop_epoch_.reset();
+        ++query_stats_.rejections_received;
+        log_->info("Rejected {} region of Frame {} (map {}) for query {}: too few observations to judge it ({}), "
+                   "not remembered",
+                   kind_name, rejected.match_frame.value, rejected.match_map_id.value, rejected.query_frame.value,
+                   rejected.num_observations);
+        return;
+    }
+
     // The window the candidate gates use, so that a candidate in it is the one
     // that was rejected.
     RejectedRegion region;

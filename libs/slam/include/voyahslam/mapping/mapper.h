@@ -80,7 +80,10 @@ struct LoopCorrectionOptions {
     double max_outlier_share = 0.13;
     // A loop or merge whose verified windows hold fewer observations than this
     // cannot be judged and is dropped as events::LoopRejectionReason::
-    // TooFewObservations (fail closed, D-20). Ours, measured on corridor1 (D-20): 2000; the smallest true
+    // TooFewObservations (fail closed, D-20); such a rejection is not
+    // remembered (neither by the Mapper's recently-rejected guard nor by the
+    // LoopCloser), so a repeat of the place is attempted again with the Frames
+    // added since. Ours, measured on corridor1 (D-20): 2000; the smallest true
     // attempt had 4878 observations mono (2.4x), 9128 stereo (4.6x). 0 judges
     // any evaluated correction.
     size_t min_verification_observations = 2000;
@@ -95,7 +98,8 @@ struct LoopCorrectionOptions {
     // (or covisible with it) and whose match is in that rejection's match window
     // (events the LoopCloser published before it saw the rejection), before any
     // copy. At most this many rejections (dry-run discards included) are kept,
-    // oldest forgotten first; 0 disables the guard.
+    // oldest forgotten first; 0 disables the guard. TooFewObservations rejections
+    // are not kept (they are retried).
     size_t max_recent_rejections = 64;
 };
 

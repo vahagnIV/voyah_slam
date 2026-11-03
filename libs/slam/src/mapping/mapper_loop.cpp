@@ -132,7 +132,11 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
         num_transactions_built_.fetch_sub(1, std::memory_order_acq_rel);
         ResetTransactionScratch();
         PublishRejection(event, events::LoopKind::Loop, reason, after, before, query_timestamp, match_timestamp);
-        RememberRejection(event, match_window);
+        // Too thin to judge says nothing about the place: more Frames add
+        // observations, so a repeat is attempted again (plan 02-09 decision g).
+        if (reason != events::LoopRejectionReason::TooFewObservations) {
+            RememberRejection(event, match_window);
+        }
         if (dry_run) {
             log_->info(
                 "Loop dry run: Frame {} (t={:.3f}) with Frame {} (t={:.3f}): verdict {}, outlier share {:.4f} "

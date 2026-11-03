@@ -823,6 +823,17 @@ TEST(LoopCloserTest, RejectedRegionIsNotPublishedAgain) {
     }
 }
 
+// D-07 (plan 02-09 decision g): a correction the Mapper could not evaluate stays
+// remembered like a bar failure (the same place would fail the same way)...
+TEST(LoopCloserTest, EvaluationFailedRegionIsNotPublishedAgain) {
+    for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+        ExpectRejectedRegionNotPublishedAgain(seed, MonoDrift(), /*binocular=*/false,
+                                              events::LoopRejectionReason::EvaluationFailed);
+        ExpectRejectedRegionNotPublishedAgain(seed, StereoDrift(), /*binocular=*/true,
+                                              events::LoopRejectionReason::EvaluationFailed);
+    }
+}
+
 // Review Focus 4, the database filter: coming back to region A through its
 // own (tracked) points makes the return Frames covisible with every Frame of
 // the place, so no start Frame is a candidate (region B's Frames are, and do
@@ -973,6 +984,17 @@ TEST(LoopCloserTest, DryRunRejectionDoesNotSuppress) {
         EnabledOptions(), 0,
         {MakeRejection(LoopScene::ReturnId(0), LoopScene::StartId(2), events::LoopKind::Loop, map::MapId{1},
                        map::MapId{1}, events::LoopRejectionReason::DryRun)});
+}
+
+// ... but one that held too few observations to be judged (plan 02-09 decision
+// g) says nothing about the place, and later Frames add observations: nothing
+// is remembered, the pending region stays, and the loop is still published at
+// the third confirmation.
+TEST(LoopCloserTest, TooFewObservationsRejectionIsRetried) {
+    ExpectLoopStillAtThirdConfirmation(
+        EnabledOptions(), 0,
+        {MakeRejection(LoopScene::ReturnId(0), LoopScene::StartId(2), events::LoopKind::Loop, map::MapId{1},
+                       map::MapId{1}, events::LoopRejectionReason::TooFewObservations)});
 }
 
 // A rejection of region B (Frame 7's window) leaves region A's loop alone.

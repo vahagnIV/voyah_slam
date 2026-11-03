@@ -5327,6 +5327,24 @@ TEST_F(MapperLoopFewObservationsTest, RejectsTooFewObservations) {
     ExpectReplicaConsistent();
 }
 
+// Plan 02-09 decision g: a rejection for too few observations is not remembered,
+// so the repeat of the same place pair (and of a covisible query) is attempted
+// again, unlike a bar failure (MapperLoopRetryTest).
+TEST_F(MapperLoopFewObservationsTest, TooFewObservationsIsRetried) {
+    BuildScene();
+    const MapperTestAccess::MapDigest digest_before = MapperTestAccess::Digest(mapper_, map::MapId{1});
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        PublishSceneLoop();
+        Drain();
+        const std::vector<Published> published = TakeCaptured();
+        ASSERT_EQ(published.size(), 1u) << "attempt " << attempt;
+        ASSERT_TRUE(published[0].rejection.has_value()) << "attempt " << attempt;
+        EXPECT_EQ(published[0].rejection->reason, events::LoopRejectionReason::TooFewObservations);
+    }
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 2u);
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map::MapId{1}) == digest_before);
+}
+
 class MapperMergeFewObservationsTest : public MapperMergeVerifyTest {
 protected:
     MapperMergeFewObservationsTest()
@@ -5345,6 +5363,19 @@ TEST_F(MapperMergeFewObservationsTest, RejectsTooFewObservations) {
     EXPECT_LT(r.num_observations, 1000000u);
     ExpectMergeState(before);
     ExpectMapTwoKeepsMapping();
+}
+
+TEST_F(MapperMergeFewObservationsTest, TooFewObservationsIsRetried) {
+    BuildMergeScene();
+    ASSERT_FALSE(HasFatalFailure());
+    const MergeState before = StateOfMaps();
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        const Rejection r = ExpectOneMergeRejection(/*false_merge=*/false);
+        ASSERT_FALSE(HasFailure()) << "attempt " << attempt;
+        EXPECT_EQ(r.reason, events::LoopRejectionReason::TooFewObservations);
+    }
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 2u);
+    ExpectMergeState(before);
 }
 
 // The dry run (RESEARCH Critical Finding 2): the correction is attempted,

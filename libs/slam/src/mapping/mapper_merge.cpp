@@ -164,7 +164,10 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
         num_transactions_built_.fetch_sub(1, std::memory_order_acq_rel);
         ResetTransactionScratch();
         PublishRejection(event, events::LoopKind::Merge, reason, weld, before, query_timestamp, match_timestamp);
-        RememberRejection(event, merge_window);
+        // Too thin to judge says nothing about the place (see the loop).
+        if (reason != events::LoopRejectionReason::TooFewObservations) {
+            RememberRejection(event, merge_window);
+        }
         log_->info(
             "Merge {}: map {} Frame {} (t={:.3f}) with map {} Frame {} (t={:.3f}): verdict {}, outlier share weld {:.4f} "
             "(before {:.4f}, pre-weld {:.4f}, post-weld {:.4f}) of {} observations, bar {:.4f}, minimum {} "

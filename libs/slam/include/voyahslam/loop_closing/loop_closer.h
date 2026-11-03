@@ -90,11 +90,15 @@ struct LoopCloserTestAccess;
 // world). Candidates of that kind in the window are then erased before
 // verification, for the rejected query and the Frames covisible with it, so a
 // look-alike persisting over many queries is not published again. A DryRun
-// rejection is ignored (the Mapper only measured), and so is one whose kind
+// rejection is ignored (the Mapper only measured); a TooFewObservations one
+// (the windows held too few observations to judge the correction, which says
+// nothing about the place) is counted and resets the last published epoch but
+// is not remembered and leaves the pending region, so the region is tried again;
+// EvaluationFailed is remembered like a bar failure. A rejection whose kind
 // contradicts its map ids, naming an unknown map or Frame, or with a
-// non-finite share (plain data that may come from a remote producer). A
-// rejection resets the last published epoch: nothing was applied, so the next
-// loop is urgent again.
+// non-finite share is ignored (plain data that may come from a remote
+// producer). A rejection resets the last published epoch: nothing was
+// applied, so the next loop is urgent again.
 // The replica is an AtlasReplica (the replica rule: atlas_replica.h); queries
 // are Frames of the active map only. A change of the active map (a new map,
 // or none after the Mapper drops or deactivates a finally lost map) drops
@@ -196,7 +200,8 @@ private:
 
     void ApplyEvent(const events::Event& event);
     // Drops the pending region of the rejection's kind if it is in the
-    // rejected window, remembers the region, resets last_loop_epoch_.
+    // rejected window, remembers the region, resets last_loop_epoch_ (a
+    // TooFewObservations rejection only resets it).
     void OnLoopRejected(const events::LoopRejected& rejected);
     // True iff `candidate` (of `kind`) lies in a remembered rejected window
     // whose query is the current one or in `query_neighbourhood` (the query
