@@ -477,18 +477,20 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       `LoopRejected`); verify-before-publish for merges is implemented
       (plan 02-05, on copies of both maps, gated on the weld's own outlier
       share); ticked when the merge smoke of plan 02-12 shows no false merge.
-- [ ] **`BundleAdjust` aborts when the plain stage keeps only edges of fixed
+- [x] **`BundleAdjust` aborts when the plain stage keeps only edges of fixed
       Frames (found in plan 02-05):** a merge whose point pairs are all wrong
       makes the robust stage deactivate every edge of the free window, and g2o
       asserts (`_sizePoses > 0`, Debug; undefined in Release) in `WeldWindows`.
       Pre-existing. Fix idea: `run_pass` returns false when no level-0 edge
       touches a free pose, so the weld reports "BA failed" and the merge is
       dropped as `EvaluationFailed`; needs a `BundleAdjustTest`.
-      **Scheduled: plan 02-10** (user decision 2026-11-03, plan 02-09) with a
-      `BundleAdjustTest` for the all-pairs-wrong case. No dry run hit the crash
-      (all six exited 0), so only the unit test shows the fix.
-- [ ] **Retry `TooFewObservations`, keep remembering `EvaluationFailed`
-      (user decision 2026-11-03, plan 02-09; scheduled for plan 02-10):** today
+      **Done in plan 02-10** (user decision 2026-11-03): `run_pass` returns
+      false when no level-0 edge touches a free pose;
+      `BundleAdjustTest.AllPairsWrongOfTheFreeKeyframeFailsInsteadOfAborting`
+      and `AllKeyframesFixedFailsWhenOptimizing`. No Mapper-level test: a merge
+      with every pair wrong on a far-off similarity was still welded.
+- [x] **Retry `TooFewObservations`, keep remembering `EvaluationFailed`
+      (user decision 2026-11-03, plan 02-09; done in plan 02-10):** before it,
       the LoopCloser remembers `EvaluationFailed` and `TooFewObservations`
       rejections like `OutlierShare` ones (only `DryRun` is ignored), and the
       Mapper's recently-rejected guard does the same. Change: a

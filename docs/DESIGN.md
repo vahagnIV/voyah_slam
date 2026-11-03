@@ -2727,8 +2727,16 @@ still use the vocabulary). Every Frame of
   maps interleave, so the sum over-counts (the safe direction for true
   loops). The bounds are `LoopCloserOptions::monocular_drift` and
   `binocular_drift` (D-12), chosen by the query's measurement type, so the
-  code path is shared and only the numbers differ; **every field is +∞ by
-  default** (measure only) until plan 02-10 sets the corridor1 values (D-13).
+  code path is shared and only the numbers differ. A `DriftBounds` on its own
+  is +∞ (measure only); the **defaults** of the two options are the corridor1
+  values of D-13: translation residual / path above 0.05 (floor 0, rate
+  0.05), rotation flat 5 degrees (rate 0), `|log scale|` flat, mono 0.5 and
+  stereo 0.05 (rate 0). Measured on the uncorrected map (plan 02-09 dry runs,
+  mono 3 runs, stereo 2; `docs/loop-closing-diagnosis.md` sections 4, 7):
+  translation/path margin to the largest true return 3.0x mono / 4.0x stereo,
+  to the smallest same-heading look-alike 3.2x / 5.4x; rotation 2.8x / 4.3x to
+  true, 36x to opposite-facing; the scale bound separates nothing and only
+  guards an extreme jump (mono 0.5 is 2.6x above the largest true 0.194).
   The gate runs at the three places the normal gate runs (D-03): on every
   candidate (`VerifyCandidates`, with the optimized Sim3, **before** the
   normal gate), on every covisible confirmation (with the neighbour's Sim3
@@ -2822,7 +2830,7 @@ loop edge). Otherwise:
 
 `MapperOptions::loop` (`LoopCorrectionOptions`) holds `min_connection_weight`
 15, `fuse_radius` 4, `min_essential_weight` 100, `essential_iterations` 20,
-`max_outlier_share` 1.0, `min_verification_observations` 0, `dry_run` false, `max_recent_rejections` 64 (below). Steps 3–6 are Mapper functions taking a
+`max_outlier_share` 0.13, `min_verification_observations` 2000, `dry_run` false, `max_recent_rejections` 64 (below). Steps 3–6 are Mapper functions taking a
 window and a Sim3, for map merging.
 
 **Verify before publish (Mapper; LOOP-03, 0.10.0).** Steps 2–6 do not work
@@ -2857,8 +2865,9 @@ fails) is dropped with reason `EvaluationFailed` (fail closed, D-20). A drop
 publishes one `LoopRejected` (kind `Loop`, `map_id` the query map, both
 shares, the bar, the observation count, both Frames' timestamps) and no
 `MapTransaction`; nothing reaches a replica, and no compensating "undo"
-transaction ever exists. `max_outlier_share` defaults to 1.0 (every evaluated
-correction accepted) until the corridor1 dry run sets it (plan 02-10). The
+transaction ever exists. `max_outlier_share` defaults to 0.13 (D-08, measured
+on corridor1: largest true share 0.1089 mono / 0.0820 stereo, smallest false
+0.1679 / 0.4505). The
 info line `Loop corrected:` reports both Frames' timestamps, the share after
 and before, the observation count and the copy time; a drop logs `Loop
 rejected:` with the same figures and the bar.
@@ -2885,8 +2894,8 @@ share of **0.0000** when measured again after the weld. Three more shares are
 measured and logged (not gated): before the merge (each window's own health,
 the windows not yet joined), pre-weld (after the similarity and the fusion)
 and post-weld. Whether the gate should be the weld's share, the pre-weld share
-or another is RESEARCH Open Question 4; the plan 02-09 review decides it from
-corridor1 numbers. Observed in the synthetic scene: the scene's *true* merge
+or another was RESEARCH Open Question 4; the user decided on the corridor1
+numbers (2026-11-03): the weld's own share, at the same 0.13 bar. Observed in the synthetic scene: the scene's *true* merge
 has weld share 0.0000 (the weld absorbs the 1 degree / 4 cm error that
 gives a pre-weld share of 0.284), and a displaced similarity with the true
 pairs is absorbed as well, so a bar of 0 only separates wrong *pairs*.
@@ -2894,9 +2903,13 @@ The info lines are `Map N merged into map M: ...` (extended with the shares,
 the observation count and the work-copy time, D-18) and `Merge rejected: ...`.
 
 *Thin windows (D-20, second half).* `LoopCorrectionOptions::
-min_verification_observations` (0 until plan 02-10 sets the measured value):
-a loop or merge whose checked windows hold fewer observations is dropped with
-reason `TooFewObservations`. The verdict order is not evaluated
+min_verification_observations` (2000, D-20; the smallest true attempt on
+corridor1 held 4878 mono / 9128 stereo): a loop or merge whose checked windows
+hold fewer observations is dropped with reason `TooFewObservations`. Such a
+rejection is **not remembered** (user decision 2026-11-03): the window grows
+with the map, so neither the Mapper's recently-rejected guard nor the
+LoopCloser keeps it and the place is attempted again; `EvaluationFailed` stays
+remembered. The verdict order is not evaluated
 (`EvaluationFailed`), too few observations, share above the bar.
 
 *Dry run (measurement mode).* `LoopCorrectionOptions::dry_run` (off by
@@ -2919,7 +2932,8 @@ that rejection's window, is ignored right after the cheap guards and before
 any copy: the LoopCloser published it before it saw the rejection, and each
 would cost a copy and a correction. A dry run therefore measures each place
 pair once. `MapperLoopRetryTest` covers it (the same pair and a covisible
-query), `MapperLoopRetryDisabledTest` the switch.
+query), `MapperLoopRetryDisabledTest` the switch. A `TooFewObservations`
+rejection is not kept (`*FewObservationsTest.TooFewObservationsIsRetried`).
 
 *Measured (stereo corridor1, Release, `--loop_closing`, bar 1.0, 2026-10-28,
 plan 02-03).* Six corrections were accepted; the copy took 15.9–47.5 ms for
@@ -3916,6 +3930,13 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-10-27 | **Per-candidate records (D-17).** The LoopCloser records every candidate, covisible confirmation and later-query confirmation it evaluates as plain data (`events::LoopCandidateRecord`: identity and timestamps, the counts of the gates reached, normal pairs and disagreement, the drift residual with path length, median spacing and Frame count, the rejecting `LoopGate`), in `CommonRegionStats::records`, in evaluation order. | The 2026-10-09 diagnosis of the false loops was built from logs and is lost; `CommonRegionStats` held only per-gate maxima, which say nothing about the candidate that was rejected. The D-13 defaults are measured from drift residuals of true returns against look-alikes, and the normal gate's retest counts its rejections of true returns, both from these records. Timestamps are included because Frame ids are not image indices. |
 | 2026-10-27 | **One opt-in event per query for the records (D-21).** The records leave the LoopCloser thread as `events::LoopCandidates`, one per query that holds at least one record, published only when `LoopCloserOptions::publish_candidates` is set (false by default); `EventType::LoopCandidates` sits after `LoopRejected` and before `TrackingLost`, which stays last (another ABI change, folded into the 0.10.0 release, D-19); `MapReplica::Apply` and `SceneState::Apply` name it in their no-op groups. Alternatives: the records inside `LoopDetected` (published only for the one query that confirms, never for the look-alikes that are rejected, which are the point); a log-only path (the lost diagnosis was exactly that). | A separate event, off by default, keeps the Mapper's inbox free of anything it does not use unless asked; `Slam` subscribes the Mapper to the LoopCloser, which ignores the type (`default: return`). Plain data keeps it gRPC-pluggable (DEC-2026-10-10-9); voyah_jni's marshaller ignores unknown types. Bounded: one event per query, a few dozen fixed-size records. |
 | 2026-10-28 | **The apps write the loop diagnosis as CSV behind `--loop_csv` (D-17).** A `LoopCsvWriter` (own inbox on the LoopCloser and the Mapper, polled on the main thread) writes one row per record, detection and rejection; `--loop_dry_run` sets `MapperOptions::loop.dry_run`. A `LoopDetected` has no timestamps and is published just before its query's `LoopCandidates`, so the writer holds it until those arrive (at most one more poll, then it is written without timestamps). `tools/loop_report.py` classifies by a reference trajectory without loop closing (true ref <= 1 m, false >= 2 m), the start room by the mocap intervals. Alternatives: log scraping (the lost diagnosis), adding timestamps to `LoopDetected`. | The old diagnosis lived in an excluded directory; a committed writer and report tool make it reproducible by anyone. The writer is a plain consumer like `TrajectoryWriter`, so the library gained nothing for it. |
+| 2026-11-03 | **Drift-gate defaults measured on corridor1 (D-13).** `LoopCloserOptions::monocular_drift` / `binocular_drift` default to: translation residual / path > 0.05 rejects (floor 0, rate 0.05), rotation flat 5 degrees (rate 0), `\|log scale\|` flat 0.5 mono / 0.05 stereo (rate 0), in both modes otherwise. Measured on the uncorrected map by the plan 02-09 dry runs (mono 3, stereo 2; `docs/loop-closing-diagnosis.md` 7.3): translation/path margin to true 3.0x mono / 4.0x stereo, to same-heading look-alikes 3.2x / 5.4x; rotation 2.8x / 4.3x to true and 36x to opposite-facing; scale separates nothing. Alternatives offered: a fitted 12-Frame-spacing mono floor with a small rate (option b), stereo 0.5 m + 0.01 per metre, a per-path rotation rate. Phase 7 may refine. | The user chose one simple percentage rule for both modes over the fitted floor (what it protects, short paths, is untested by the data; TODO: add a floor if a short true loop is rejected) and a flat rotation bound (a per-path rate would bring back the mono unit problem). With the median-spacing floor not chosen, no code change was needed beyond the values. |
+| 2026-11-03 | **Mono scale guard \|log s\| 0.5, not 0.25 (user amendment, after the third mono run).** The first decision was 0.25; the third mono run's largest true \|log s\| was 0.194 (margin 1.29x), so the user raised the mono bound to 0.5 (2.6x). Stereo stays 0.05. | Scale separates no look-alike (false values up to 0.101 mono), so the bound is only a guard against an extreme jump; 0.25 left the thinnest margin of the mono set for no gain. |
+| 2026-11-03 | **Outlier-share bar and observation minimum (D-08, D-20).** `LoopCorrectionOptions::max_outlier_share` 0.13, one bar for loops and merges (D-09), and `min_verification_observations` 2000. Margins: share 1.19x above the largest true mono share (0.1089; stereo 1.58x), 1.29x below the smallest false (0.1679; stereo 3.5x); observations 2.4x mono / 4.6x stereo below the smallest true attempt (4878 / 9128). | The absolute share separates the detected look-alikes (all also break the drift bound); the minimum is a thin-window guard. The mono share margin is thin and is watched in plan 02-12. The synthetic integration runs (700-point scenes, 1400-2100 observations per window) set the minimum to 0, a test-side override: the minimum is a corridor1 value. In the synthetic stereo seed 3 one true loop (Frame 18 with 0) is dropped by the 0.13 bar (share 0.1714 of 1266 observations) and the next loop corrects, so the tests still pass; reported, not tuned. |
+| 2026-11-03 | **Mono floor unit (Open Question 3): no spacing unit.** The translation floor is 0 in both modes, so no `floor_in_spacings` field and no `ExceedsDrift` change. | The rule is a ratio to the path, which is in the map's own unit in mono, so it needs no unit conversion. |
+| 2026-11-03 | **Gated merge share (Open Question 4): the weld's own share, as built in plan 02-05.** Merges are gated at the same 0.13 bar; pre-weld and post-weld shares stay logged only. True merge weld shares were <= 0.044 mono / 0.040 stereo (3x below the bar); the four look-alike merges measured (0.007-0.019) pass, so a look-alike first merge has no measured protection beyond the visual gates (TODO). | Smallest change and defined in D-09; no code change beyond the value. |
+| 2026-11-03 | **`TooFewObservations` is retried, `EvaluationFailed` stays remembered.** The Mapper does not add a `TooFewObservations` rejection (loop or merge) to its recently-rejected guard; the LoopCloser counts it and resets the last published epoch but remembers nothing and keeps the pending region. `EvaluationFailed` is remembered like a bar failure. | The windows grow with the map, so a thin window is transient; a failed evaluation is a property of the map state. A retry costs a work copy per attempt; no attempt on corridor1 was thin (smallest 4878), so it is unmeasured on data. |
+| 2026-11-03 | **`BundleAdjust` fails instead of aborting when no active edge touches a free pose.** `run_pass` returns false when every level-0 edge touches only fixed keyframes (after the robust stage deactivated all edges of the free ones, or when all keyframes are fixed and iterations are asked for); the weld then reports "BA failed" and the merge is dropped as `EvaluationFailed`. `BundleAdjustTest.AllPairsWrongOfTheFreeKeyframeFailsInsteadOfAborting`, `AllKeyframesFixedFailsWhenOptimizing`. | g2o asserted `_sizePoses > 0` (Debug; undefined in Release): a false merge with grossly wrong pairs is the case the verification is for. A Mapper-level test was not cheap: a merge with every pair wrong on a far-off similarity was still welded by the BA. |
 
 ## 9. Open Questions
 

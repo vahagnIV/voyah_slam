@@ -458,7 +458,7 @@ All values are the user's. The reasoning is summarised; `02-09-SUMMARY.md` repea
 | --- | --- | --- |
 | translation drift bound, both modes (D-13) | reject when translation residual / path length > 0.05; floor 0, rate 0.05, in stereo and mono | one simple percentage rule instead of the fitted 12-spacing floor of option (b) (what the floor protects, short paths, is untested by the data) and instead of stereo's 0.5 m + 0.01 (one rule for both modes; the stereo margins 4x and 5.4x are ample) |
 | rotation bound, both modes | flat 5 degrees, no per-path rate | a per-path rate would bring back the mono unit problem; flat 5 degrees gives 4.3x to true and 36x to opposite-facing (stereo; mono on three runs: 2.8x and 36x) |
-| scale bound `abs(log s)` | mono 0.25, stereo 0.05, no rate | guards only: scale separates nothing |
+| scale bound `abs(log s)` | mono 0.25 first; **amended by the user on 2026-11-03 to mono 0.5**, stereo 0.05, no rate | guards only: scale separates nothing. The amendment came after the third mono run (largest true `abs(log s)` 0.194, which left 1.29x at 0.25): 0.5 gives 2.6x and costs nothing, since no look-alike is separated by scale (false values up to 0.101) |
 | `max_outlier_share` (D-08, D-09 unchanged) | 0.13, one bar shared by loops and merges in both modes | the absolute share separates; one bar keeps D-09 |
 | `min_verification_observations` (D-20) | 2000 | thin-window guard, 2.4x below the smallest true attempt |
 | merge share (Open Question 4) | gate the weld share (`WeldWindows`' own share, before the weld removes outliers) at the same 0.13 bar | smallest and defined in D-09; a look-alike first merge has no measured protection beyond the visual gates (TODO) |
@@ -476,13 +476,13 @@ rows: records of all three runs (380 true, 40 same-heading false, 11 opposite-fa
 alone (256 true, 8 same-heading false) in brackets as the hold-out. Stereo: the two main runs (1756 true,
 24 same-heading false, 3 opposite-facing false); the stereo merge run is the hold-out.
 
-**Mono (chosen: translation/path 0.05, rotation 5 degrees, `|log s|` 0.25, share 0.13, observations 2000).**
+**Mono (chosen: translation/path 0.05, rotation 5 degrees, `|log s|` 0.5 after the amendment of 2026-11-03 (0.25 first), share 0.13, observations 2000).**
 
 | component | largest true value | smallest same-heading false | smallest opposite-facing false | margin to true | margin to same-heading false | margin to opposite-facing false |
 | --- | --- | --- | --- | --- | --- | --- |
 | translation / path, bound 0.05 | 0.0166 (run 3: 0.0084) | 0.1617 (run 3: 0.1948) | 0.0284 | 3.01x (run 3: 5.98x) | 3.23x (run 3: 3.90x) | 0.57x (does not reject them; rotation does) |
 | rotation, bound 5 deg | 1.758 deg | 0.331 deg | 179.56 deg | 2.84x | not separated (0.07x) | 35.9x |
-| `abs(log s)`, bound 0.25 | 0.1938 | 0.0034 | 0.0148 (false values up to 0.1014) | 1.29x (runs 1-2: 2.54x) | not separated | not separated |
+| `abs(log s)`, bound 0.5 (0.25 first: 1.29x to true) | 0.1938 | 0.0034 | 0.0148 (false values up to 0.1014) | 2.58x (runs 1-2: 5.09x) | not separated | not separated |
 | outlier share, bar 0.13 (attempts) | 0.1089 (44 true attempts) | 0.1679 (7 false attempts; run 3: 0.2006) | included | 1.19x (runs 1-2: 1.36x) | 1.29x (run 3: 1.54x) | |
 | observations, minimum 2000 | smallest true attempt 4878 | smallest false attempt 8951 | | 2.44x | (not a separator) | |
 | merge weld share, bar 0.13 (merge run) | 0.0437 true (12), 0.0564 between (1) | look-alike merges 0.0067-0.0185 pass | | 2.98x true, 2.30x between | no protection | |
@@ -505,7 +505,7 @@ rotation 5.54x; `|log s|` 2.14x (true maximum 0.117).
 by any chosen drift value (0 of 380 mono, 0 of 1756 stereo), no same-heading false record passes the
 drift bound (0 of 40 mono, 0 of 24 stereo), and no detected false loop passes both the drift bound and
 the share bar (0 of 7 mono attempts across three runs, 0 of 4 stereo). Every margin to true is above 1.
-Three are thin and are named in 7.5: mono share (1.19x), mono scale (1.29x), mono rotation (2.84x).
+Two are thin and are named in 7.5: mono share (1.19x) and mono rotation (2.84x); the mono scale margin was 1.29x at 0.25 and is 2.58x at the adopted 0.5.
 
 ### 7.4 The symptom with the chosen values
 
@@ -537,9 +537,10 @@ Three are thin and are named in 7.5: mono share (1.19x), mono scale (1.29x), mon
   dropped by the share bar is remembered (suppressed for covisible queries). The drift bound (3.0x
   to 3.2x) is the stronger separator in mono; the share is the second line. Plan 02-12's three runs per
   configuration are where a true return rejected by the bar would show.
-- **Mono scale guard: 1.29x above the true maximum.** True `|log s|` was at most 0.098 in runs 1-2 and
+- **Mono scale guard: 2.58x above the true maximum at the adopted 0.5** (1.29x at the first choice
+  of 0.25, which is why the user raised it). True `|log s|` was at most 0.098 in runs 1-2 and
   0.194 in run 3 (paths of about 115 m), so mono scale drift differs between runs. The guard rejects
-  nothing measured; a true loop with `|log s|` above 0.25 would be dropped.
+  nothing measured; a true loop with `|log s|` above 0.5 would be dropped.
 - **Mono rotation: 2.84x above the true maximum** (it was 4.6x on runs 1-2). Opposite-facing pairs
   are far away (36x).
 - **No floor on the translation bound.** The shortest true paths are 19.5 units (mono) and 4.95 m (stereo)
@@ -555,6 +556,34 @@ Three are thin and are named in 7.5: mono share (1.19x), mono scale (1.29x), mon
 - **One dataset, one trajectory,** and a reference with its own error (about 0.1 m).
 - **The retry of `TooFewObservations` is untested on data:** no attempt of any run had too few
   observations (smallest 4878), so the retry only matters on thin windows.
+
+## Defaults adopted (plan 02-10, 2026-11-03)
+
+The values below are in the code (`common_region.h`, `mapper.h`) with these numbers in their comments,
+and pinned by `LoopCloserOptionsTest.OrbSlam3Defaults` and `MapperOptionsTest.LoopVerificationDefaults`.
+They are the user's decisions of section 7.2 with one amendment: **the mono scale guard is 0.5, not
+0.25** (2026-11-03, after the third mono run).
+
+| option | mono | stereo |
+| --- | --- | --- |
+| translation residual / path (`translation_floor`, `translation_rate`) | 0 and 0.05 | 0 and 0.05 |
+| rotation (`rotation_floor_rad`, `rotation_rate_rad`) | 5 degrees, rate 0 | 5 degrees, rate 0 |
+| `abs(log s)` (`scale_floor`, `scale_rate`) | 0.5, rate 0 | 0.05, rate 0 |
+| `LoopCorrectionOptions::max_outlier_share` (loops and merges; merges gate the weld share) | 0.13 | 0.13 |
+| `LoopCorrectionOptions::min_verification_observations` | 2000 | 2000 |
+
+Other adopted decisions: the work copy is kept; `TooFewObservations` rejections are retried (neither
+the LoopCloser nor the Mapper's recently-rejected guard remembers them), `EvaluationFailed` stays
+remembered; `BundleAdjust` fails instead of aborting when no active edge touches a free pose. The
+margins are in section 7.3. Loop closing itself stays off by default (`LoopCloserOptions::enabled`).
+
+What the synthetic runs showed at these defaults (not tuned): the synthetic displaced look-alike (40 m
+over about 200 m, ratio 0.2) and the opposite-facing region are rejected by the drift defaults at every
+return Frame, mono and stereo, seeds 1-5. The synthetic integration scenes hold 1400-2100 observations
+per loop window, below the corridor1 minimum of 2000, so the loop and merge integration runs set the
+minimum to 0 (a test-side override). In the synthetic stereo seed 3 one true loop (Frame 18 with Frame 0)
+is dropped by the 0.13 bar (share 0.1714 of 1266 observations, before 0.0040) and the next loop
+corrects; plan 02-12's corridor1 runs are where a true return lost to the bar would show.
 
 ## Appendix: the margin computation
 
