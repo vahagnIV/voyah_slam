@@ -484,20 +484,59 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       Pre-existing. Fix idea: `run_pass` returns false when no level-0 edge
       touches a free pose, so the weld reports "BA failed" and the merge is
       dropped as `EvaluationFailed`; needs a `BundleAdjustTest`.
-- [ ] **Should a failed evaluation / too-few-observations rejection be
-      remembered? (plan 02-09 review, from plans 02-04 / 02-05):** the
-      LoopCloser remembers `EvaluationFailed` and `TooFewObservations`
+      **Scheduled: plan 02-10** (user decision 2026-11-03, plan 02-09) with a
+      `BundleAdjustTest` for the all-pairs-wrong case. No dry run hit the crash
+      (all six exited 0), so only the unit test shows the fix.
+- [ ] **Retry `TooFewObservations`, keep remembering `EvaluationFailed`
+      (user decision 2026-11-03, plan 02-09; scheduled for plan 02-10):** today
+      the LoopCloser remembers `EvaluationFailed` and `TooFewObservations`
       rejections like `OutlierShare` ones (only `DryRun` is ignored), and the
-      Mapper's recently-rejected guard does the same. If those mean "could not
-      judge", retrying later (more observations after the map grows) may be
-      better than silencing the region.
+      Mapper's recently-rejected guard does the same. Change: a
+      `TooFewObservations` rejection must NOT be remembered by the LoopCloser
+      and the Mapper's guard must not skip its repeats (the window grows with
+      the map, so a thin window is transient); `EvaluationFailed` stays
+      remembered. No attempt in any dry run was thin (smallest 4878
+      observations), so the change is unmeasured on data.
 - [ ] **Work-copy cost grows with the map (plan 02-03, D-06 note):** a loop
       correction runs on a copy of the active `MapState`. Corridor1 stereo
       (2026-10-28): 15.9-47.5 ms for 36 k-97 k points (Frames 729-2064), at
       most 5.8 % of its correction, but the peak RSS doubled (2.94 GB against
       1.46-1.49 GB without loop closing; the run included false corrections).
       An undo journal of the edited Frames and points is the fallback if maps
-      grow (D-06 note).
+      grow (D-06 note). Plan 02-09 dry runs (2026-10-28 / 11-03): copy at most 53
+      ms, peak RSS 1.2x-1.7x of the no-loop-closing baseline; user decision
+      2026-11-03: keep the work copy, the journal is the fallback if Android
+      (`voyah_jni`) memory matters.
+- [ ] **Revisit a translation floor if short true loops are ever seen
+      rejected (plan 02-09 decision 2026-11-03):** the translation drift
+      bound is the pure rate 0.05 x path in both modes (floor 0). The
+      shortest true paths measured are 19.5 map units (mono) and 4.95 m
+      (stereo), where true translation / path is still far below 0.05, so the
+      data cannot say whether a floor is needed. If a short true loop is
+      rejected by the translation bound, add a floor (the fitted option (b) of
+      `docs/loop-closing-diagnosis.md` section 5.1 was 12 median Frame
+      spacings).
+- [ ] **A look-alike FIRST merge has no measured protection beyond the visual
+      gates (plan 02-09):** the weld share is gated at 0.13, but no merge
+      share separated the four look-alike merges (weld 0.0067-0.0185) from the
+      true ones (0.0013-0.0437); a weld has a free similarity, so two
+      look-alike windows align cleanly. In both merge dry runs the first
+      merge was a true one, so a false first merge was never seen. See
+      "Hypothesis-independent check for merges" above for the candidate
+      checks.
+- [ ] **Start room return: stereo never detected, mono in 2 of 3 runs (plan
+      02-09):** in both stereo dry runs every candidate of the return (35
+      records, 50-91 BoW matches) stops at RANSAC; in mono runs 1 and 2 four
+      candidates each get through, in run 3 none of 64 does. This is a place
+      recogniser limit, not a Phase 2 gate. Plan 02-12 cannot show a corrected
+      stereo start room return, and the mono one only when it is detected.
+- [ ] **Thin mono margins of the chosen defaults (plan 02-09, third mono
+      run):** outlier share bar 0.13 sits 1.19x above the largest true share
+      (0.1089) and 1.29x below the smallest false; the scale guard 0.25 sits
+      1.29x above the largest true `|log s|` (0.194); the rotation bound 5
+      degrees 2.84x above the largest true (1.76). Check in the plan 02-12
+      acceptance runs that no true return is dropped by them
+      (`docs/loop-closing-diagnosis.md` section 7).
 - [ ] **Thin mono merge scale margin (step 6):** `LoopCloserMergeTest`
       measured up to 1.34 % scale error against the 2 % bound (about 1.5x
       margin; the loop tests have about 3x).

@@ -57,7 +57,12 @@ tools/corridor1_runs.sh stereo dryrun_stereo 2 --loop_closing --loop_dry_run --l
 tools/corridor1_runs.sh mono   dryrun_mono   2 --loop_closing --loop_dry_run --loop_csv RUNDIR/loops.csv
 tools/corridor1_runs.sh stereo dryrun_merge_stereo 1 --loop_closing --loop_dry_run --loop_csv RUNDIR/loops.csv --drop_frames 1500:1700
 tools/corridor1_runs.sh mono   dryrun_merge_mono   1 --loop_closing --loop_dry_run --loop_csv RUNDIR/loops.csv --drop_frames 1500:1700
+# 2026-11-03, after the user's decisions (section 7): one more mono run, same flags, new label
+tools/corridor1_runs.sh mono   dryrun_mono3  1 --loop_closing --loop_dry_run --loop_csv RUNDIR/loops.csv
 ```
+
+The third mono run used the same Release binaries (built 2026-10-28 from the code of plan 02-08; the
+branch gained only documentation commits since; its `cmd.txt` records revision `135a758`).
 
 - **Reports** (kept under `$HOME/data/voyahslam-runs/phase2/reports/02-09-<label>.md`):
 
@@ -67,7 +72,8 @@ python3 tools/loop_report.py $R/dryrun_stereo/run1 $R/dryrun_stereo/run2 --datas
     --reference $R/baseline_stereo/run1/trajectory.txt --mode stereo --markdown
 python3 tools/loop_report.py $R/dryrun_mono/run1 $R/dryrun_mono/run2 --dataset $D \
     --reference $R/baseline_stereo/run1/trajectory.txt --mode mono --markdown
-# the same for dryrun_merge_stereo/run1 (--mode stereo) and dryrun_merge_mono/run1 (--mode mono)
+# the same for dryrun_merge_stereo/run1 (--mode stereo), dryrun_merge_mono/run1 (--mode mono)
+# and dryrun_mono3/run1 (--mode mono; report 02-09-dryrun_mono3.md)
 ```
 
 - **Classes.** The reference trajectory is the stereo baseline run 1 (no loop closing). A pair is
@@ -97,6 +103,7 @@ python3 tools/loop_report.py $R/dryrun_mono/run1 $R/dryrun_mono/run2 --dataset $
 | dryrun_stereo run2 | 0 | 1003.8 | 2098 | 0.0941 | 6948 | 220 | 34 | 0 / 0 | 1 |
 | dryrun_mono run1 | 0 | 553.9 | 1516 | 0.3134 | 5311 | 19 | 15 | 0 / 0 | 1 |
 | dryrun_mono run2 | 0 | 553.5 | 1543 | 0.3461 | 5378 | 17 | 14 | 0 / 0 | 1 |
+| dryrun_mono3 run1 (third mono run, section 7.1) | 0 | 518.5 | 1170 | 0.4352 | 4022 | 64 | 23 | 0 / 0 | 1 |
 | dryrun_merge_stereo run1 | 0 | 972.0 | 2234 | 0.0531 (a) | 10169 | 275 | 29 (15 loops, 14 merges) | 0 / 0 | 2 (b) |
 | dryrun_merge_mono run1 | 0 | 534.5 | 1650 | 0.0316 (a) | 8603 | 159 | 27 (11 loops, 16 merges) | 0 / 0 | 2 (b) |
 
@@ -105,7 +112,7 @@ and 503 of 4279 matched poses); it is not comparable with the others. (b) A dry 
 merge, so the two maps of a `--drop_frames` run stay two maps by design; the dry-run loop runs have
 one map at the end. ATE of the loop dry runs lies inside the 0.9.2 baseline spread (stereo
 0.076-0.134 m, mono 0.369-0.585 m), as it must: nothing is corrected. Tracker state changes
-`-> RecentlyLost`: stereo 2 and 2 (baseline 2), mono 4 and 4 (baseline 2), no `-> Lost` in the loop
+`-> RecentlyLost`: stereo 2 and 2 (baseline 2), mono 4, 4 and 4 (third run; baseline 2), no `-> Lost` in the loop
 dry runs (the merge runs lose once, at the dropped frames); mono's two extra are timing and are
 noted for plan 02-12, not read as an effect.
 
@@ -262,6 +269,10 @@ its cost is about one map (0.5 to 0.6 GB here) at the instant of an attempt.
 
 ## 5. Proposed defaults
 
+**These are the proposals that were put in front of the user. The user decided differently on several
+of them; the decided values, with their margins on three mono runs, are in section 7, which is what
+plan 02-10 implements.** Sections 5 and 6 are kept as the record of what was proposed and why.
+
 All values below are proposals for the user's decision (checkpoint of plan 02-09); plan 02-10 sets
 exactly what is decided. A *margin* is defined in section 3. Each proposal shows the measured true and
 false values next to it. Records: main runs, with the merge run's loops as hold-out.
@@ -385,7 +396,9 @@ attempt, and a map grows linearly with the run.
   residual / path is) is not measured.
 - **Small samples.** Two runs per mode; mono 19 true and 14 false distinct place pairs. The mono
   translation margin (3.0x to 3.7x) and the mono share margin (1.3x) are the numbers most likely to
-  move with a third run. Plan 02-12's N = 3 runs per configuration are where this shows.
+  move with a third run. Plan 02-12's N = 3 runs per configuration are where this shows. (The third
+  mono run was made; section 7.1 says what moved: the mono scale margin fell from 2.5x to 1.29x and
+  the share margin to the true side from 1.36x to 1.19x.)
 - **One dataset, one trajectory.** Every number is corridor1 only. The reference classes come from a
   tracked trajectory with its own error.
 - **Look-alike merges.** No share separates them; no measurement here can say what would. The first
@@ -397,6 +410,151 @@ attempt, and a map grows linearly with the run.
   bound is a guard against an extreme scale jump only.
 - **Memory.** Peak RSS includes the LoopCloser's replica and the CSV records; the copy's own share is not
   isolated.
+
+## 7. The user's decisions and the margins of the chosen values (2026-11-03)
+
+The user went through sections 5 and 6 and decided the values below; plan 02-10 implements exactly
+these. Before finishing, the user asked for one more mono run, to check the chosen values on data
+they were not fitted on. Section 7.1 is that run, section 7.2 the decisions, section 7.3 their margins
+in both modes, section 7.4 the symptom view with the chosen values, section 7.5 what stays open.
+
+### 7.1 The third mono run (`dryrun_mono3`, hold-out)
+
+Same flags and binaries as the other mono dry runs (section 3), run alone on the machine. Report:
+`$HOME/data/voyahslam-runs/phase2/reports/02-09-dryrun_mono3.md`.
+
+| quantity | dryrun_mono3 run1 |
+| --- | --- |
+| exit, wall, peak RSS | 0, 518.5 s, 1170 MB (1.24x the mono baseline mean of 946 MB) |
+| ATE | 0.4352 m (inside the 0.9.2 mono baseline spread 0.369-0.585 m; nothing is corrected) |
+| rows | 4022 candidate, 64 detected, 23 DryRun (all 23 evaluated, all "would be accepted" at bar 1.0) |
+| corrected / merged / maps at the end | 0 / 0 (`grep -c` of `Loop corrected:` and `merged into map`: 0 and 0) / 1 |
+| work copy | 23 copies, median 18.5 ms, max 47.4 ms |
+| tracker | 4 `-> RecentlyLost`, no `-> Lost`; no assertion or `BA failed` line |
+| drift records | 256 true, 8 same-heading false (2 places: 2217->699 and 3209->784), 0 opposite-facing |
+
+What run 3 shows against the first two:
+
+- **The two same-heading look-alikes that reached the Mapper are far outside every chosen bound:**
+  2217->699 (the 2215-2236 vs 692-807 pair): translation/path 0.208, share 0.2006;
+  3209->784 (the 3210 to 792 pair): translation/path 0.196, share 0.2510.
+- **The true side moved outwards in three numbers.** True rotation reaches 1.758 degrees (5206->1108;
+  runs 1-2: 1.078). True `|log s|` reaches 0.1938 on paths of about 115 m (5131->899, 5140->908; runs 1-2:
+  0.0983). True outlier share reaches 0.1089 (5298->1257, ref 0.14 m) and 0.1015 (5324->1277), run 2 had
+  0.0959 (5406->4699). True translation/path is *smaller* (0.0084 against 0.0166).
+- **The mono start room return was not detected in run 3.** All 64 candidate records of that pair stop
+  at RANSAC (70 to 85 BoW matches in the first records, no Sim3 found). In runs 1 and 2 about 95 percent
+  of that pair's 77 and 101 records stopped at RANSAC too and 4 each got through. Mono detects the
+  start room return in 2 of 3 runs.
+- 4666 to 4029, 5017 to 2950 and 2262 to 1587 were not published in run 3 (their candidate records
+  stop at NearQuery, RANSAC, and RANSAC / Projection / Optimized respectively), so there is nothing
+  to correct there.
+
+### 7.2 Decisions for plan 02-10
+
+All values are the user's. The reasoning is summarised; `02-09-SUMMARY.md` repeats the decisions.
+
+| item | decision | the user's reasoning |
+| --- | --- | --- |
+| translation drift bound, both modes (D-13) | reject when translation residual / path length > 0.05; floor 0, rate 0.05, in stereo and mono | one simple percentage rule instead of the fitted 12-spacing floor of option (b) (what the floor protects, short paths, is untested by the data) and instead of stereo's 0.5 m + 0.01 (one rule for both modes; the stereo margins 4x and 5.4x are ample) |
+| rotation bound, both modes | flat 5 degrees, no per-path rate | a per-path rate would bring back the mono unit problem; flat 5 degrees gives 4.3x to true and 36x to opposite-facing (stereo; mono on three runs: 2.8x and 36x) |
+| scale bound `abs(log s)` | mono 0.25, stereo 0.05, no rate | guards only: scale separates nothing |
+| `max_outlier_share` (D-08, D-09 unchanged) | 0.13, one bar shared by loops and merges in both modes | the absolute share separates; one bar keeps D-09 |
+| `min_verification_observations` (D-20) | 2000 | thin-window guard, 2.4x below the smallest true attempt |
+| merge share (Open Question 4) | gate the weld share (`WeldWindows`' own share, before the weld removes outliers) at the same 0.13 bar | smallest and defined in D-09; a look-alike first merge has no measured protection beyond the visual gates (TODO) |
+| work copy or journal (D-06 note) | keep the work copy; the undo journal stays in TODO as the fallback if Android (`voyah_jni`) memory matters | measured cost is small (section 4.6) |
+| `TooFewObservations` / `EvaluationFailed` (section 5.6 item 1) | RETRY `TooFewObservations` rejections (the LoopCloser must not remember them and the Mapper's recently-rejected guard must not skip their repeats); keep REMEMBERING `EvaluationFailed` as today | the window grows with the map, so a thin window is transient; a failed evaluation is a property of the map state. Needs a small code change in plan 02-10 |
+| the g2o `_sizePoses > 0` crash (section 5.6 item 3) | fix in plan 02-10: `run_pass` returns false when no level-0 edge touches a free pose, so the weld or merge is rejected as `EvaluationFailed`; `BundleAdjustTest` for the all-pairs-wrong case | pre-existing abort; no dry run hit it, so only a unit test can show the fix |
+| stereo start room return | TODO item only: all candidates stop at RANSAC (50 to 91 BoW matches), a place-recogniser limit, not a Phase 2 gate; plan 02-12 cannot show a corrected stereo start room return | out of scope for this phase |
+| remeasure | one more mono run (7.1), then finish | check the chosen values on data they were not fitted on |
+
+### 7.3 Margins of the chosen values
+
+Margin definition as in section 3: to true is `bound / largest true value`, to false is `smallest false
+value / bound`. "Same-heading" false pairs have rotation below 90 degrees, "opposite-facing" above. Mono
+rows: records of all three runs (380 true, 40 same-heading false, 11 opposite-facing false), with run 3
+alone (256 true, 8 same-heading false) in brackets as the hold-out. Stereo: the two main runs (1756 true,
+24 same-heading false, 3 opposite-facing false); the stereo merge run is the hold-out.
+
+**Mono (chosen: translation/path 0.05, rotation 5 degrees, `|log s|` 0.25, share 0.13, observations 2000).**
+
+| component | largest true value | smallest same-heading false | smallest opposite-facing false | margin to true | margin to same-heading false | margin to opposite-facing false |
+| --- | --- | --- | --- | --- | --- | --- |
+| translation / path, bound 0.05 | 0.0166 (run 3: 0.0084) | 0.1617 (run 3: 0.1948) | 0.0284 | 3.01x (run 3: 5.98x) | 3.23x (run 3: 3.90x) | 0.57x (does not reject them; rotation does) |
+| rotation, bound 5 deg | 1.758 deg | 0.331 deg | 179.56 deg | 2.84x | not separated (0.07x) | 35.9x |
+| `abs(log s)`, bound 0.25 | 0.1938 | 0.0034 | 0.0148 (false values up to 0.1014) | 1.29x (runs 1-2: 2.54x) | not separated | not separated |
+| outlier share, bar 0.13 (attempts) | 0.1089 (44 true attempts) | 0.1679 (7 false attempts; run 3: 0.2006) | included | 1.19x (runs 1-2: 1.36x) | 1.29x (run 3: 1.54x) | |
+| observations, minimum 2000 | smallest true attempt 4878 | smallest false attempt 8951 | | 2.44x | (not a separator) | |
+| merge weld share, bar 0.13 (merge run) | 0.0437 true (12), 0.0564 between (1) | look-alike merges 0.0067-0.0185 pass | | 2.98x true, 2.30x between | no protection | |
+
+The merge run (hold-out for the drift bounds): translation/path 4.44x to true and 5.36x to false;
+rotation 5.54x; `|log s|` 2.14x (true maximum 0.117).
+
+**Stereo (chosen: translation/path 0.05, rotation 5 degrees, `|log s|` 0.05, share 0.13, observations 2000).**
+
+| component | largest true value | smallest same-heading false | smallest opposite-facing false | margin to true | margin to same-heading false | margin to opposite-facing false |
+| --- | --- | --- | --- | --- | --- | --- |
+| translation / path, bound 0.05 | 0.0125 (merge run: 0.0128) | 0.2676 | 0.2707 | 4.01x (merge run 3.92x) | 5.35x | 5.41x |
+| rotation, bound 5 deg | 1.171 deg (merge run: 0.951) | 0.754 deg | 179.80 deg | 4.27x (merge run 5.26x) | not separated | 35.96x |
+| `abs(log s)`, bound 0.05 | exactly 0 in all 1756 records | exactly 0 | exactly 0 | no finite ratio | not separated | not separated |
+| outlier share, bar 0.13 (attempts) | 0.0820 (62 true attempts) | 0.4505 (4 false attempts) | included | 1.58x | 3.47x | |
+| observations, minimum 2000 | smallest true attempt 9128 | smallest false 23159 | | 4.56x | (not a separator) | |
+| merge weld share, bar 0.13 (merge run) | 0.0404 true (11), 0.0419 between (2) | the look-alike merge 0.0138 passes | | 3.22x true, 3.11x between | no protection | |
+
+**The stop condition of the continuation was checked and did not trip:** no true record is rejected
+by any chosen drift value (0 of 380 mono, 0 of 1756 stereo), no same-heading false record passes the
+drift bound (0 of 40 mono, 0 of 24 stereo), and no detected false loop passes both the drift bound and
+the share bar (0 of 7 mono attempts across three runs, 0 of 4 stereo). Every margin to true is above 1.
+Three are thin and are named in 7.5: mono share (1.19x), mono scale (1.29x), mono rotation (2.84x).
+
+### 7.4 The symptom with the chosen values
+
+1. **Look-alikes (a detected pair is rejected when it breaks the drift bound or the share bar):**
+
+| pair | mono | stereo |
+| --- | --- | --- |
+| 2215-2236 vs 692-807 | detected in runs 1 and 3 (2215->690, 2217->699): translation/path 0.206 and 0.208 (4.1x above the bar), share 0.168 and 0.201: **rejected by both**; run 2 stops at Projection | never past the Projection gate in either run |
+| 3210 to 792 | detected in runs 2 and 3 (3213->789, 3209->784): translation/path 0.195 and 0.196, share 0.259 and 0.251: **rejected by both**; run 1 passed every gate as a candidate but was not published | never past the Projection gate |
+| 4666 to 4029 | not detected in any mono run | detected in both runs (4665->4028, 4673->4035): translation/path 0.578 and 0.581 (11.6x above the bar), share 0.472 and 0.450: **rejected by both** |
+| 5017 to 2950 | detected in runs 1 and 2 (5027->2957, 5024->2949): translation/path 0.272 and 0.269, share 0.276 and 0.324: **rejected by both**; run 3 stops at RANSAC | detected in both runs (5019->2949 and 5017->2949, with 5025 neighbours): translation/path 0.269 and 0.270 (5.4x), share 0.728 and 0.659: **rejected by both** |
+| 2262 to 1587 (opposite-facing) | stopped by the normal gate in runs 1-2 (rotation 179.7-179.9 degrees: the 5-degree bound rejects it 36x with the normal gate off too); run 3 stops at RANSAC / Projection / Optimized | stopped by the normal gate (rotation 180 degrees, 36x) |
+| other mono look-alike seen (run 1: 3211->2225, 7.7 m from the true place) | translation/path 0.163 (3.3x), share 0.433: rejected by both | - |
+
+2. **The start room return** (query in the last mocap interval, match in the first):
+   - Mono: detected in runs 1 and 2 (5752->486, 5751->328), **both pass every chosen value**:
+     translation/path 0.0028 and 0.0032 (17.9x and 15.6x below the bar), rotation 0.74 and 0.40 degrees
+     (6.8x, 12.5x), `|log s|` 0.046 and 0.050 (5.4x, 5.0x), share 0.023 and 0.021 (5.7x, 6.3x), observations
+     24368 and 27238. **Not detected in run 3** (all 64 records stop at RANSAC). The mono merge run's start
+     room merge (5753->323, weld 0.0050) also passes.
+   - Stereo: **not detected** in any of the two main runs (35 records, all stop at RANSAC). No bound has
+     been measured on it, and plan 02-12 cannot show a corrected stereo start room return with this code.
+3. **ATE with loop closing against without:** not measured here (nothing was corrected); plan 02-12.
+
+### 7.5 What stays open
+
+- **Mono share bar: 1.19x above the true maximum, 1.29x below the smallest false.** The third run
+  moved the true tail from 0.0959 to 0.1089 (and 0.1015); another run may exceed 0.13. A true loop
+  dropped by the share bar is remembered (suppressed for covisible queries). The drift bound (3.0x
+  to 3.2x) is the stronger separator in mono; the share is the second line. Plan 02-12's three runs per
+  configuration are where a true return rejected by the bar would show.
+- **Mono scale guard: 1.29x above the true maximum.** True `|log s|` was at most 0.098 in runs 1-2 and
+  0.194 in run 3 (paths of about 115 m), so mono scale drift differs between runs. The guard rejects
+  nothing measured; a true loop with `|log s|` above 0.25 would be dropped.
+- **Mono rotation: 2.84x above the true maximum** (it was 4.6x on runs 1-2). Opposite-facing pairs
+  are far away (36x).
+- **No floor on the translation bound.** The shortest true paths are 19.5 units (mono) and 4.95 m (stereo)
+  and the true translation/path there is still far below 0.05. A short true loop rejected by the 0.05
+  rule would be the sign to add a floor (TODO).
+- **The mono translation margin to false (3.2x) rests on 4 same-heading false places** (two in run 3).
+  Opposite-facing pairs are not rejected by translation/path in mono (0.57x); rotation and the normal
+  gate reject them.
+- **A look-alike first merge has no measured protection** beyond the visual gates: the four look-alike
+  merges had weld shares of 0.007 to 0.019, inside the true range 0.0013 to 0.0437.
+- **Place-recogniser limits, not Phase 2 gates:** the stereo start room return is never detected, and the
+  mono one only in 2 of 3 runs.
+- **One dataset, one trajectory,** and a reference with its own error (about 0.1 m).
+- **The retry of `TooFewObservations` is untested on data:** no attempt of any run had too few
+  observations (smallest 4878), so the retry only matters on thin windows.
 
 ## Appendix: the margin computation
 
@@ -417,6 +575,11 @@ def margins(records, bound, key, false_set):
 # bounds: stereo translation 0.5 + 0.01 * path; mono (b) 12 * spacing + 0.005 * path;
 #         rotation 5 + 0.01 * path (degrees); same-heading false = rot < 90, opposite-facing = rot >= 90
 ```
+
+Section 7.3 uses the same function with the chosen bounds: translation `0.05 * path`, rotation 5 degrees,
+scale 0.25 (mono) or 0.05 (stereo), share 0.13, observations 2000; the share and observation margins
+are taken over the evaluated DryRun rows by class. The records are `candidate` rows of kind `Loop`
+with `has_drift = 1`.
 
 The balanced optimum searched on a log grid of (floor, rate) pairs gave stereo translation 9.6x at
 floor 0.59 and rate 0.0109 (all false) and mono (b) 3.65x at 12.1 spacings and 0.0046 (same-heading
