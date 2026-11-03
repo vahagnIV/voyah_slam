@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
 status: executing
-stopped_at: Completed 02-08-PLAN.md
-last_updated: "2026-10-28T02:53:49.076Z"
+stopped_at: Completed 02-09-PLAN.md
+last_updated: "2026-11-03T10:48:16.058Z"
 last_activity: 2026-10-28
 last_activity_desc: Phase 02 execution started
-state_head: efa2a502d88926d1486027bb686af0063c913693
+state_head: c1859253bf93ebfb05bb49e8b288619b7bc8d8f5
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 31
+  completed_plans: 32
   percent: 14
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-10-12)
 ## Current Position
 
 Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
-Plan: 9 of 13
+Plan: 10 of 13
 Status: Ready to execute
 Last activity: 2026-10-28 — Phase 02 execution started
 
@@ -87,6 +87,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 02 P06 | 65 min | 3 tasks | 7 files |
 | Phase 02 P07 | 50min | 3 tasks | 14 files |
 | Phase 02 P08 | 45 min | 3 tasks | 7 files |
+| Phase 02 P09 | 86min dry runs | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -147,6 +148,8 @@ Recent decisions affecting current work:
 - [Phase 02]: D-17/D-21: the LoopCloser records every candidate, covisible confirmation and later-query refinement as plain data (gates reached, normals, drift residual with path, timestamps, rejecting LoopGate) and publishes them as one opt-in events::LoopCandidates per query (LoopCloserOptions::publish_candidates, false by default); EventType::LoopCandidates sits after LoopRejected, before TrackingLost
 - [Phase 02]: D-17 app side: apps write the loop diagnosis CSV (--loop_csv); LoopDetected rows wait for their query's LoopCandidates (published just after it) for timestamps
 - [Phase 02]: loop_report.py classifies by the stereo baseline run 1 reference: true ref <= 1 m, false >= 2 m, start room by mocap intervals; 5100-frame stereo dry run: look-alike outlier share 0.40/0.70 vs true returns 0.01-0.05
+- [Phase 02]: [02-09] Drift bounds both modes: translation residual / path > 0.05 (no floor); rotation flat 5 deg; scale mono 0.25, stereo 0.05 (guards only). Margins on 3 mono / 2 stereo dry runs in docs/loop-closing-diagnosis.md section 7
+- [Phase 02]: [02-09] max_outlier_share 0.13 shared by loops and merges (merges gate the weld share), min_verification_observations 2000; keep the work copy; retry TooFewObservations, remember EvaluationFailed; fix g2o _sizePoses crash (all in plan 02-10)
 
 ### Pending Todos
 
@@ -173,6 +176,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-28T02:53:49.028Z
-Stopped at: Completed 02-08-PLAN.md
+Last session: 2026-11-03T10:47:53.556Z
+Stopped at: Completed 02-09-PLAN.md
 Resume file: None
