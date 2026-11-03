@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
 status: executing
-stopped_at: Completed 02-09-PLAN.md
-last_updated: "2026-11-03T10:48:16.058Z"
+stopped_at: Completed 02-10-PLAN.md
+last_updated: "2026-11-03T12:18:59.865Z"
 last_activity: 2026-10-28
 last_activity_desc: Phase 02 execution started
-state_head: c1859253bf93ebfb05bb49e8b288619b7bc8d8f5
+state_head: d7f3802a48f8475a7847007e3997dc753f7c7b84
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 32
+  completed_plans: 33
   percent: 14
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-10-12)
 ## Current Position
 
 Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
-Plan: 10 of 13
+Plan: 11 of 13
 Status: Ready to execute
 Last activity: 2026-10-28 — Phase 02 execution started
 
@@ -88,6 +88,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 02 P07 | 50min | 3 tasks | 14 files |
 | Phase 02 P08 | 45 min | 3 tasks | 7 files |
 | Phase 02 P09 | 86min dry runs | 3 tasks | 2 files |
+| Phase 02 P10 | 3h | 3 tasks | 14 files |
 
 ## Accumulated Context
 
@@ -150,6 +151,8 @@ Recent decisions affecting current work:
 - [Phase 02]: loop_report.py classifies by the stereo baseline run 1 reference: true ref <= 1 m, false >= 2 m, start room by mocap intervals; 5100-frame stereo dry run: look-alike outlier share 0.40/0.70 vs true returns 0.01-0.05
 - [Phase 02]: [02-09] Drift bounds both modes: translation residual / path > 0.05 (no floor); rotation flat 5 deg; scale mono 0.25, stereo 0.05 (guards only). Margins on 3 mono / 2 stereo dry runs in docs/loop-closing-diagnosis.md section 7
 - [Phase 02]: [02-09] max_outlier_share 0.13 shared by loops and merges (merges gate the weld share), min_verification_observations 2000; keep the work copy; retry TooFewObservations, remember EvaluationFailed; fix g2o _sizePoses crash (all in plan 02-10)
+- [Phase 02]: 02-10: drift defaults translation 0.05 of path, rotation 5 deg, scale mono 0.5 (amended from 0.25) / stereo 0.05; share bar 0.13; min observations 2000
+- [Phase 02]: 02-10: TooFewObservations retried (not remembered), EvaluationFailed remembered; BundleAdjust fails instead of aborting with no free pose
 
 ### Pending Todos
 
@@ -162,9 +165,10 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 - [Phase 6] LATE-01 contradicts the locked "no late joining" decision (DEC-2026-10-10-8) and needs explicit user approval.
 - [Phases 3-6] Their order and grouping are a planning proposal built from TODO items, not a user decision. Not yet in `docs/ROADMAP.md`; keep the two roadmaps in sync once agreed.
 - [Phase 1] Every audit item is an API break for voyah_jni: bump the minor version, recreate the Conan packages (linux-gcc13 static + shared, android-arm64) and tell the voyah_jni session.
-- [All] Acceptance bars are "to be specced" for most pending requirements; none were invented.
+- [All] Acceptance bars are "to be specced" for most pending requirements; were invented.
 - [All] Flaky tests on record: `GeometryTest.SquaredSampsonErrorScaleIndependent` (unseeded random matrix), `GlobalBundleAdjusterTest.StopInterruptsRunningBa` (test-only hang, now has 5 s deadlines). ASan runs abort in g2o (PLAT-01).
 - [All] No `.planning/config.json` existed: standard granularity and sequential phase ids were assumed.
+- 02-10: SlamTest.StereoGlobalBaRefinesLoop (synthetic stereo seed 3) fails at the default share bar 0.13 (true loop share 0.139-0.171); user decision needed on bar or scene (deferred-items.md)
 
 ## Deferred Items
 
@@ -176,6 +180,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-03T10:47:53.556Z
-Stopped at: Completed 02-09-PLAN.md
+Last session: 2026-11-03T12:18:48.335Z
+Stopped at: Completed 02-10-PLAN.md
 Resume file: None
