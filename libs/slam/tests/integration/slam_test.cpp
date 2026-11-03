@@ -1146,6 +1146,19 @@ double PointsRmsError(const TSequence& sequence, const ProtocolRecorder& recorde
     return std::sqrt((aligned - truth).colwise().squaredNorm().mean());
 }
 
+// The synthetic scenes are small (700 points): a loop or merge window holds
+// 1400-2100 observations (loops) or 4600-4900 (merges), where the default
+// minimum of LoopCorrectionOptions::min_verification_observations is the
+// corridor1 value (2000, D-20) and rejects thin loops as TooFewObservations.
+// The loop and merge runs set it to 0 so that the other defaults (the drift
+// bounds and the outlier share bar, D-13, D-08) are what these tests exercise;
+// the minimum itself is pinned by MapperOptionsTest and the Mapper's
+// *FewObservationsTest.
+mapping::MapperOptions WithoutObservationMinimum(mapping::MapperOptions options) {
+    options.loop.min_verification_observations = 0;
+    return options;
+}
+
 constexpr size_t kEndFrames = 20;
 constexpr size_t kScaleSpan = 15;
 
@@ -1162,7 +1175,7 @@ LoopRun RunLoop(const TSequence& sequence, size_t init_frames, bool monocular,
     if (mode == LoopMode::kEssentialGraph) global_ba_options.enabled = false;
     ProtocolRecorder recorder;
     RunCounts counts;
-    RunSequence(sequence, init_frames, mapper_options, recorder, counts,
+    RunSequence(sequence, init_frames, WithoutObservationMinimum(mapper_options), recorder, counts,
                 {.vocabulary = PlaceVocabulary(),
                  .loop_closer_options = loop_closer_options,
                  .global_ba_options = global_ba_options,
@@ -1545,7 +1558,7 @@ MergeRun RunMerge(const TSequence& sequence, size_t init_frames, bool monocular,
     loop_closer_options.enabled = true;  // merging is part of loop closing
     ProtocolRecorder recorder;
     MergeRun run;
-    RunSequence(sequence, init_frames, mapper_options, recorder, run.counts,
+    RunSequence(sequence, init_frames, WithoutObservationMinimum(mapper_options), recorder, run.counts,
                 {.tracker_options = MergeTrackerOptions(),
                  .vocabulary = PlaceVocabulary(),
                  .blackout = blackout,

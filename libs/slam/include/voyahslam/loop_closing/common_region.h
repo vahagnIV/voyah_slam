@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <vector>
 #include <voyahslam/events/loop_candidates.h>
@@ -21,9 +22,9 @@ namespace voyahslam::loop_closing {
 // when its rotation, translation or |log scale| residual against the map's own
 // relative pose of the two Frames exceeds floor + rate times the path length
 // between them (map units: metres in stereo, the map's own unit in mono). A
-// residual exactly at its bound passes. Infinite until the corridor1 dry run
-// sets them (plan 02-10, D-13), so by default the residuals are measured and
-// logged but nothing is rejected.
+// residual exactly at its bound passes. A DriftBounds on its own is infinite
+// (measure only); the defaults of LoopCloserOptions are the corridor1 values
+// of D-13.
 struct DriftBounds {
     double rotation_floor_rad = std::numeric_limits<double>::infinity();
     double rotation_rate_rad = std::numeric_limits<double>::infinity();  // per unit of path
@@ -76,14 +77,41 @@ struct LoopCloserOptions {
     // apart; pairs with an undefined normal do not count. Opposite-facing
     // false loops measured >= 0.89 on corridor1, true loops <= 0.05.
     double max_normal_disagreement = 0.5;
-    // Drift consistency (LOOP-04, user decisions 2026-10-11 and 2026-10-27;
-    // loops only, not merges): the candidate's Sim3 against the map's own
-    // relative pose of the two Frames; the visual-only stand-in for
+    // Drift consistency (LOOP-04, user decisions 2026-10-11, 2026-10-27 and
+    // 2026-11-03; loops only, not merges): the candidate's Sim3 against the
+    // map's own relative pose of the two Frames; the visual-only stand-in for
     // ORB-SLAM3's visual-inertial "BAD LOOP" guard. Chosen by the query's
     // measurement type: a binocular map is metric, a monocular one has its own
-    // scale.
-    DriftBounds monocular_drift;
-    DriftBounds binocular_drift;
+    // scale. Ours, measured on corridor1 (D-13; plan 02-09 dry runs of the
+    // uncorrected map: mono 3 runs, stereo 2 runs; docs/loop-closing-diagnosis.md
+    // section 7). Margin to true = bound / largest true-return value; margin to
+    // false = smallest look-alike value / bound.
+    //  - Translation: residual / path length above 0.05 (floor 0, rate 0.05),
+    //    both modes. True returns <= 0.0166 mono (3.0x), <= 0.0125 stereo
+    //    (4.0x); same-heading look-alikes >= 0.1617 mono (3.2x), >= 0.2676
+    //    stereo (5.4x). Opposite-facing pairs are not separated by it (mono
+    //    0.0284), the rotation bound and the normal gate stop them.
+    //  - Rotation: flat 5 degrees (rate 0), both modes. True returns <= 1.76
+    //    deg mono (2.8x), <= 1.17 deg stereo (4.3x); opposite-facing >= 179.56
+    //    deg (36x). Same-heading look-alikes (0.33 deg) are not separated by it.
+    //  - |log scale|: mono 0.5, stereo 0.05 (rate 0), a guard against an
+    //    extreme jump, not a separator. Stereo scale is fixed to 1 (residual
+    //    exactly 0). Mono true returns <= 0.194 (2.6x at 0.5; the user raised
+    //    it from 0.25 on 2026-11-03 after the third mono run left 1.29x), look-
+    //    alikes up to 0.101 are not separated by it.
+    // Phase 7 may refine these.
+    DriftBounds monocular_drift{.rotation_floor_rad = 5.0 * std::numbers::pi / 180.0,
+                                .rotation_rate_rad = 0.0,
+                                .translation_floor = 0.0,
+                                .translation_rate = 0.05,
+                                .scale_floor = 0.5,
+                                .scale_rate = 0.0};
+    DriftBounds binocular_drift{.rotation_floor_rad = 5.0 * std::numbers::pi / 180.0,
+                                .rotation_rate_rad = 0.0,
+                                .translation_floor = 0.0,
+                                .translation_rate = 0.05,
+                                .scale_floor = 0.05,
+                                .scale_rate = 0.0};
     // Diagnosis (D-17, D-21): publish one events::LoopCandidates per query with
     // a record per candidate and confirmation it evaluated. Off by default: no
     // event reaches the Mapper's inbox or any other subscriber's.

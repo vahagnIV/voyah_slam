@@ -68,14 +68,22 @@ struct LoopCorrectionOptions {
     // essential graph (raw pixels, 5.991 mono / 7.815 stereo, or a depth <= 0)
     // is measured. A correction above this share (a share equal to it is
     // accepted) is dropped and announced as events::LoopRejected; so is one that
-    // cannot be evaluated. 1.0 accepts every evaluated correction, until the
-    // corridor1 dry run sets the value (plan 02-10). Fraction in [0, 1].
-    double max_outlier_share = 1.0;
+    // cannot be evaluated. One bar for loops and merges (D-09); a merge is
+    // judged on the weld's own share (WeldWindows, before it removes outliers).
+    // Ours, measured on corridor1 (D-08; plan 02-09 dry runs of the uncorrected
+    // map, docs/loop-closing-diagnosis.md section 7): 0.13. Largest true share
+    // 0.1089 mono (bar 1.19x above it), 0.0820 stereo (1.58x); smallest false
+    // share 0.1679 mono (1.29x above the bar), 0.4505 stereo (3.5x). True merge
+    // weld shares <= 0.044 mono, <= 0.040 stereo (3x below the bar); the
+    // look-alike merges measured (0.007-0.019) pass, so a first merge has no
+    // protection beyond the visual gates. Fraction in [0, 1].
+    double max_outlier_share = 0.13;
     // A loop or merge whose verified windows hold fewer observations than this
     // cannot be judged and is dropped as events::LoopRejectionReason::
-    // TooFewObservations (fail closed, D-20). 0 judges any evaluated correction;
-    // the corridor1 dry run sets the value (plan 02-10).
-    size_t min_verification_observations = 0;
+    // TooFewObservations (fail closed, D-20). Ours, measured on corridor1 (D-20): 2000; the smallest true
+    // attempt had 4878 observations mono (2.4x), 9128 stereo (4.6x). 0 judges
+    // any evaluated correction.
+    size_t min_verification_observations = 2000;
     // Measurement mode, not for production: every loop and merge that passes the
     // guards is attempted on the copy, measured and always discarded, announced as
     // LoopRejected with reason DryRun (the shares and the observation count say

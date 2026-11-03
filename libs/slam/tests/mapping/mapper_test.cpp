@@ -5469,5 +5469,18 @@ TEST_F(MapperLoopRetryDisabledTest, GuardOffAttemptsAgain) {
     EXPECT_EQ(TakeCaptured().size(), 1u);
 }
 
+// The defaults of the loop verification (D-08, D-20; user decisions 2026-10-27,
+// 2026-11-03): ours, measured on corridor1 (docs/loop-closing-diagnosis.md
+// section 7), not ORB-SLAM3.
+TEST(MapperOptionsTest, LoopVerificationDefaults) {
+    const LoopCorrectionOptions loop;
+    EXPECT_DOUBLE_EQ(loop.max_outlier_share, 0.13);
+    EXPECT_EQ(loop.min_verification_observations, 2000u);
+    EXPECT_FALSE(loop.dry_run);
+    EXPECT_EQ(loop.max_recent_rejections, 64u);
+    EXPECT_EQ(MapperOptions{}.loop.max_outlier_share, loop.max_outlier_share);
+    EXPECT_EQ(MapperOptions{}.loop.min_verification_observations, loop.min_verification_observations);
+}
+
 } // namespace
 } // namespace voyahslam::mapping

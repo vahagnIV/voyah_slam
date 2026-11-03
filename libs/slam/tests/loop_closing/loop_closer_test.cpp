@@ -789,7 +789,9 @@ bool IsStartFrame(map::FrameId frame) { return frame.value < kStartFrames; }
 // look-alike that persists over many queries): the LoopCloser drops its
 // pending region and does not publish it from L1..L4, which without the
 // rejection confirm it at L3.
-void ExpectRejectedRegionNotPublishedAgain(uint32_t seed, const Sim3& drift, bool binocular) {
+void ExpectRejectedRegionNotPublishedAgain(
+    uint32_t seed, const Sim3& drift, bool binocular,
+    events::LoopRejectionReason reason = events::LoopRejectionReason::OutlierShare) {
     SCOPED_TRACE("seed " + std::to_string(seed));
     Harness harness(MakeRegionVocabulary());
     LoopScene scene(seed, Revisit::Drifted, drift, binocular);
@@ -798,8 +800,10 @@ void ExpectRejectedRegionNotPublishedAgain(uint32_t seed, const Sim3& drift, boo
 
     ASSERT_TRUE(scene.PublishReturn(harness, 0).empty());
     ASSERT_TRUE(LoopCloserTestAccess::PendingMatchFrame(loop_closer, events::LoopKind::Loop).has_value());
-    EXPECT_TRUE(
-        harness.PublishRejected(MakeRejection(LoopScene::ReturnId(0), LoopScene::StartId(2))).empty());
+    EXPECT_TRUE(harness
+                    .PublishRejected(MakeRejection(LoopScene::ReturnId(0), LoopScene::StartId(2),
+                                                   events::LoopKind::Loop, map::MapId{1}, map::MapId{1}, reason))
+                    .empty());
     EXPECT_FALSE(LoopCloserTestAccess::PendingMatchFrame(loop_closer, events::LoopKind::Loop).has_value());
     EXPECT_EQ(LoopCloserTestAccess::NumRejectedRegions(loop_closer), 1u);
 
@@ -1230,19 +1234,34 @@ TEST(LoopCloserTest, NoVocabularyDoesNothing) {
     EXPECT_EQ(LoopCloserTestAccess::NumCoincidences(harness.loop_closer()), 0u);
 }
 
+// The normal gate off, the drift gate at its defaults.
 LoopCloserOptions WithoutNormalGate() {
     LoopCloserOptions options = EnabledOptions();
     options.max_normal_disagreement = 1.0;
     return options;
 }
 
-// The drift gate off: infinite bounds (the defaults) on EnabledOptions().
-LoopCloserOptions WithoutDriftGate() { return EnabledOptions(); }
+// The drift gate off: infinite bounds on EnabledOptions() (the defaults of
+// LoopCloserOptions are the measured corridor1 bounds, D-13).
+LoopCloserOptions WithoutDriftGate() {
+    LoopCloserOptions options = EnabledOptions();
+    options.monocular_drift = DriftBounds{};
+    options.binocular_drift = DriftBounds{};
+    return options;
+}
+
+// Both gates off: what a scene needs to show that the ORB-SLAM3 gates alone
+// accept a false loop.
+LoopCloserOptions WithoutNormalAndDriftGates() {
+    LoopCloserOptions options = WithoutDriftGate();
+    options.max_normal_disagreement = 1.0;
+    return options;
+}
 
 // The drift bounds of the synthetic scenes, mono and stereo alike: chosen so
 // that MonoDrift's true loop (4 deg, about 0.5 m, 10 % of scale over about
-// 200 m of path) passes and a 40 m displacement fails; not defaults (plan
-// 02-10 measures those on corridor1).
+// 200 m of path) passes and a 40 m displacement fails; not the defaults (those
+// are the corridor1 bounds of D-13, pinned by OrbSlam3Defaults).
 DriftBounds SceneDriftBounds() {
     DriftBounds bounds;
     bounds.rotation_floor_rad = 0.1;
@@ -1269,7 +1288,7 @@ LoopCloserOptions DriftGateOptions() {
 void ExpectOppositeRegionRejected(uint32_t seed, bool binocular) {
     SCOPED_TRACE("seed " + std::to_string(seed) + (binocular ? " stereo" : " mono"));
     {
-        Harness harness(MakeRegionVocabulary(), WithoutNormalGate());
+        Harness harness(MakeRegionVocabulary(), WithoutNormalAndDriftGates());
         LoopScene scene(seed, Revisit::Opposite, Sim3{}, binocular);
         ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
         std::vector<Loop> loops;
@@ -1279,7 +1298,8 @@ void ExpectOppositeRegionRejected(uint32_t seed, bool binocular) {
         ASSERT_EQ(loops.size(), 1u) << "without the normal gate";
         EXPECT_LT(loops[0].match_frame.value, kStartFrames);
     }
-    Harness harness(MakeRegionVocabulary());
+    // The normal gate alone (the drift gate would reject the candidate first).
+    Harness harness(MakeRegionVocabulary(), WithoutDriftGate());
     LoopScene scene(seed, Revisit::Opposite, Sim3{}, binocular);
     ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
     for (size_t k = 0; k < kReturnFrames; ++k) {
@@ -1308,13 +1328,13 @@ TEST(LoopCloserTest, OppositeFacingRegionRejectedByNormals) {
 // too: the opposite region found at L0 without the gate is not confirmed by
 // L1 with it, but is without it.
 TEST(LoopCloserTest, RefinementRejectedByNormals) {
-    Harness harness(MakeRegionVocabulary(), WithoutNormalGate());
+    Harness harness(MakeRegionVocabulary(), WithoutNormalAndDriftGates());
     LoopScene scene(1, Revisit::Opposite, Sim3{}, /*binocular=*/false);
     ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
     ASSERT_TRUE(scene.PublishReturn(harness, 0).empty());
     ASSERT_TRUE(scene.PublishReturn(harness, 1).empty());
     const auto& replica = LoopCloserTestAccess::MapReplica(harness.loop_closer());
-    const CommonRegionResult found = DetectCommonRegion(replica, LoopScene::ReturnId(0), WithoutNormalGate());
+    const CommonRegionResult found = DetectCommonRegion(replica, LoopScene::ReturnId(0), WithoutNormalAndDriftGates());
     ASSERT_TRUE(found.region.has_value());
     // L1's guess: L0's similarity moved by their relative pose.
     const RigidTransformation T_10 =
@@ -1322,11 +1342,11 @@ TEST(LoopCloserTest, RefinementRejectedByNormals) {
     const Sim3 S_1w = geometry::Compose(Sim3{1.0, T_10.rotation(), T_10.translation()}, found.region->S_query_world);
 
     EXPECT_TRUE(RefineCommonRegion(replica, LoopScene::ReturnId(1), replica, found.region->match_frame, S_1w,
-                                   WithoutNormalGate())
+                                   WithoutNormalAndDriftGates())
                     .has_value());
     CommonRegionStats stats;
     EXPECT_FALSE(RefineCommonRegion(replica, LoopScene::ReturnId(1), replica, found.region->match_frame, S_1w,
-                                    LoopCloserOptions{}, &stats)
+                                    WithoutDriftGate(), &stats)
                      .has_value());
     ASSERT_EQ(stats.normal_rejections.size(), 1u);
     EXPECT_EQ(stats.normal_rejections[0].frame, LoopScene::ReturnId(1));
@@ -1445,6 +1465,51 @@ TEST(LoopCloserTest, DisplacedLookAlikeRejectedByDrift) {
     for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
         ExpectDisplacedLookAlikeRejected(seed, /*binocular=*/false);
         ExpectDisplacedLookAlikeRejected(seed, /*binocular=*/true);
+    }
+}
+
+// The defaults alone (D-13): the displaced look-alike, 40 m over about 200 m of
+// path (ratio 0.2, inside the corridor1 look-alikes' 0.15-0.69), is stopped by
+// the default translation bound (0.05 of the path) at every L_k.
+TEST(LoopCloserTest, DefaultsRejectDisplacedLookAlike) {
+    for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+        for (const bool binocular : {false, true}) {
+            SCOPED_TRACE("seed " + std::to_string(seed) + (binocular ? " stereo" : " mono"));
+            Harness harness(MakeRegionVocabulary(), EnabledOptions());
+            LoopScene scene(seed, Revisit::Displaced, binocular ? StereoDrift() : MonoDrift(), binocular);
+            ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+            for (size_t k = 0; k < kReturnFrames; ++k) {
+                EXPECT_TRUE(scene.PublishReturn(harness, k).empty()) << "L" << k;
+                EXPECT_EQ(LoopCloserTestAccess::NumCoincidences(harness.loop_closer()), 0u) << "L" << k;
+                const CommonRegionStats& stats = LoopCloserTestAccess::LastStats(harness.loop_closer());
+                EXPECT_TRUE(stats.normal_rejections.empty()) << "L" << k;
+                ASSERT_FALSE(stats.drift_rejections.empty()) << "L" << k;
+                for (const DriftRejection& rejection : stats.drift_rejections) {
+                    EXPECT_GE(rejection.residual.translation, 30.0) << "L" << k;
+                }
+            }
+        }
+    }
+}
+
+// The defaults alone, normal gate off: the opposite-facing region is stopped by
+// the default rotation bound (5 deg).
+TEST(LoopCloserTest, DefaultsRejectOppositeRegionByDrift) {
+    for (uint32_t seed = 1; seed <= kSeeds; ++seed) {
+        for (const bool binocular : {false, true}) {
+            SCOPED_TRACE("seed " + std::to_string(seed) + (binocular ? " stereo" : " mono"));
+            Harness harness(MakeRegionVocabulary(), WithoutNormalGate());
+            LoopScene scene(seed, Revisit::Opposite, Sim3{}, binocular);
+            ASSERT_TRUE(scene.PublishStartAndMiddle(harness).empty());
+            for (size_t k = 0; k < kReturnFrames; ++k) {
+                EXPECT_TRUE(scene.PublishReturn(harness, k).empty()) << "L" << k;
+                const CommonRegionStats& stats = LoopCloserTestAccess::LastStats(harness.loop_closer());
+                ASSERT_FALSE(stats.drift_rejections.empty()) << "L" << k;
+                for (const DriftRejection& rejection : stats.drift_rejections) {
+                    EXPECT_GE(rejection.residual.rotation_rad, 170.0 * kRad) << "L" << k;
+                }
+            }
+        }
     }
 }
 
@@ -2527,17 +2592,19 @@ TEST(LoopCloserOptionsTest, OrbSlam3Defaults) {
     const LoopCloserOptions options;
     EXPECT_FALSE(options.enabled);  // opt-in, user decision 2026-10-10
     EXPECT_DOUBLE_EQ(options.max_normal_disagreement, 0.5);  // user decision, not ORB-SLAM3
-    EXPECT_FALSE(options.publish_candidates);  // diagnosis only (D-21)
-    // Drift bounds: infinite (measure only) until plan 02-10 sets the corridor1 values (D-13).
+    // Drift bounds: ours, measured on corridor1 (D-13), not ORB-SLAM3. Translation
+    // residual / path above 0.05 (floor 0), rotation flat 5 deg, |log scale| flat
+    // (mono 0.5, stereo 0.05; user decisions 2026-10-27, 2026-11-03).
     for (const DriftBounds& bounds : {options.monocular_drift, options.binocular_drift}) {
-        constexpr double kInf = std::numeric_limits<double>::infinity();
-        EXPECT_EQ(bounds.rotation_floor_rad, kInf);
-        EXPECT_EQ(bounds.rotation_rate_rad, kInf);
-        EXPECT_EQ(bounds.translation_floor, kInf);
-        EXPECT_EQ(bounds.translation_rate, kInf);
-        EXPECT_EQ(bounds.scale_floor, kInf);
-        EXPECT_EQ(bounds.scale_rate, kInf);
+        EXPECT_DOUBLE_EQ(bounds.rotation_floor_rad, 5.0 * std::numbers::pi / 180.0);
+        EXPECT_EQ(bounds.rotation_rate_rad, 0.0);
+        EXPECT_EQ(bounds.translation_floor, 0.0);
+        EXPECT_DOUBLE_EQ(bounds.translation_rate, 0.05);
+        EXPECT_EQ(bounds.scale_rate, 0.0);
     }
+    EXPECT_DOUBLE_EQ(options.monocular_drift.scale_floor, 0.5);
+    EXPECT_DOUBLE_EQ(options.binocular_drift.scale_floor, 0.05);
+    EXPECT_FALSE(options.publish_candidates);  // diagnosis only (D-21)
     EXPECT_EQ(options.min_map_frames, 12u);
     EXPECT_EQ(options.num_candidates, 3u);
     EXPECT_EQ(options.num_covisibles, 10u);
