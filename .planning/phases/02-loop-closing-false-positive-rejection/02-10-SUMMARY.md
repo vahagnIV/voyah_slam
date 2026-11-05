@@ -159,6 +159,15 @@ None.
 
 None. T-02-23 (defaults reject true returns): synthetic true loops at the defaults close except as described above; the corridor1 start-room check is plan 02-12. T-02-24 (defaults let a look-alike through): the displaced look-alike and the opposite-facing region are rejected at the defaults; the verification stays the second gate.
 
+## Post-checkpoint fix-up
+
+User decisions of 2026-11-05 on the one `check_all` failure, `SlamTest.StereoGlobalBaRefinesLoop` (synthetic stereo seed 3: the true loop, Frame 18 with Frame 0, has outlier share 0.139-0.171, so the 0.13 bar rejected it, depending on timing):
+
+1. **Option 1: the synthetic integration runs turn the share bar off.** `WithoutObservationMinimum` in `slam_test.cpp` became `WithoutVerificationBars`: it sets `min_verification_observations` to 0 and `max_outlier_share` to 1.0 (never exceeded; loops and merges share the one bar). Test-side only, no library default changed (0.13 and 2000 stay). Rationale: the bar is calibrated on corridor1 real data, the synthetic scenes are not (true loops reach 0.17), and dedicated unit tests pin the bar and its default.
+2. **The existing override `min_verification_observations = 0` is accepted** for the same reason (synthetic windows hold 1265-2073 observations). Deviation 6 above is thereby a user-approved decision; its last sentence ("The share bar ... NOT overridden") no longer holds for the integration runs.
+
+Recorded in the `docs/DESIGN.md` decisions log (2026-11-05). Result: `check_all` 910/910 in 5 of 6 runs; the sixth failed once on `SlamTest.MonoMapGrowsWhileLeavingInitialView` (centre error 0.2501 vs bound 0.249, a test that does not use loop closing; passed 15 of 15 alone), reported to the user as a pre-existing timing-sensitive test, not touched. No requirement was marked complete (acceptance is plan 02-12).
+
 ## Self-Check: PASSED
 
 - Commits `00bac54`, `6d0199e`, `513ec2d`, `18935ca` are ancestors of HEAD; `grep` of 'Drift-gate defaults measured on corridor1 (D-13)' in `docs/DESIGN.md` and 'Defaults adopted' in `docs/loop-closing-diagnosis.md` both match; `grep -n 'bool enabled = false'` in `common_region.h` matches.
