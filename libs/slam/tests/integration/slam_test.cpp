@@ -1146,16 +1146,19 @@ double PointsRmsError(const TSequence& sequence, const ProtocolRecorder& recorde
     return std::sqrt((aligned - truth).colwise().squaredNorm().mean());
 }
 
-// The synthetic scenes are small (700 points): a loop or merge window holds
-// 1400-2100 observations (loops) or 4600-4900 (merges), where the default
-// minimum of LoopCorrectionOptions::min_verification_observations is the
-// corridor1 value (2000, D-20) and rejects thin loops as TooFewObservations.
-// The loop and merge runs set it to 0 so that the other defaults (the drift
-// bounds and the outlier share bar, D-13, D-08) are what these tests exercise;
-// the minimum itself is pinned by MapperOptionsTest and the Mapper's
-// *FewObservationsTest.
-mapping::MapperOptions WithoutObservationMinimum(mapping::MapperOptions options) {
+// The synthetic scenes are small (700 points) and not calibrated against the
+// corridor1 values of the verification (D-08, D-13, D-20): a loop or merge
+// window holds 1265-2073 observations (loops) or 4600-4900 (merges), below the
+// minimum of LoopCorrectionOptions::min_verification_observations (2000), and
+// a true loop reaches an outlier share of 0.17 (stereo seed 3, Frame 18 with 0)
+// against the 0.13 bar. The loop and merge runs turn both off, the minimum to 0
+// and the share bar to 1 (never exceeded), so these tests exercise the
+// mechanics of loop closing, merging and global BA; the bar and the minimum
+// are pinned by MapperOptionsTest and the Mapper's MapperLoopRejectTest /
+// *FewObservationsTest (user decision 2026-11-05).
+mapping::MapperOptions WithoutVerificationBars(mapping::MapperOptions options) {
     options.loop.min_verification_observations = 0;
+    options.loop.max_outlier_share = 1.0;
     return options;
 }
 
@@ -1175,7 +1178,7 @@ LoopRun RunLoop(const TSequence& sequence, size_t init_frames, bool monocular,
     if (mode == LoopMode::kEssentialGraph) global_ba_options.enabled = false;
     ProtocolRecorder recorder;
     RunCounts counts;
-    RunSequence(sequence, init_frames, WithoutObservationMinimum(mapper_options), recorder, counts,
+    RunSequence(sequence, init_frames, WithoutVerificationBars(mapper_options), recorder, counts,
                 {.vocabulary = PlaceVocabulary(),
                  .loop_closer_options = loop_closer_options,
                  .global_ba_options = global_ba_options,
@@ -1558,7 +1561,7 @@ MergeRun RunMerge(const TSequence& sequence, size_t init_frames, bool monocular,
     loop_closer_options.enabled = true;  // merging is part of loop closing
     ProtocolRecorder recorder;
     MergeRun run;
-    RunSequence(sequence, init_frames, WithoutObservationMinimum(mapper_options), recorder, run.counts,
+    RunSequence(sequence, init_frames, WithoutVerificationBars(mapper_options), recorder, run.counts,
                 {.tracker_options = MergeTrackerOptions(),
                  .vocabulary = PlaceVocabulary(),
                  .blackout = blackout,
