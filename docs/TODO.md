@@ -928,6 +928,10 @@ Quality" (smoke table there).
   - `SlamTest.StereoMapGrowsWhileLeavingInitialView` (added 2026-10-12,
     `fix/pool-overflow` review): fails 2 / 60 runs under parallel load on
     master too; failed once in a `check_all` on the branch.
+  - `SlamTest.MonoMapGrowsWhileLeavingInitialView` (2026-11-05, 02-10
+    fix-up on `feat/phase2-loop-rejection`): failed 1 of 6 `check_all` runs
+    (`MaxCentreError` 0.2501 against its bound 0.249, i.e. 1.5 × 0.166),
+    passed 15 of 15 alone. Thread timing under parallel load.
   - `SlamTest.DuplicatesFusedInLongSequence`: master 2 / 100, branch
     2 / 100. Failures: a `TrackingLost` during the run (`tracking_lost`
     not empty, and once the alive-point count no longer matching), or one
