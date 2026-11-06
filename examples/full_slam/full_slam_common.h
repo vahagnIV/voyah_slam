@@ -335,9 +335,9 @@ private:
             Set(column, text.str());
         }
 
-        void WriteTo(std::ostream& out) const {
-            for (size_t i = 0; i < cells_.size(); ++i) out << (i == 0 ? "" : ",") << cells_[i];
-            out << "\n";
+        void WriteTo(std::ostream& out_stream) const {
+            for (size_t i = 0; i < cells_.size(); ++i) out_stream << (i == 0 ? "" : ",") << cells_[i];
+            out_stream << "\n";
         }
 
     private:
