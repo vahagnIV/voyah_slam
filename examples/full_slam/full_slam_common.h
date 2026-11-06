@@ -155,6 +155,10 @@ inline Options ParseOptions(int argc, char** argv) {
         }
     }
     if (options.dataset.empty()) usage();
+    if ((!options.loop_csv.empty() || options.loop_dry_run) && !options.loop_closing) {
+        std::cerr << "Error: --loop_csv and --loop_dry_run need --loop_closing\n";
+        usage();
+    }
     return options;
 }
 
