@@ -201,13 +201,13 @@ inline const char* StateName(mapping::MapperState state) {
 // their Frames, the active one, and the merges applied (Mapper::num_merges(),
 // readable from any thread). The snapshot is plain data, so this runs on the
 // caller's thread without touching the Mapper's map.
-inline void PrintAtlas(const mapping::MapSnapshot& snapshot, std::size_t num_merges, std::ostream& out) {
-    out << "atlas:";
+inline void PrintAtlas(const mapping::MapSnapshot& snapshot, std::size_t num_merges, std::ostream& out_stream) {
+    out_stream << "atlas:";
     for (const mapping::MapSnapshot::Map& map : snapshot.maps) {
-        out << " map " << map.id.value << " (" << map.frame_ids.size() << " Frames"
+        out_stream << " map " << map.id.value << " (" << map.frame_ids.size() << " Frames"
             << (snapshot.active_map == map.id ? ", active" : "") << ")";
     }
-    out << "; merges: " << num_merges << "\n";
+    out_stream << "; merges: " << num_merges << "\n";
 }
 
 // Writes every tracked frame's pose as one TUM line (`timestamp tx ty tz qx qy
@@ -535,9 +535,9 @@ public:
         max_frame_ = std::max(max_frame_, load.count() + extract.count());
     }
 
-    void Print(std::ostream& out) const {
+    void Print(std::ostream& out_stream) const {
         double n = frames_ ? static_cast<double>(frames_) : 1.0;
-        out << "frames: " << frames_ << ", late: " << late_frames_
+        out_stream << "frames: " << frames_ << ", late: " << late_frames_
             << ", max lateness: " << max_lateness_ * 1e3 << " ms\n"
             << "mean load: " << total_load_ / n * 1e3 << " ms"
             << ", mean extract: " << total_extract_ / n * 1e3 << " ms"
