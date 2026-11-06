@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
 status: executing
-stopped_at: Completed 02-10-PLAN.md
-last_updated: "2026-11-03T12:18:59.865Z"
+stopped_at: Completed 02-11-PLAN.md
+last_updated: "2026-11-06T08:42:46.297Z"
 last_activity: 2026-10-28
 last_activity_desc: Phase 02 execution started
-state_head: d7f3802a48f8475a7847007e3997dc753f7c7b84
+state_head: 12a06a2b8f3dfece7be6bae3469448ba40b454bd
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 33
+  completed_plans: 34
   percent: 14
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-10-12)
 ## Current Position
 
 Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
-Plan: 11 of 13
+Plan: 12 of 13
 Status: Ready to execute
 Last activity: 2026-10-28 — Phase 02 execution started
 
@@ -89,6 +89,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 02 P08 | 45 min | 3 tasks | 7 files |
 | Phase 02 P09 | 86min dry runs | 3 tasks | 2 files |
 | Phase 02 P10 | 3h | 3 tasks | 14 files |
+| Phase 02 P11 | 2h | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -153,6 +154,7 @@ Recent decisions affecting current work:
 - [Phase 02]: [02-09] max_outlier_share 0.13 shared by loops and merges (merges gate the weld share), min_verification_observations 2000; keep the work copy; retry TooFewObservations, remember EvaluationFailed; fix g2o _sizePoses crash (all in plan 02-10)
 - [Phase 02]: 02-10: drift defaults translation 0.05 of path, rotation 5 deg, scale mono 0.5 (amended from 0.25) / stereo 0.05; share bar 0.13; min observations 2000
 - [Phase 02]: 02-10: TooFewObservations retried (not remembered), EvaluationFailed remembered; BundleAdjust fails instead of aborting with no free pose
+- [Phase 02]: 02-11: merge tests use MergeMapperOptions (ratio_stereo 1.0, ratio_mono 0.93, no redundancy culling): map 1 holds 24-55 Frames at the loss; ratio bar stays 1.5 (1.25 not met: mono seed 3 1.262, stereo seed 5 1.299)
 
 ### Pending Todos
 
@@ -160,7 +162,7 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 
 ### Blockers/Concerns
 
-- [Phase 2] Merge integration margins are thin (map 1 holds 10-11 Frames vs keep threshold 10; stereo ratio 1.33-1.40 vs bar 1.5).
+- [Phase 2] Merge integration margins (02-11): map 1 now 24-55 Frames at the loss (asserted >= 20); the 1.25 ratio target is not reached (mono seed 3 1.262, stereo seed 5 1.299), bar stays 1.5; the merge tests added about 110 s to check_all (docs/TODO.md).
 - [Phase 2] The false-loop diagnosis file cited in TODO (`.superpowers/sdd/2026-10-09-loop-closing/false-loop-diagnosis.md`) is git-excluded and absent from the working tree.
 - [Phase 6] LATE-01 contradicts the locked "no late joining" decision (DEC-2026-10-10-8) and needs explicit user approval.
 - [Phases 3-6] Their order and grouping are a planning proposal built from TODO items, not a user decision. Not yet in `docs/ROADMAP.md`; keep the two roadmaps in sync once agreed.
@@ -180,6 +182,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-03T12:18:48.335Z
-Stopped at: Completed 02-10-PLAN.md
+Last session: 2026-11-06T08:42:46.246Z
+Stopped at: Completed 02-11-PLAN.md
 Resume file: None
