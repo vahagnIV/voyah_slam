@@ -427,6 +427,8 @@ def normals_section(out, runs, title):
 def thin(items, limit):
     if limit <= 0 or len(items) <= limit:
         return items
+    if limit == 1:
+        return [items[len(items) // 2]]
     step = (len(items) - 1) / (limit - 1)
     return [items[round(i * step)] for i in range(limit)]
 
