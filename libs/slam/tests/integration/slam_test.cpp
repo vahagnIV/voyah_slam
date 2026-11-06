@@ -1506,7 +1506,7 @@ test::SyntheticSequenceOptions MergeLoopOptions() {
 // redundant ones (KeyFrameOptions::max_interval does not bind: the Mapper's
 // backlog is empty in lock step, so the inlier ratio decides). A higher ratio
 // creates Frames more often (ratio_stereo 1.0: nearly every tracked frame;
-// ratio_mono 0.93; 0.92 and below leave mono ratios of 1.4-1.7) and none is
+// ratio_mono 0.93; 0.92 and 0.91 leave mono seeds at ratios of 1.4-1.7) and none is
 // culled as redundant (a ratio above 1 is never reached), which puts map 1 at
 // 24-32 Frames in stereo and 41-55 in mono. Test scenario only: the defaults
 // of KeyFrameOptions and MapQualityOptions are unchanged. The price is run

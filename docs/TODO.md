@@ -717,13 +717,38 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
 - [ ] **One merge seam leaves the absorbed map's drift open:** the merged
       map is linked at one seam; map 2's drift between its start and the seam
       is not corrected until a later loop. `SlamTest.MonoMergesMaps` meets the
-      1.5x bar with the blackout at frames 140–165 (ratios up to 1.31 mono,
-      1.40 stereo) but not at 160–185 (mono 4.84 / 3.30, stereo 1.61; measured
-      once, not adopted). ORB-SLAM3 has the same structure; a loop between the
-      parts' ends would close it.
-- [ ] **Thin margins in the merge integration tests:** map 1 holds 10–11
-      Frames at the loss against `min_frames_to_keep` 10 (one Frame fewer and
-      it is discarded); stereo seed 2's error ratio is 1.33–1.40 against 1.5.
+      1.5x bar with the blackout at frames 140–165 but not at 160–185 (mono
+      4.84 / 3.30, stereo 1.61; measured once, not adopted). ORB-SLAM3 has
+      the same structure; a loop between the parts' ends would close it.
+      **1.25 not reached (D-16, plan 02-11, 2026-11-06):** with the denser
+      Frames of `MergeMapperOptions` (map 1 at 24–55 Frames) the ratios over
+      seeds 1–5 are mono 1.106 / 1.054 / **1.262** / 0.963 / 0.948 and stereo
+      0.942 / 0.961 / 0.781 / 1.220 / **1.299** (identical in three repeats
+      except stereo seed 2, 0.956–0.961), so the asserted bar stays 1.5x. The
+      ratio of one seed moves by 2x with the blackout position (stereo seed 5:
+      1.32 at 110–135, 1.23 at 125–150, 0.94 at 155–180, 2.29 at 170–195,
+      2.56 at 200–225) and with the Frame density (mono seed 1 at ratio_mono
+      0.92: 1.58), so a fitted 1.25 would be tuned to the seeds; the open seam
+      is the cause, not the margin.
+- [ ] **Thin margins in the merge integration tests (half done, D-16):**
+      map 1 now holds 24–55 Frames at the loss (at least 2 x
+      `min_frames_to_keep`, asserted; was 9–11), through
+      `MergeMapperOptions` in `slam_test.cpp`; the 1.25x error ratio is not
+      reached (previous item), the bar stays 1.5x with 1.19x margin to the
+      worst mono seed (1.262) and 1.15x to the worst stereo one (1.299).
+- [ ] **The merge integration tests are slow after D-16:** the denser Frames
+      make `MonoMergesMaps` about 2 min and `StereoMergesMaps` about 1.5 min
+      in Debug -O2 (each was well under 30 s), dominated by the loop
+      corrections (essential graph over 100+ Frames, up to 17 s each);
+      `check_all` wall time grows from about 30 s to 141 s (910 tests; Mono 141 s, Stereo 116 s, Lost 39 s in the parallel run). Options: fewer seeds in the check
+      label, a Release-only seed range, or a cheaper essential graph.
+- [ ] **`KeyFrameOptions::max_interval` does not bind in lock step:**
+      `ShouldCreateFrame` ORs it with an empty Mapper backlog (always true in
+      the lock-step runs), so only the inlier ratio decides; halving it (0.5,
+      0.33) left map 1 at 9 Frames. The Frames of a run are also limited by
+      redundancy culling (`MapQualityOptions::redundancy_ratio` 0.9): with
+      culling off alone the stereo count did not move (11), the mono one went
+      from 9 to 41.
 - [ ] **The merge-overtakes-loss race is not reached end to end:** in the
       integration runs the loss comes about 150 frames before the merge; the
       re-announce is covered by `TrackerMergeTest.LostTrackerReannouncesLossAfterMerge`

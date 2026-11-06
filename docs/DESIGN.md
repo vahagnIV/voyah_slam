@@ -3003,15 +3003,67 @@ digits except where two values are given):
 | 2 | 0.0054 / 0.0086 | 0.63 | 0.882 | 0.0041–0.0043 / 0.0031 | 1.33–1.40 |
 | 3 | 0.0074 / 0.0056 | 1.31 | 0.919 | 0.0048–0.0050 / 0.0046 | 1.02–1.08 |
 
-The bar is 1.5× (spec section 6). Margins are thin: map 1 holds 10–11
-Frames at the loss against `min_frames_to_keep` 10, and the error ratio
-depends on where the blackout falls. With the blackout at frames 160–185
+The bar is 1.5× (spec section 6). At that time the margins were thin: map 1
+held 10–11 Frames at the loss against `min_frames_to_keep` 10, and the error
+ratio depended on where the blackout fell (plan 02-11 widened the Frame count:
+see "Merge scenario of plan 02-11" below). With the blackout at frames 160–185
 (measured once, not adopted) the ratios were mono 0.81 / 4.84 / 3.30 and
 stereo 1.13 / 1.61 / 0.85: map 2's part is distorted on its own (mono seed
 2: 0.047 m RMS under its own alignment against 0.018 m for map 1's part).
 The merge links the maps at one seam and nothing closes map 2's own drift
 between its start and the seam, whereas the baseline closes its loop; the
 error is map 2's open-loop drift, a random walk (TODO).
+
+**Merge scenario of plan 02-11 (D-16, 2026-11-06).** The merge tests now run
+with `MergeMapperOptions()` (`slam_test.cpp`): `keyframe.ratio_stereo` 1.0,
+`keyframe.ratio_mono` 0.93 and `map_quality.redundancy_ratio` 1.01 (no Frame is
+culled as redundant), which puts map 1 at 24–55 Frames at the loss instead of
+9–11; `ExpectMergesMaps` asserts at least `2 * AtlasOptions::min_frames_to_keep`
+(20). The blackout stays at frames 140–165, seeds are 1–5. No shipped default
+changed. The sweep that chose it (seed 1 unless stated; Frames of map 1 at the
+loss / whole-run ratio merged to baseline; every row merged once, no loss after
+the blackout, tracked to the end):
+
+| Configuration | Mono | Stereo |
+|---|---|---|
+| defaults, blackout 140–165 | 9 / 1.29 | 11 / 0.90 |
+| `keyframe.max_interval` 0.5 or 0.33 | 9 / 1.29 (no effect) | 11 / 0.90 (no effect) |
+| defaults, blackout 200–225 (turn 600 or 720) | 14 / 0.98 | 15 / 0.49 |
+| defaults, blackout 285–310 (turn 750, 501 frames) | 15 / 0.99 | 20 / 0.77 |
+| defaults, blackout 300–325 (turn 900, 601 frames) | 15 / 0.74 | 20 / 0.74 |
+| ratio_mono 0.95, ratio_stereo 0.9 | 9 / 0.98 | 10 / 1.08 |
+| ratio_mono 0.98, ratio_stereo 0.95 | 3 / 0.02 (the baseline run itself broke: 0.48 m error) | 8 / 1.22 |
+| redundancy_ratio 0.99 | 12 / 0.94 | 11 / 0.90 |
+| redundancy_ratio 1.01 only | 41 / 1.45–1.61 in two runs (seeds 2, 3: 3.04, 6.90) | 11 / 0.90 |
+| redundancy_ratio 1.01, ratio_stereo 0.9 / 0.95 / 0.98 / 1.0 | — | 13 / 1.18; 15 / 1.22; 18 / 0.66; 24 / 0.94 |
+| redundancy_ratio 1.01, ratio_mono 0.91 / 0.92 (seeds 1-5) | ratio 0.90–1.71, over 1.5 in seeds 1 and 4 at 0.92 and seed 4 at 0.91 | — |
+| **redundancy_ratio 1.01, ratio_mono 0.93 / ratio_stereo 1.0 (adopted)** | 55 / 1.11 | 24 / 0.94 |
+| redundancy_ratio 1.01, ratio_mono 0.95 | 59 / 1.09 (seed ratios 0.97–1.22) | — |
+
+Why the knobs: `ShouldCreateFrame` ORs `max_interval` with an empty Mapper
+backlog, which is always true in lock step, so only the inlier ratio decides
+and `max_interval` does not bind; later blackouts add Frames only in stereo
+(the camera is on the second lap, which adds almost none); the Mapper culls
+redundant Frames, so a higher creation ratio alone changes nothing, and with
+culling off a stereo count only grows once the ratio is near 1. The
+denser map costs run time (mono about 2 min, stereo 1.5 min for five seeds;
+TODO). Per seed, three repeats (identical except where two values are given;
+Frames of map 1 at the loss / ratio):
+
+| Seed | Mono | Stereo |
+|---|---|---|
+| 1 | 55 / 1.106 | 24 / 0.942 |
+| 2 | 41 / 1.054 | 26 / 0.956–0.961 |
+| 3 | 52 / **1.262** | 31 / 0.781 |
+| 4 | 51 / 0.963 | 32 / 1.220 |
+| 5 | 53 / 0.948 | 27 / **1.299** |
+
+The 1.25 bar of D-16 is **not** asserted: mono seed 3 (1.262) and stereo seed 5
+(1.299) exceed it, so the bar stays 1.5× (1.19× and 1.15× margins at the worst
+seeds). Moving the blackout to fit it was not done: stereo seed 5's ratio
+alone is 1.32 / 1.23 / 1.30 / 0.94 / 2.29 / 2.56 with the blackout at 110 / 125 /
+140 (adopted) / 155 / 170 / 200, so a bar fitted to five seeds would be tuned to them; the
+single seam (TODO) is the cause.
 
 **Map merging smoke** (2026-10-11, corridor1 full, 5990 frames, Release,
 `--rate=0 --vocabulary`, each run alone). Merge runs add `--loop_closing
@@ -3938,6 +3990,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-11-03 | **`TooFewObservations` is retried, `EvaluationFailed` stays remembered.** The Mapper does not add a `TooFewObservations` rejection (loop or merge) to its recently-rejected guard; the LoopCloser counts it and resets the last published epoch but remembers nothing and keeps the pending region. `EvaluationFailed` is remembered like a bar failure. | The windows grow with the map, so a thin window is transient; a failed evaluation is a property of the map state. A retry costs a work copy per attempt; no attempt on corridor1 was thin (smallest 4878), so it is unmeasured on data. |
 | 2026-11-03 | **`BundleAdjust` fails instead of aborting when no active edge touches a free pose.** `run_pass` returns false when every level-0 edge touches only fixed keyframes (after the robust stage deactivated all edges of the free ones, or when all keyframes are fixed and iterations are asked for); the weld then reports "BA failed" and the merge is dropped as `EvaluationFailed`. `BundleAdjustTest.AllPairsWrongOfTheFreeKeyframeFailsInsteadOfAborting`, `AllKeyframesFixedFailsWhenOptimizing`. | g2o asserted `_sizePoses > 0` (Debug; undefined in Release): a false merge with grossly wrong pairs is the case the verification is for. A Mapper-level test was not cheap: a merge with every pair wrong on a far-off similarity was still welded by the BA. |
 | 2026-11-05 | **Synthetic integration runs turn both verification bars off (user decision, D-08, D-20).** `RunLoop` / `RunMerge` in `slam_test.cpp` (`WithoutVerificationBars`) set `min_verification_observations` to 0 and `max_outlier_share` to 1 (never exceeded; loops and merges share the one bar, D-09). Shipped defaults stay 0.13 / 2000. | The two values are calibrated on corridor1 real data; the synthetic scenes (700 points) are not: loop windows hold 1265-2073 observations and a true loop reaches share 0.17 (stereo seed 3, Frame 18 with 0, against 0.13), which made `StereoGlobalBaRefinesLoop` fail depending on timing. These tests check the mechanics of loop closing, merging and global BA; the bar and its default are pinned by `MapperOptionsTest` and the Mapper's verification tests (`MapperLoopRejectTest`, `*FewObservationsTest`). Supersedes the 2026-11-03 note that the share bar is exercised by the synthetic runs. The corridor1 start-room check (plan 02-12) is the real-data test of the bar. |
+| 2026-11-06 | **Merge integration margins widened (D-16).** `MergeMapperOptions()` (`ratio_stereo` 1.0, `ratio_mono` 0.93, `redundancy_ratio` 1.01) is the Frame density of `SlamTest.{Mono,Stereo}MergesMaps` and `LostMapsDiscardedWithoutLoopClosing`: map 1 holds 24–55 Frames at the loss (asserted at least 2 x `min_frames_to_keep`), seeds 1–5. The ratio bar stays 1.5x: the 1.25x target is not met (mono seed 3 1.262, stereo seed 5 1.299, three repeats). Alternatives swept: `keyframe.max_interval` 0.5 / 0.33 (no effect), later blackouts with longer sequences (stereo 20 Frames at best, mono 15), lower ratios (mono ratio over 1.5 below 0.93), blackout position (ratio moves 2x per seed). | The Frames are the only knob that reached 20 in both modes; the 1.25 miss is the one-seam drift of map 2 (TODO), and a bar fitted to five seeds would loosen nothing but hide it, so the bar is neither moved nor tuned (T-02-25). Cost: `check_all` wall time grows from about 30 s to 141 s (the two merge tests are the longest, 116 s and 141 s alone in the parallel run; TODO). |
 
 ## 9. Open Questions
 
