@@ -32,7 +32,7 @@ voyahslam is already implemented: tracking, mapping, relocalization, loop closin
 Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: API Ownership and Lifetime Contracts** - Finish the voyah_jni ownership audit: self-owning `shared_ptr<const T>` events (pools removed) and RAII observer subscriptions first, then thread affinity, lifecycle, extractor, logger and image fixes (ROADMAP "API hardening", inserted 2026-10-12) (completed 2026-10-27)
-- [ ] **Phase 2: Loop-Closing False-Positive Rejection** - Reject same-heading look-alike loops and false merges so loop closing and merging stop worsening corridor1 (ROADMAP step 6, first item)
+- [x] **Phase 2: Loop-Closing False-Positive Rejection** - Reject same-heading look-alike loops and false merges so loop closing and merging stop worsening corridor1 (ROADMAP step 6, first item) (completed 2026-11-06)
 - [ ] **Phase 3: Multi-Map and Global BA Hardening** - Bound global BA time and memory and let a lost Tracker relocalize into inactive maps
 - [ ] **Phase 4: Feature Front-End and Geometry Robustness** - Per-level FAST extractor, 5-point solver and full-FOV rays, descriptor-traits layering, own vocabulary
 - [ ] **Phase 5: Consumer Runtime and Platform Readiness** - Lossy delivery for display observers, storage and pool sizing, Tracker measurement policy, arm64/Android validation
@@ -144,7 +144,7 @@ Plans:
   3. The merge smoke (`--drop_frames` on corridor1) shows no false merge, and the thin merge integration margins are wider than today (map 1 holds 10-11 Frames against the keep threshold 10; stereo whole-run ratio 1.33-1.40 against the 1.5 bar).
   4. The normal-consistency gate is retested after the fix and no longer rejects true returns (in the 2026-10-09 smoke it rejected 178 stereo and 70 mono return candidates after a false correction), and the synthetic `SlamTest.{Mono,Stereo}ClosesLoop` / `*MergesMaps` integration tests still pass.
 
-**Plans**: 13/13 plans executed (sequential; one release, voyahslam 0.10.0 on branch `feat/phase2-loop-rejection`, merged only on the user's "merge and push")
+**Plans**: 13/13 plans complete (sequential; one release, voyahslam 0.10.0 on branch `feat/phase2-loop-rejection`, merged only on the user's "merge and push")
 
 Plans:
 **Wave 1**
@@ -269,7 +269,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 (decimal 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. API Ownership and Lifetime Contracts | 23/23 | Complete    | 2026-10-27 |
-| 2. Loop-Closing False-Positive Rejection | 13/13 | In Progress | - |
+| 2. Loop-Closing False-Positive Rejection | 13/13 | Complete    | 2026-11-06 |
 | 3. Multi-Map and Global BA Hardening | 0/TBD | Not started | - |
 | 4. Feature Front-End and Geometry Robustness | 0/TBD | Not started | - |
 | 5. Consumer Runtime and Platform Readiness | 0/TBD | Not started | - |
