@@ -585,6 +585,45 @@ minimum to 0 (a test-side override). In the synthetic stereo seed 3 one true loo
 is dropped by the 0.13 bar (share 0.1714 of 1266 observations, before 0.0040) and the next loop
 corrects; plan 02-12's corridor1 runs are where a true return lost to the bar would show.
 
+## 8. Held-out data: corridor3 and magistrale1 at the adopted defaults (2026-11-05)
+
+A check of the defaults on data they were not fitted to: TUM-VI `dataset-corridor3_512_16` and
+`dataset-magistrale1_512_16`, one dry run per mode each (`--loop_closing --loop_dry_run --loop_csv`,
+commit 76e66f7, runs under `~/data/voyahslam-runs/phase2/{corridor3,magistrale1}_dryrun_{mono,stereo}`).
+Both have mocap only at the start and the end, so a candidate in the middle has no ground-truth label.
+
+| run | Frames tracked | maps | ATE (start/end segments) | dry-run verdicts |
+| --- | --- | --- | --- | --- |
+| corridor3 stereo | all | 3 (two tracking losses) | n/a (the largest map has no mocap) | 14 accepted, share 0.009-0.078; 2 merges accepted |
+| corridor3 mono | all | 1 | 0.151 m | 3 accepted, share 0.016-0.085 |
+| magistrale1 stereo | 8161 of 15447 (see below) | 1 | 0.033 m (start only) | 36 accepted (0.020-0.129), 18 above the bar (0.132-0.250) |
+| magistrale1 mono | all | 2 | 0.037 m | 36 accepted, share 0.008-0.086; merges accepted |
+
+**corridor3.** Stereo found a long revisit (images 3880-4012 against 1970-2108) at 0.3 % of the path in
+translation and 1.2-1.8 degrees, which every gate passes with wide room. The scaled mono trajectory puts
+those places 19.5 m apart, but the stereo map (metric, no scale drift, both ends in map 2) puts them
+0.5 m apart, and the mono map's own `|log s|` reaches 0.27-0.31: mono scale drift on the out-and-back
+explains the 19.5 m, so the revisit is read as true (the images show the same office through a door;
+offices there look alike, so this is a reading, not a label). Mono's drift gate rejected the same revisit
+(translation / path 0.15-0.18 against 0.05): the known mono trade-off, seen on new data. Stereo's merge
+of its end map into its start map (the start-room return) would have been accepted.
+
+**magistrale1.** Both modes independently matched the same walkway stretch (walk at 194-253 s against
+80-139 s). The drift gate passes it (stereo translation / path 0.023-0.026, rotation about 2 degrees;
+mono 0.037-0.043, 1.2x room under 0.05). Whether it is true is not known: the offset between the passes
+is horizontal (not another floor) and grows from 3.2 m to 6.7 m along the walking direction, which fits
+along-track drift and also fits matching a repetitive walkway at a shifting place. On this one revisit the
+stereo outlier share swings 0.02-0.25 and crosses 0.13 back and forth; with correction on, the first
+attempt (0.06) would pass.
+
+**Not loop rejection.** magistrale1 stereo: the app fed all 15447 frames but the Tracker had handled 8161
+(408 s of 772 s) when the input ended; the backlog was dropped without a warning, so the run never reaches
+the return. corridor3 stereo lost tracking twice. Both are in `docs/TODO.md`.
+
+**Outcome (user decision 2026-11-05):** the defaults stay unchanged; nothing here shows a look-alike passing
+the gates. Follow-ups in `docs/TODO.md`: the app's dropped backlog, stereo throughput, and the share bar's
+spread on far geometry.
+
 ## Appendix: the margin computation
 
 The margins of section 5 come from this computation over the `loops.csv` files (it imports

@@ -539,6 +539,24 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       degrees 2.84x above the largest true (1.76). Check in the plan 02-12
       acceptance runs that no true return is dropped by them
       (`docs/loop-closing-diagnosis.md` section 7).
+- [ ] **The full_slam apps drop the Tracker's backlog at the end of the input
+      (held-out runs, 2026-11-05):** magistrale1 stereo (dry run, `--rate=0`)
+      fed all 15447 frames but the Tracker had handled 8161 (408 s of 772 s)
+      when the app stopped; the rest was dropped without a warning, so the
+      trajectory silently ends mid-route. Drain the Tracker before `Stop()`,
+      or at least report the unprocessed frames
+      (`docs/loop-closing-diagnosis.md` section 8).
+- [ ] **Stereo throughput on long sequences (held-out runs, 2026-11-05):**
+      the stereo Tracker fell about 2x behind the input on magistrale1
+      (128 k points, 55 dry-run verifications of about 2.7 s each in the
+      Mapper). Measure where the time goes before tuning anything.
+- [ ] **Outlier-share bar inside the spread of one revisit on far geometry
+      (held-out runs, 2026-11-05):** on magistrale1 stereo one continuous
+      revisit (walk at 194-253 s against 80-139 s) gave shares 0.02-0.25,
+      18 of 54 attempts above 0.13. With correction on, the first attempt
+      (0.06) would pass, so the bar costs retries there, not the loop. Whether
+      that revisit is true is not known (no ground truth mid-route). Revisit
+      the bar if plan 02-12 or later runs show a true return lost to it.
 - [ ] **Thin mono merge scale margin (step 6):** `LoopCloserMergeTest`
       measured up to 1.34 % scale error against the 2 % bound (about 1.5x
       margin; the loop tests have about 3x).
