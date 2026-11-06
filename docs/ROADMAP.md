@@ -258,9 +258,12 @@ The Phase 1 verification gaps and the review findings CR-01, CR-02, WR-01, WR-06
 
 ## 6. TUM-VI tuning
 
-At the very end. First item: loop-closing look-alike rejection. Same-heading
-corridor look-alikes pass every gate, and correcting them makes corridor1
-worse, so loop closing stays off by default until they are rejected.
-Decided 2026-10-27: both, a drift-consistency check in the LoopCloser and
-verify-before-publish in the Mapper (Phase 2 of `.planning/ROADMAP.md`; DESIGN
-decisions log).
+At the very end. First item: **done** (Phase 2, 0.10.0, branch
+`feat/phase2-loop-rejection`): loop-closing look-alike rejection, a
+drift-consistency check in the LoopCloser and verify-before-publish in the
+Mapper (decided 2026-10-27; Phase 2 of `.planning/ROADMAP.md`). On the 10
+corridor1 acceptance runs no documented look-alike was corrected, every run
+kept one map and ATE stayed below the worst baseline (DESIGN "Smoke,
+look-alike rejection (Phase 2, 0.10.0)"). Loop closing stays opt-in and off by
+default (switching it on needs the user's approval: memory about 2x, and the
+stereo start-room return is not detected yet, see TODO).

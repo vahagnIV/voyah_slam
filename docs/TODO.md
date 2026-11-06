@@ -744,18 +744,23 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
       2.56 at 200–225) and with the Frame density (mono seed 1 at ratio_mono
       0.92: 1.58), so a fitted 1.25 would be tuned to the seeds; the open seam
       is the cause, not the margin.
-- [ ] **Thin margins in the merge integration tests (half done, D-16):**
+- [x] **Thin margins in the merge integration tests (done, D-16):**
       map 1 now holds 24–55 Frames at the loss (at least 2 x
       `min_frames_to_keep`, asserted; was 9–11), through
       `MergeMapperOptions` in `slam_test.cpp`; the 1.25x error ratio is not
       reached (previous item), the bar stays 1.5x with 1.19x margin to the
       worst mono seed (1.262) and 1.15x to the worst stereo one (1.299).
+      User decision 2026-11-06: the bar stays 1.5x and the 1.25x target is
+      dropped (a bar fitted to five seeds would hide the open seam above);
+      the seam itself stays open in the previous item.
 - [ ] **The merge integration tests are slow after D-16:** the denser Frames
       make `MonoMergesMaps` about 2 min and `StereoMergesMaps` about 1.5 min
       in Debug -O2 (each was well under 30 s), dominated by the loop
       corrections (essential graph over 100+ Frames, up to 17 s each);
       `check_all` wall time grows from about 30 s to 141 s (910 tests; Mono 141 s, Stereo 116 s, Lost 39 s in the parallel run). Options: fewer seeds in the check
       label, a Release-only seed range, or a cheaper essential graph.
+      User decision 2026-11-06: `check_all` keeps all five merge seeds and
+      takes about 140 s (CLAUDE.md says so); the options stay open if it grows.
 - [ ] **`KeyFrameOptions::max_interval` does not bind in lock step:**
       `ShouldCreateFrame` ORs it with an empty Mapper backlog (always true in
       the lock-step runs), so only the inlier ratio decides; halving it (0.5,

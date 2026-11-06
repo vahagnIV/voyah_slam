@@ -123,7 +123,7 @@ equivalent. Dependencies built for `gnu17` are reused (Conan's cppstd compatibil
 
 ## Install locally (Conan package)
 
-The package is `voyahslam/0.9.2` (options `shared`, default False, and `fPIC`). g2o first
+The package is `voyahslam/0.10.0` (options `shared`, default False, and `fPIC`). g2o first
 (once per profile and build type; see "One-time: package g2o with Conan"):
 
 ```
@@ -137,9 +137,9 @@ optimization. With `-o shared=True` the libraries are shared, and spdlog and fmt
 shared too (both are PUBLIC: static copies would end up in `libvoyah_common.so` and in the
 consumer). `shared=True` is rejected on Windows (no export macros) and together with
 `compiler.libcxx=c++_static` (see "Android"); shared libraries get versioned sonames
-(`libvoyah_slam.so.0.9`) and an `$ORIGIN` runpath.
+(`libvoyah_slam.so.0.10`) and an `$ORIGIN` runpath.
 
-A consumer (`conanfile.txt` with `[requires] voyahslam/0.9.2`, generators `CMakeDeps` and
+A consumer (`conanfile.txt` with `[requires] voyahslam/0.10.0`, generators `CMakeDeps` and
 `CMakeToolchain`) must also build with C++20: install its dependencies with
 `-pr profiles/linux-gcc13` (or `-s compiler.cppstd=gnu20`, or a profile of its own that sets
 `compiler.cppstd` to 20 / gnu20), otherwise `validate()` rejects the package:
@@ -200,7 +200,7 @@ concurrentqueue, stb; our g2o) build unpatched. `test_package` is cross-built bu
    after `conan create` of a new voyahslam version). From this repository:
 
    ```
-   conan install --requires=voyahslam/0.9.2 -g CMakeDeps \
+   conan install --requires=voyahslam/0.10.0 -g CMakeDeps \
          -pr:h profiles/android-arm64 -pr:b default \
          --output-folder=<app>/app/src/main/cpp/voyahslam-deps
    ```
@@ -278,9 +278,13 @@ build/build/Release/examples/full_slam/binocular_full_slam <dataset_root> [optio
   `--map ID` picks one, e.g. the map that survives a merge)
 - `--vocabulary <file.bin>`: bag-of-words vocabulary in our binary format (see below); without it
   the Mapper matches by brute force when triangulating, which is much slower
-- `--loop_closing`: enable loop closing (needs `--vocabulary`). Off by default: it works on
-  synthetic loops and nearby revisits, but on TUM-VI corridor1 same-heading look-alikes make the
-  ATE worse (see `docs/DESIGN.md` "Loop Closing"; tuning is roadmap step 6). With it the maps are
+- `--loop_closing`: enable loop closing (needs `--vocabulary`). Off by default (opt-in): since
+  0.10.0 a loop or merge whose Sim3 disagrees with the odometry path is dropped, and the Mapper
+  verifies every correction on a copy of the map before publishing it, so on TUM-VI corridor1 none
+  of the documented same-heading look-alikes was corrected in 10 runs (ATE below the baseline in
+  every run; see `docs/DESIGN.md` "Smoke, look-alike rejection"). Known limit: the stereo
+  start-room return is never detected (place recogniser, `docs/TODO.md`), so it is not closed in
+  stereo; mono closes it where it detects it. Memory is about 2x the baseline. With it the maps are
   also merged: a lost map of at least 10 Frames is kept inactive and merged with the active map
   when the camera revisits it (ORB-SLAM3's Atlas); without it every lost map is discarded; the
   apps print the maps left and the merges at the end

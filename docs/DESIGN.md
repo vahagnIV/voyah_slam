@@ -3294,8 +3294,8 @@ How to read the table:
     frames after the correction.
 
 **Smoke, look-alike rejection (Phase 2, 0.10.0).** The acceptance of plan
-02-12 on full corridor1 with the plan 02-10 defaults (the package version
-bump to 0.10.0 is plan 02-13). Setup:
+02-12 on full corridor1 with the plan 02-10 defaults (released as package
+version 0.10.0 by plan 02-13). Setup:
 - corridor1 1024, the full sequence of 5990 frames;
 - Release, ORB 1500, `--vocabulary ORBvoc.bin`, `--rate=0`, `--loop_closing`
   (global BA on, the default), `--loop_csv`, debug logs, headless;
@@ -3697,7 +3697,7 @@ profiles/                   linux-gcc13 (default + gnu20), android-arm64,
   `transitive_headers` (spdlog also `transitive_libs`); g2o and stb are not
   (g2o's libraries still reach static consumers' link lines, never its
   include paths). `shared=True` also makes spdlog and fmt shared; shared
-  libraries get `VERSION` / `SOVERSION` (0.9) and an `$ORIGIN` install
+  libraries get `VERSION` / `SOVERSION` (0.10) and an `$ORIGIN` install
   runpath (not on Apple).
 - `validate()` requires `compiler.cppstd` >= 20 (public headers are C++20;
   `profiles/linux-gcc13` = default + `gnu20` + Release, used by the dev
@@ -4122,6 +4122,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-11-06 | **Merge integration margins widened (D-16).** `MergeMapperOptions()` (`ratio_stereo` 1.0, `ratio_mono` 0.93, `redundancy_ratio` 1.01) is the Frame density of `SlamTest.{Mono,Stereo}MergesMaps` and `LostMapsDiscardedWithoutLoopClosing`: map 1 holds 24–55 Frames at the loss (asserted at least 2 x `min_frames_to_keep`), seeds 1–5. The ratio bar stays 1.5x: the 1.25x target is not met (mono seed 3 1.262, stereo seed 5 1.299, three repeats). Alternatives swept: `keyframe.max_interval` 0.5 / 0.33 (no effect), later blackouts with longer sequences (stereo 20 Frames at best, mono 15), lower ratios (mono ratio over 1.5 below 0.93), blackout position (ratio moves 2x per seed). | The Frames are the only knob that reached 20 in both modes; the 1.25 miss is the one-seam drift of map 2 (TODO), and a bar fitted to five seeds would loosen nothing but hide it, so the bar is neither moved nor tuned (T-02-25). Cost: `check_all` wall time grows from about 30 s to 141 s (the two merge tests are the longest, 116 s and 141 s alone in the parallel run; TODO). |
 | 2026-11-06 | **Phase 2 acceptance on corridor1 (plan 02-12): defaults unchanged, loop closing stays off.** 10 runs at the plan 02-10 defaults (3 mono + 3 stereo `--loop_closing`; 2 + 2 with `--drop_frames 1500:1700`): no documented look-alike corrected, every run one map, every applied merge class true, mono ATE 0.057–0.127 m (bar 0.5845), stereo 0.108–0.116 m (bar 0.1336); the start-room return is corrected in mono wherever it is detected (4 of 5 runs) and never detected in stereo (RANSAC, place recogniser; not a gate). | The acceptance is the outcome of LOOP-01 on real data; the numbers go to the user, who decides about switching loop closing on (DEC-2026-10-10-1). No default was tuned on these runs; the thin mono margins held (share 2.1x, `\|log s\|` 4.5x, rotation 4.6x above the largest true value). |
 | 2026-11-06 | **User decisions after the Phase 2 acceptance.** (1) The merge integration ratio bar stays 1.5x; the 1.25x target of D-16 is dropped (not fitted to five seeds). (2) `check_all` keeps all five merge seeds and takes about 140 s (CLAUDE.md updated). (3) LOOP-01, LOOP-03, LOOP-04 and MERGE-01 are complete under the reading "the start-room return is corrected wherever it is detected"; the stereo return is not detected (place recogniser, TODO). (4) Loop closing stays off by default (DEC-2026-10-10-1 unchanged). | (1) a bar fitted to the seeds would hide the one-seam drift rather than fix it; (2) the per-seed coverage is the point of D-16 and 140 s is acceptable at the end of a task; (3) every acceptance criterion holds where the gates can act, and detection is outside Phase 2; (4) peak RSS roughly doubles (matters on Android) and stereo cannot close the start-room return yet. |
+| 2026-11-06 | **Package version 0.10.0** (`conanfile.py`, `project()`; SOVERSION 0.10). The minor reserved by user decision (D-19, see 0.9.2); closes Phase 2 (look-alike rejection of loop closing and merging, LOOP-01, LOOP-03, LOOP-04, MERGE-01). API additions for consumers (the voyah_jni binding): `EventType::LoopRejected` and `EventType::LoopCandidates`, both inserted **before `TrackingLost`, so `TrackingLost`'s numeric value changes** (5 to 7 counting from `MapTransaction` = 0; compare against the enumerator, never a stored number); `events::LoopRejected` (plain data), `LoopKind { Loop, Merge }`, `LoopRejectionReason`, `events::LoopCandidates`, `LoopCandidateRecord`, `LoopCandidateSite`, `LoopGate`; `LoopCloserOptions::monocular_drift` / `binocular_drift` (`DriftBounds`, defaults: translation 0.05 of the path, rotation 5 degrees, `|log scale|` 0.5 mono / 0.05 stereo), `publish_candidates` (false), `max_rejected_regions` (256); `LoopCorrectionOptions::max_outlier_share` (0.13, loops and merges), `min_verification_observations` (2000), `dry_run` (false), `max_recent_rejections` (64); `Mapper::num_corrections_rejected()`; `loop_closing::QueryStats` gains `rejections_received` and `suppressed_candidates`; the drift types and functions of `common_region.h` (`DriftBounds`, `PathMeasure`, `DriftResidual`, `DriftRejection`, `MeasurePath`, `MeasureDrift`, `ExceedsDrift`). Behaviour changes: with loop closing on, a loop correction or a merge can now be **rejected**: the LoopCloser drops candidates whose Sim3 disagrees with the odometry path (drift gate), and the Mapper verifies every correction on a copy of the map before it publishes the `MapTransaction` (outlier share above 0.13, or too few or unevaluable observations, drops it and announces `LoopRejected`); rejected places are remembered and suppressed. `BundleAdjust` returns failure instead of aborting when no active edge touches a free pose. Unchanged: loop closing is still **off by default** (`LoopCloserOptions::enabled = false`, DEC-2026-10-10-1); no other default changed; the voyah_jni marshaller's `default: break;` ignores the two new event types until it chooses to marshal them. Known limit, stated plainly: the stereo start-room return is never detected (place recogniser, RANSAC; TODO), so loop closing cannot correct it in stereo; mono detects and corrects it in 4 of 5 acceptance runs. | A new event type, an enumerator inserted before `TrackingLost` and new option fields change the ABI (a binary built against 0.9 reads a shifted `TrackingLost`), so the reserved minor is used and the SOVERSION moves to 0.10: a 0.9 binding cannot load the 0.10 library by soname (T-02-28). The release is built and verified on branch `feat/phase2-loop-rejection`; merging waits for the user's literal "merge and push". |
 
 ## 9. Open Questions
 
@@ -4402,6 +4403,21 @@ branch → review → merge to `master`. Update this document at the end.
   `Stop()` in every state, private `ProcessPending()`, example followers drained
   every frame, ORB extractor and `Image` argument validation (review CR-01, CR-02,
   WR-01, WR-06, IN-07).
+- Phase 2 (look-alike rejection of loop closing and merging), package version 0.10.0 (branch
+  `feat/phase2-loop-rejection`, built and gated by plan 02-13; merge waits for the user's "merge and push").
+- Test suite (Phase 2, 0.10.0): 910 tests (869 `unit`, 40 `integration`, 1 `vocabulary`, skipped
+  without ORBvoc); `check_all` about 140 s (the five merge seeds of `SlamTest.{Mono,Stereo}MergesMaps`
+  take most of it, a user decision). 44 new unit tests since 0.9.2: `LoopCloserTest` (candidate
+  records, rejected-region memory and suppression, the drift gate at the candidate, confirmation and
+  refinement sites), `LoopCloserDriftTest`, `LoopCloserMergeTest`, `MapperLoopRejectTest`,
+  `MapperLoopDryRunTest`, `MapperLoopFewObservationsTest`, `MapperLoopRetryTest` /
+  `MapperLoopRetryDisabledTest`, `MapperMergeRejectTest`, `MapperMergeDryRunTest`,
+  `MapperMergeFewObservationsTest`, `MapperOptionsTest.LoopVerificationDefaults`, `BundleAdjustTest`
+  (the no-free-pose cases) and `EventSystemTest` (the two new event types). The synthetic integration
+  runs turn both verification bars off (2026-11-05 decision) and the merge tests use
+  `MergeMapperOptions()`. Known load-dependent flakes: `MonoMapGrowsWhileLeavingInitialView`,
+  `StereoMapGrowsWhileLeavingInitialView`, `DuplicatesFusedInLongSequence`,
+  `MonoRelocalizesAfterBlackout`, `StereoRelocalizesAfterBlackout`.
 - Test suite (2026-10-21, 0.9.2): 866 tests (825 `unit`, 40 `integration`, 1
   `vocabulary`, skipped without ORBvoc); `check_all` about 30 s. New in 0.9.2:
   `ImageTest.ViewOutsideParentThrows`, `ViewsInsideTheBoundsAreAccepted`,

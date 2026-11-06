@@ -737,3 +737,15 @@ with `has_drift = 1`.
 The balanced optimum searched on a log grid of (floor, rate) pairs gave stereo translation 9.6x at
 floor 0.59 and rate 0.0109 (all false) and mono (b) 3.65x at 12.1 spacings and 0.0046 (same-heading
 false); the proposals are rounded values near those optima.
+
+## Status (0.10.0)
+
+Phase 2 shipped this analysis as package version 0.10.0: the drift gate (DESIGN "Loop
+Closing", drift consistency, LOOP-04) with the bounds of section 7, and verify-before-publish in
+the Mapper (DESIGN "Verify before publish", LOOP-03, MERGE-01) with the share bar 0.13 and the
+observation minimum 2000. The acceptance on 10 full corridor1 runs is the "Acceptance" section
+above and DESIGN "Smoke, look-alike rejection (Phase 2, 0.10.0)": no documented look-alike was
+corrected, every run ended with one map, every applied merge was true. Loop closing is still off
+by default (user decision 2026-11-06). Open: the stereo start-room return is never detected
+(section 7.4, the place recogniser), the thin mono share margin (2.1x in the acceptance runs),
+and a look-alike first merge has no measured protection beyond the visual gates (TODO).
