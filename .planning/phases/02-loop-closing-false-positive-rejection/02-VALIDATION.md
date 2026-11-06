@@ -2,10 +2,10 @@
 phase: "02"
 slug: "loop-closing-false-positive-rejection"
 # status lifecycle: draft (seeded by plan-phase) → validated (set by validate-phase §6)
-# audit-milestone §5.5 distinguishes NOT-VALIDATED (draft) from PARTIAL (validated + nyquist_compliant: false) (#2117)
-status: draft
-nyquist_compliant: false
-wave_0_complete: false
+# audit-milestone §5.5 distinguishes NOT-VALIDATED (draft) from PARTIAL (validated + nyquist_compliant: true) (#2117)
+status: validated
+nyquist_compliant: true
+wave_0_complete: true
 created: "2026-10-27"
 ---
 
@@ -26,7 +26,7 @@ created: "2026-10-27"
 | **Config file** | `cmake/VoyahTests.cmake`; `libs/<lib>/tests/CMakeLists.txt` |
 | **Quick run command** | `cmake --build cmake-build-debug/build/Debug --target check` |
 | **Full suite command** | `cmake --build cmake-build-debug/build/Debug --target check_all` |
-| **Estimated runtime** | ~10 s (check) / ~30 s (check_all), plus the build |
+| **Estimated runtime** | ~10 s (check, 869 tests) / ~140 s (check_all, 910 tests), plus the build |
 
 ---
 
@@ -46,22 +46,22 @@ Task IDs are filled in by the planner; the requirement → test mapping is fixed
 
 | Requirement | Behavior | Test Type | Automated Command | File Exists | Status |
 |-------------|----------|-----------|-------------------|-------------|--------|
-| LOOP-04 | Drift residual formula (rotation, translation, log s; stereo s = 1) | unit | `voyah_slam_tests --gtest_filter='LoopCloser*Drift*'` | ❌ W0 | ⬜ pending |
-| LOOP-04 | Same-heading look-alike rejected as candidate, covisible confirmation and later refinement; counted; no pending slot | unit | `voyah_slam_tests --gtest_filter='LoopCloserTest.*LookAlike*'` | ❌ W0 | ⬜ pending |
-| LOOP-04 | Opposite-facing region rejected by rotation with the normal gate off (anchor 2262→1587) | unit | same filter | ❌ W0 | ⬜ pending |
-| LOOP-04 | True drifted returns still found; merges not drift-gated | unit | `voyah_slam_tests --gtest_filter='LoopCloserTest.*:LoopCloserMergeTest.*'` | ✅ | ⬜ pending |
-| LOOP-04 | Defaults pinned | unit | `LoopCloserOptionsTest.OrbSlam3Defaults` (extend) | ✅ | ⬜ pending |
-| LOOP-04 | Path length in Frame order, culled Frames skipped | unit | new replica-accessor test | ❌ W0 | ⬜ pending |
-| LOOP-03 | Wrong-Sim3 correction rejected: no `MapTransaction`, one rejection event, live map unchanged, transaction count unchanged | unit | `voyah_slam_tests --gtest_filter='MapperLoopTest.*Reject*'` | ❌ W0 | ⬜ pending |
-| LOOP-03 | True correction still publishes as today | unit | `voyah_slam_tests --gtest_filter='MapperLoopTest.*:MapperLoopCullingTest.*'` | ✅ | ⬜ pending |
-| LOOP-03 | Evaluate-only `BundleAdjust` returns input chi² and inlier flags | unit | `voyah_algs_tests --gtest_filter='BundleAdjust*'` | ❌ W0 | ⬜ pending |
-| LOOP-03 | LoopCloser consumes the rejection event; region not republished; dry-run verdict ignored | unit | `voyah_slam_tests --gtest_filter='LoopCloserTest.*Rejected*'` | ❌ W0 | ⬜ pending |
-| LOOP-03 | Event plain-data conventions; enumerator before `TrackingLost`; viewer table | unit | `voyah_events_tests`, `voyahviz_tests --gtest_filter='SceneStateTest.*'` | ❌ small | ⬜ pending |
-| MERGE-01 | Bad merge rejected: both maps live, active map unchanged, `kind = merge`, `num_merges()` unchanged | unit | `voyah_slam_tests --gtest_filter='MapperMergeTest.*Reject*'` | ❌ W0 | ⬜ pending |
-| MERGE-01 | Existing merge behaviour intact | unit | `voyah_slam_tests --gtest_filter='MapperMergeTest.*'` | ✅ | ⬜ pending |
-| MERGE-01 / D-16 | Map 1 ≥ 2 × `min_frames_to_keep` at loss; whole-run ratio ≤ 1.25 over seeds | integration | `voyah_integration_tests --gtest_filter='SlamTest.MonoMergesMaps:SlamTest.StereoMergesMaps'` | ✅ (edited) | ⬜ pending |
-| LOOP-01 / SC-4 | `SlamTest.{Mono,Stereo}ClosesLoop` green with gates on at defaults | integration | `voyah_integration_tests --gtest_filter='SlamTest.*ClosesLoop:SlamTest.*GlobalBaRefinesLoop'` | ✅ | ⬜ pending |
-| Concurrency | New Mapper→LoopCloser flow race-free | TSan | see Sampling Rate | ✅ tree | ⬜ pending |
+| LOOP-04 | Drift residual formula (rotation, translation, log s; stereo s = 1) | unit | `voyah_slam_tests --gtest_filter='LoopCloser*Drift*'` | ✅ | ✅ green |
+| LOOP-04 | Same-heading look-alike rejected as candidate, covisible confirmation and later refinement; counted; no pending slot | unit | `voyah_slam_tests --gtest_filter='LoopCloserTest.*LookAlike*'` | ✅ | ✅ green |
+| LOOP-04 | Opposite-facing region rejected by rotation with the normal gate off (anchor 2262→1587) | unit | same filter | ✅ | ✅ green |
+| LOOP-04 | True drifted returns still found; merges not drift-gated | unit | `voyah_slam_tests --gtest_filter='LoopCloserTest.*:LoopCloserMergeTest.*'` | ✅ | ✅ green |
+| LOOP-04 | Defaults pinned | unit | `LoopCloserOptionsTest.OrbSlam3Defaults` (extend) | ✅ | ✅ green |
+| LOOP-04 | Path length in Frame order, culled Frames skipped | unit | new replica-accessor test | ✅ | ✅ green |
+| LOOP-03 | Wrong-Sim3 correction rejected: no `MapTransaction`, one rejection event, live map unchanged, transaction count unchanged | unit | `voyah_slam_tests --gtest_filter='MapperLoopTest.*Reject*'` | ✅ | ✅ green |
+| LOOP-03 | True correction still publishes as today | unit | `voyah_slam_tests --gtest_filter='MapperLoopTest.*:MapperLoopCullingTest.*'` | ✅ | ✅ green |
+| LOOP-03 | Evaluate-only `BundleAdjust` returns input chi² and inlier flags | unit | `voyah_algs_tests --gtest_filter='BundleAdjust*'` | ✅ | ✅ green |
+| LOOP-03 | LoopCloser consumes the rejection event; region not republished; dry-run verdict ignored | unit | `voyah_slam_tests --gtest_filter='LoopCloserTest.*Rejected*'` | ✅ | ✅ green |
+| LOOP-03 | Event plain-data conventions; enumerator before `TrackingLost`; viewer table | unit | `voyah_events_tests`, `voyahviz_tests --gtest_filter='SceneStateTest.*'` | ✅ | ✅ green |
+| MERGE-01 | Bad merge rejected: both maps live, active map unchanged, `kind = merge`, `num_merges()` unchanged | unit | `voyah_slam_tests --gtest_filter='MapperMergeTest.*Reject*'` | ✅ | ✅ green |
+| MERGE-01 | Existing merge behaviour intact | unit | `voyah_slam_tests --gtest_filter='MapperMergeTest.*'` | ✅ | ✅ green |
+| MERGE-01 / D-16 | Map 1 ≥ 2 × `min_frames_to_keep` at loss; whole-run ratio ≤ 1.25 over seeds | integration | `voyah_integration_tests --gtest_filter='SlamTest.MonoMergesMaps:SlamTest.StereoMergesMaps'` | ✅ (edited) | ✅ green (ratio bar kept at 1.5, user decision 2026-11-06; 1.25 not met) |
+| LOOP-01 / SC-4 | `SlamTest.{Mono,Stereo}ClosesLoop` green with gates on at defaults | integration | `voyah_integration_tests --gtest_filter='SlamTest.*ClosesLoop:SlamTest.*GlobalBaRefinesLoop'` | ✅ | ✅ green |
+| Concurrency | New Mapper→LoopCloser flow race-free | TSan | see Sampling Rate | ✅ tree | ✅ green (run manually, 02-13: 0 warnings) |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -96,10 +96,10 @@ The plans name the tests concretely; where a draft filter above differs, the pla
 
 ## Wave 0 Requirements
 
-- [ ] `Revisit::LookAlike` scene and a `WithoutDriftGate()` helper in `libs/slam/tests/loop_closing/loop_closer_test.cpp`
-- [ ] Bad-Sim3 helpers in `MapperLoopTest` / `MapperMergeTest` and a live-`MapState` before/after comparison via `MapperTestAccess`
-- [ ] Evaluate-only `BundleAdjust` unit test in `libs/algs/tests`
-- [ ] Release tree rebuilt from 0.9.2 master; trajectories and CSV go to a scratch directory, not the repo
+- [x] `Revisit::LookAlike` (built as `Revisit::Displaced`) scene and a `WithoutDriftGate()` helper in `libs/slam/tests/loop_closing/loop_closer_test.cpp`
+- [x] Bad-Sim3 helpers in `MapperLoopTest` / `MapperMergeTest` and a live-`MapState` before/after comparison via `MapperTestAccess`
+- [x] Evaluate-only `BundleAdjust` unit test in `libs/algs/tests`
+- [x] Release tree rebuilt from 0.9.2 master; trajectories and CSV go to a scratch directory, not the repo
 
 No new framework install.
 
@@ -122,11 +122,20 @@ Release-gate steps on TUM-VI corridor1. They need the 5990-frame dataset and 10�
 
 ## Validation Sign-Off
 
-- [ ] All tasks have `<automated>` verify or Wave 0 dependencies
-- [ ] Sampling continuity: no 3 consecutive tasks without automated verify
-- [ ] Wave 0 covers all MISSING references
-- [ ] No watch-mode flags
-- [ ] Feedback latency < 60s
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] All tasks have `<automated>` verify or Wave 0 dependencies
+- [x] Sampling continuity: no 3 consecutive tasks without automated verify
+- [x] Wave 0 covers all MISSING references
+- [x] No watch-mode flags
+- [x] Feedback latency < 60s (`check`; `check_all` ~140 s at task end)
+- [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** pending
+**Approval:** validated 2026-11-06. Real-data, TSan and package checks stay manual release gates (M1-M6), run and green in plans 02-12 and 02-13; the stereo start-room return is not detected (place recogniser, TODO), outside the automated scope.
+
+## Validation Audit 2026-11-06
+
+| Metric | Count |
+|---|---|
+| Gaps found | 0 |
+| Resolved | 0 |
+| Escalated | 0 |
+| Manual-only (release gates) | 6 |

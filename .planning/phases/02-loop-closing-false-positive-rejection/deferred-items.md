@@ -39,7 +39,7 @@
   the bar and move the test to a scene whose true loop is below it.
 - **Integration loop and merge runs set `min_verification_observations` to 0.** The synthetic scenes (700 points)
   give loop windows of 1265-2073 observations and merge windows of 4600-4900, below the corridor1 minimum 2000 for
-  loops. Test-side override in `RunLoop` / `RunMerge` (`WithoutObservationMinimum`), documented there; the minimum
+  loops. Test-side override in `RunLoop` / `RunMerge` (`WithoutObservationMinimum` (renamed `WithoutVerificationBars` in the 02-10 fix-up)), documented there; the minimum
   itself is pinned by `MapperOptionsTest.LoopVerificationDefaults` and the `*FewObservationsTest`s.
 - **No Mapper-level test for the g2o fix.** A merge with every point pair shifted on a far-off similarity was still
   welded (BA absorbed it), so the all-edges-deactivated case is only reproduced by the BundleAdjustTest.
