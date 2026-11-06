@@ -200,7 +200,53 @@ Plans:
   3. ~~A dropped `GlobalBAFinished` is retried~~ — moot since 2026-10-13: Phase 1 (D-25) publishes it unbounded, so it is never dropped (a Phase 1 test shows a result delivered while an earlier one is held).
   4. After a blackout, a Tracker lost in the active map relocalizes into an inactive Atlas map in a synthetic scenario, and the corridor1 `--drop_frames` smoke is unchanged otherwise.
 
-**Plans**: TBD
+**Plans**: 15 plans (sequential: shared DESIGN/TODO and machine-exclusive corridor1 runs; one release, voyahslam 0.11.0 on branch `feat/phase3-gba-atlas`, merged only on the user's "merge and push")
+
+Plans:
+**Wave 1**
+- [ ] 03-01-PLAN.md — tracer: global BA time budget keeps its partial result (D-01, D-02, D-05, D-19); branch created
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 03-02-PLAN.md — cut an LM iteration on stop or budget through g2o's force-stop flag, g2o unpatched (D-04, D-06)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 03-03-PLAN.md — measurement lines: memory marks, setup, stop wait, per-iteration solve time; app budget flag; run tool columns
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 03-04-PLAN.md — M1/M2 corridor1 runs; user picks the default budget (D-03); stop wait recorded (D-06)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 03-05-PLAN.md — M3 memory split; user sets the memory budget and the reductions (D-07, D-08)
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 03-06-PLAN.md — default budget set and confirmed; approved memory reductions, the rest to Phase 5
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [ ] 03-07-PLAN.md — keep_lost_maps without loop closing, old-map cap, protected base map (D-13, D-14, D-18)
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 03-08-PLAN.md — RelocalizedInMap event; the Mapper reactivates a kept map, slot padding (D-12, D-17)
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [ ] 03-09-PLAN.md — relocalization over several maps with a global cut and candidate cap; scale-distance gate (D-11, D-15)
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 03-10-PLAN.md — the Tracker searches old maps while recently lost, asks and waits (D-10, D-12, D-16)
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [ ] 03-11-PLAN.md — Slam-level relocalization into an inactive map (criterion 4); app Atlas flags, repeatable blackouts
+
+**Wave 12** *(blocked on Wave 11 completion)*
+- [ ] 03-12-PLAN.md — MLPnP from the paper as a relocalization solver option; attempt timing (D-15)
+
+**Wave 13** *(blocked on Wave 12 completion)*
+- [ ] 03-13-PLAN.md — M6 MLPnP against P3P on corridor1 blackouts; user decides (D-15)
+
+**Wave 14** *(blocked on Wave 13 completion)*
+- [ ] 03-14-PLAN.md — measured cap defaults; M4/M5 acceptance on corridor1, symptom first
+
+**Wave 15** *(blocked on Wave 14 completion)*
+- [ ] 03-15-PLAN.md — version 0.11.0 (D-17), release docs and gates (check_all, TSan, apps, conan)
 
 ### Phase 4: Feature Front-End and Geometry Robustness
 
@@ -270,7 +316,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 (decimal 
 |-------|----------------|--------|-----------|
 | 1. API Ownership and Lifetime Contracts | 23/23 | Complete    | 2026-10-27 |
 | 2. Loop-Closing False-Positive Rejection | 13/13 | Complete    | 2026-11-06 |
-| 3. Multi-Map and Global BA Hardening | 0/TBD | Not started | - |
+| 3. Multi-Map and Global BA Hardening | 0/15 | Planned | - |
 | 4. Feature Front-End and Geometry Robustness | 0/TBD | Not started | - |
 | 5. Consumer Runtime and Platform Readiness | 0/TBD | Not started | - |
 | 6. Remote Components and Mixed-Camera Maps | 0/TBD | Not started | - |

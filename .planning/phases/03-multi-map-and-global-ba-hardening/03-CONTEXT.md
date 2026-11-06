@@ -81,11 +81,24 @@ iteration (about 6 s).
   viewing distances, as ORB-SLAM3) and an **MLPnP comparison** against the current P3P (success rate and
   time on blackout runs; a study that may change nothing).
 
+### Decided at plan time (2026-11-07, answers to the research's open questions)
+- **D-16:** The "recently lost" window **also opens when the active map is young** (at most
+  `min_map_frames_to_relocalize` Frames) **if any old map is large enough to search**; the young active
+  map is then skipped as a search target. Without this, a Tracker lost right after a blackout never
+  searches old maps.
+- **D-17:** The Tracker asks the Mapper to reactivate an old map with a **new plain-data event**,
+  enumerator placed before `TrackingLost`. This is an ABI change: release **0.11.0**, SOVERSION bump and a
+  voyah_jni note, as 0.10.0 did for `LoopRejected`.
+- **D-18:** Under the old-map cap, the **map just set aside is an eviction candidate** like any other
+  non-base map. If the base map was discarded by the 10-Frame rule, **no map is protected**.
+- **D-19:** The global BA time budget clock **starts at the start of `Run()`**, so it includes building
+  the problem.
+
 ### Claude's Discretion
 - Exact option names and defaults other than those the user picks from data (budget D-03, memory budget
   D-07): the relocalization candidate cap (D-11) and the old-map cap (D-14) default from measurement.
 - How the Mapper reactivates a kept map (event vs transaction field), within the event-only and
-  Mapper-only-writer rules.
+  Mapper-only-writer rules (the Tracker-to-Mapper request is fixed by D-17).
 - Synthetic test scenario for relocalization into an inactive map (ROADMAP criterion 4) and the
   corridor1 `--drop_frames` checks.
 
