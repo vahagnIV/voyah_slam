@@ -876,6 +876,8 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
       merge. The cost to weigh: peak RSS 2.3-2.4 GB mono and 2.9-3.0 GB stereo
       with loop closing (2.4x / 2.0x of the baselines), and the stereo
       start-room return is not detected. Deferred idea, not done in Phase 2.
+      User decision 2026-11-06: stays off for now (memory on Android, the
+      stereo start-room gap); revisit after the place-recogniser work.
 - [ ] **Remove the normal gate if drift consistency makes it redundant.**
       Decide on the corridor1 numbers in a later phase (Phase 2 D-04, deferred):
       if the normal gate rejects nothing the drift gate does not, drop it and
