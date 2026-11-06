@@ -28,7 +28,16 @@
 #   run<N>/ate.txt         tools/ate.py output
 #   summary.tsv            one row per run (the header is written once):
 #     label run exit wall_s max_rss_kb ate_rmse_m matched total maps
-#     loops_corrected loops_rejected merges
+#     loops_corrected loops_rejected merges merges_rejected loops_dry_run merges_dry_run
+#   Column meaning (counted from the app's log): loops_corrected = "Loop
+#   corrected:" lines; loops_rejected = "Loop rejected:" lines (loop corrections
+#   only); merges = "merged into map" lines; merges_rejected = "Merge
+#   rejected:" lines; loops_dry_run / merges_dry_run = "Loop dry run:" /
+#   "Merge dry run:" lines (with --loop_dry_run nothing is corrected or
+#   rejected, every verified candidate is a dry-run line). All rejections are
+#   loops_rejected + merges_rejected. The first nine columns are unchanged; a
+#   summary.tsv written by an older version of this tool has 12 columns, so
+#   use a new label rather than appending to it (the tool refuses to).
 #
 # Runs are timing-sensitive: never start a build, a test or another app while
 # this runs. The tool refuses to start while any monocular_full_slam or
@@ -81,8 +90,12 @@ mocap=$dataset/mav0/mocap0/data.csv
 out_dir=$runs_root/$label
 summary=$out_dir/summary.tsv
 mkdir -p "$out_dir"
+summary_header="label	run	exit	wall_s	max_rss_kb	ate_rmse_m	matched	total	maps	loops_corrected	loops_rejected	merges	merges_rejected	loops_dry_run	merges_dry_run"
 if [ ! -s "$summary" ]; then
-    printf '%s\n' "label	run	exit	wall_s	max_rss_kb	ate_rmse_m	matched	total	maps	loops_corrected	loops_rejected	merges" >"$summary"
+    printf '%s\n' "$summary_header" >"$summary"
+elif [ "$(head -n 1 "$summary")" != "$summary_header" ]; then
+    echo "$summary has an older column layout; use a new label" >&2
+    exit 2
 fi
 
 # The comm name is cut at 15 characters: "monocular_full_", "binocular_full_".
@@ -141,10 +154,13 @@ for ((i = 1; i <= count; i++)); do
     corrected=$(count_matches 'Loop corrected:' "$run_dir/app.log")
     rejected=$(count_matches 'Loop rejected:' "$run_dir/app.log")
     merged=$(count_matches 'merged into map' "$run_dir/app.log")
+    merges_rejected=$(count_matches 'Merge rejected:' "$run_dir/app.log")
+    loops_dry_run=$(count_matches 'Loop dry run:' "$run_dir/app.log")
+    merges_dry_run=$(count_matches 'Merge dry run:' "$run_dir/app.log")
 
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$label" "$i" "$status" "$wall_s" "$max_rss" "$ate_rmse" "$matched" "$total" "$maps" \
-        "$corrected" "$rejected" "$merged" >>"$summary"
+        "$corrected" "$rejected" "$merged" "$merges_rejected" "$loops_dry_run" "$merges_dry_run" >>"$summary"
     [ "$status" -eq 0 ] || any_failed=1
 done
 
