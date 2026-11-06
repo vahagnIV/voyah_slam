@@ -150,6 +150,17 @@ residual by the bound of section 5 (stereo `0.5 m + 0.01 path`; mono option (b)
 | mono | 2 | 2262 to 1587 | 15 | Normals | not published | 179.66, 4.80, 17.5, 0.274 | 5x (and rotation 180 deg) | - |
 | mono | 2 | start room return | 101 | None | 5751->328 | 0.40, 0.43, 134.4, 0.0032 | passes, 3.8x below the bound | 0.021 |
 
+Note (2026-11-06, phase 2 code review WR-03): the path and trans/path of the "published as" rows are
+read from the report's published-loops table, which until then took the drift of the last candidate
+record of the pair (usually a covisible confirmation) and not of the published Sim3 itself;
+`tools/loop_report.py` now takes the Refinement record of the detection query, else its Candidate
+record. Re-run over the runs of this section: rotation, translation and `|log s|` are the same
+(the confirmations carry the candidate's residual); the path is 0.2 to 1 percent longer for the
+look-alike rows (for example 4665->4028: 39.0 m and 0.573, not 38.7 m and 0.578; 3213->789: 0.194,
+not 0.195), so the quoted ratios move in the third decimal and no reading above changes. The
+defaults of section 5 and the appendix do not use that table: they are fitted on the candidate
+rows (the distributions section), and the margins divide the unchanged translation residual.
+
 Reading it:
 
 - **Stereo.** The two look-alikes that reach the Mapper (4666 to 4029, 5017 to 2950) have translation
