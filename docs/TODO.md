@@ -504,6 +504,28 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       the map, so a thin window is transient); `EvaluationFailed` stays
       remembered. No attempt in any dry run was thin (smallest 4878
       observations), so the change is unmeasured on data.
+- [ ] **`EvaluationFailed` is remembered permanently (phase 2 code review
+      WR-01, 2026-11-06):** the reviewer's point: `EvaluationFailed` (no
+      observations, `BundleAdjust` failed, a non-finite result, or the weld BA
+      not running) says as little about the place as `TooFewObservations`, so
+      a transient numerical failure suppresses the query neighbourhood against
+      that match window and a true loop is not retried; the new
+      `any_free_pose` guard in `BundleAdjust` makes a failed merge weld a
+      reachable path. The user's decision of 2026-11-03 (above) keeps it
+      remembered, so no code change. Revisit if a true loop is ever seen
+      suppressed after an `EvaluationFailed` (treat it like
+      `TooFewObservations` in `mapper_loop.cpp`, `mapper_merge.cpp` and
+      `LoopCloser::OnLoopRejected`, and update the comments in `mapper.h` and
+      `loop_closer.h`).
+- [ ] **The two `num_covisibles` options must stay equal (phase 2 code
+      review IN-02, 2026-11-06):** `Mapper` (`LoopCorrectionOptions::
+      num_covisibles`, the `RecentRejection` window) and `LoopCloser`
+      (`LoopCloserOptions::num_covisibles`, `WindowOf`) each own one, both 10.
+      The Mapper's repeat guard and the LoopCloser's suppression describe the
+      same Frames only while they are equal; an app that changes one makes
+      them silently disagree. Note the coupling in both option comments, or
+      derive one from the other in the `Slam` constructor, and add a test that
+      the defaults are equal.
 - [ ] **Work-copy cost grows with the map (plan 02-03, D-06 note):** a loop
       correction runs on a copy of the active `MapState`. Corridor1 stereo
       (2026-10-28): 15.9-47.5 ms for 36 k-97 k points (Frames 729-2064), at
@@ -541,6 +563,19 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       stereo start room return, and the mono one only when it is detected.
       **Plan 02-12 (2026-11-06):** stereo not detected in 5 of 5 runs; mono
       detected and corrected in 4 of 5 runs (accept 3 of 3, merge 1 of 2).
+- [ ] **Suppression erases rejected candidates after the N-best cut (phase 2
+      code review WR-02, 2026-11-06):** `DetectNBestCandidates` truncates the
+      shortlist to the best few groups, then `LoopCloser`'s `Suppress` erases
+      the candidates inside rejected regions with no backfill. A persistent
+      look-alike therefore takes a top-N slot on every query, and a true place
+      ranked just below it is not verified at that query (ORB-SLAM3 keeps 3
+      slots; a rejected window is 11 Frames). Needs measuring before any
+      change: count, per query in the held-out and acceptance runs, how often
+      a suppressed candidate sat inside the cut and what ranked next. Possibly
+      related to the stereo start room return never being detected (item
+      above). Fix idea: pass the suppression predicate into
+      `DetectNBestCandidates` (exclude rejected windows before grouping and
+      truncation), or request extra candidates and truncate after suppression.
 - [ ] **Thin mono margins of the chosen defaults (plan 02-09, third mono
       run):** outlier share bar 0.13 sits 1.19x above the largest true share
       (0.1089) and 1.29x below the smallest false; the scale guard 0.25 sits
