@@ -237,18 +237,34 @@ class Run:
         for row in self.rows_of('detected'):
             tq, tm = self.time_of(row, 'query'), self.time_of(row, 'match')
             ref = self.dataset.ref(tq, tm)
-            drift = None
-            for key in (('query_frame', 'match_frame'), ('match_frame',)):
-                matching = [c for c in candidates if c['has_drift'] == '1'
-                            and all(c[k] == row[k] for k in key)]
-                if matching:
-                    drift = matching[-1]
-                    break
+            drift = self._published_drift(row, candidates)
             verdict = self._verdict(row, rejected)
             out.append({'row': row, 'tq': tq, 'tm': tm, 'iq': self.dataset.image_index(tq, 2e-3),
                         'im': self.dataset.image_index(tm, 2e-3), 'ref': ref, 'cls': classify(ref),
                         'start': self.dataset.is_start_room_return(tq, tm), 'drift': drift, 'verdict': verdict})
         return out
+
+    @staticmethod
+    def _published_drift(detected, candidates):
+        """The candidate record of the Sim3 a LoopDetected published, or None.
+
+        The published Sim3 is the one tested for the detection query itself:
+        the Refinement record of that query (a later query confirming a pending
+        region), else its Candidate record. A CovisibleConfirmation is a
+        covisible Frame's own pair and path, so it is never taken, and neither
+        is a record of another query or of another match Frame.
+        """
+        matching = [c for c in candidates
+                    if c['query_map'] == detected['query_map'] and c['query_frame'] == detected['query_frame']
+                    and c['match_map'] == detected['match_map'] and c['match_frame'] == detected['match_frame']
+                    and c['confirming_frame'] == detected['query_frame']
+                    and c['site'] in ('Refinement', 'Candidate')]
+        for site in ('Refinement', 'Candidate'):
+            of_site = [c for c in matching if c['site'] == site]
+            if of_site:
+                record = of_site[-1]
+                return record if record['has_drift'] == '1' else None
+        return None
 
     def _verdict(self, detected, rejected):
         for r in rejected:
