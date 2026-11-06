@@ -151,7 +151,7 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 
 - [Phase 2] Merge integration margins (02-11): map 1 now 24-55 Frames at the loss (asserted >= 20); the 1.25 ratio target is not reached (mono seed 3 1.262, stereo seed 5 1.299), bar stays 1.5; the merge tests added about 110 s to check_all (docs/TODO.md).
 - [Phase 2] The false-loop diagnosis file cited in TODO (`.superpowers/sdd/2026-10-09-loop-closing/false-loop-diagnosis.md`) is git-excluded and absent from the working tree.
-- [Phase 2] Branch `feat/phase2-loop-rejection` (0.10.0) is not merged: it awaits the user's literal "merge and push"; nothing is merged or pushed before that.
+- [Phase 02]: 0.10.0 merged to master as 1fbe99c on the user's literal 'merge and push' (2026-11-06), pushed; branch feat/phase2-loop-rejection kept
 - [Phase 2] Held-out runs (docs/loop-closing-diagnosis.md section 8, `docs/TODO.md`): stereo Tracker backlog dropped on long runs (magistrale1), outlier-share bar noisy on far geometry (0.02-0.25), a probably-true corridor3 mono revisit rejected by the drift gate; corridor1 only is accepted.
 - [Phase 6] LATE-01 contradicts the locked "no late joining" decision (DEC-2026-10-10-8) and needs explicit user approval.
 - [Phases 3-6] Their order and grouping are a planning proposal built from TODO items, not a user decision. Not yet in `docs/ROADMAP.md`; keep the two roadmaps in sync once agreed.
@@ -172,5 +172,5 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-11-06
-Stopped at: Phase 02 complete (PROJECT.md and STATE.md evolved), ready to plan Phase 3; branch feat/phase2-loop-rejection awaits the user's literal "merge and push"
+Stopped at: Phase 02 complete (PROJECT.md and STATE.md evolved), 0.10.0 merged and pushed (1fbe99c); ready to plan Phase 3
 Resume file: None
