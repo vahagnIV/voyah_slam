@@ -23,14 +23,14 @@ Source: `../voyah_jni/docs/voyah_slam_ownership_audit.md` (TODO "Ownership audit
 
 ### Loop closing (Phase 2)
 
-- [ ] **LOOP-01**: With `--vocabulary --loop_closing` on corridor1 (Release, full sequence, mono and stereo), same-heading look-alike loops are not corrected while true returns still are, and ATE with loop closing is no worse than without it. Look-alike examples: frames 2215-2236 vs 692-807 (14.9 m apart); 3210 to 792 (22 m); 4666 to 4029 (22 m); 5017 to 2950 (30 m); also the opposite-facing 2262 to 1587. Recorded no-loop-closing baselines: mono Sim3 0.341 / 0.500 m, stereo SE3 0.098 / 0.138 m. The normal-consistency gate is retested after the fix. *Outcome shared by LOOP-02..04; bar inferred from the loop-closing spec smoke Must, TODO states the goal not numbers. [REQ-loop-closing acceptance gap; REQ-loop-lookalike-rejection-*]*
-- [ ] **LOOP-02**: Candidate mechanism 1 (OPEN, user must choose): a drift-bound gate rejects a loop whose query and match region lie farther apart in the map than drift could explain since the match, for example a bound per metre travelled; safe in stereo while drift << 15 m, mono needs a scale-aware bound. Acceptance: LOOP-01. *[REQ-loop-lookalike-rejection-drift-bound]*
-- [ ] **LOOP-03**: Candidate mechanism 2 (OPEN, user must choose): verify before publishing; check the reprojection error of the fused points after the essential graph, or the next local BA's initial cost, and drop a correction that breaks the map. Rejected for the first round on 2026-10-09, listed again as a candidate; candidate 3 is LOOP-02/04 plus this. Acceptance: LOOP-01. *[REQ-loop-lookalike-rejection-verify-before-publish]*
-- [ ] **LOOP-04**: Drift-consistency check for loops (user decision 2026-10-11, favoured; relation to LOOP-02 not stated): compare the loop's Sim3 with the map's own estimate of the query-match pose and reject when the difference exceeds what drift could accumulate along the path between them; bound rotation and translation per metre travelled; mono also needs a scale bound. Does not apply to merges (two maps share no world). Acceptance: the diagnosed example 2262 to 1587 (map puts the Frames 9.2 m and 176 degrees apart, the Sim3 claims 0.2 m and 6 degrees, stereo drift about 0.1 m) is rejected. *[REQ-loop-drift-consistency-check]*
+- [x] **LOOP-01**: With `--vocabulary --loop_closing` on corridor1 (Release, full sequence, mono and stereo), same-heading look-alike loops are not corrected while true returns still are, and ATE with loop closing is no worse than without it. Look-alike examples: frames 2215-2236 vs 692-807 (14.9 m apart); 3210 to 792 (22 m); 4666 to 4029 (22 m); 5017 to 2950 (30 m); also the opposite-facing 2262 to 1587. Recorded no-loop-closing baselines: mono Sim3 0.341 / 0.500 m, stereo SE3 0.098 / 0.138 m. The normal-consistency gate is retested after the fix. *Outcome shared by LOOP-02..04; bar inferred from the loop-closing spec smoke Must, TODO states the goal not numbers. [REQ-loop-closing acceptance gap; REQ-loop-lookalike-rejection-*]*
+- ~~LOOP-02~~ (out of scope, see below): Candidate mechanism 1: a drift-bound gate rejects a loop whose query and match region lie farther apart in the map than drift could explain since the match, for example a bound per metre travelled; safe in stereo while drift << 15 m, mono needs a scale-aware bound. Acceptance: LOOP-01. *Dropped 2026-10-27 (D-02): replaced by LOOP-04. [REQ-loop-lookalike-rejection-drift-bound]*
+- [x] **LOOP-03**: Chosen 2026-10-27 (D-01, D-05; user decision, reopens the 2026-10-09 rejection): verify before publishing; check the reprojection error of the fused points after the essential graph, or the next local BA's initial cost, and drop a correction that breaks the map. Rejected for the first round on 2026-10-09 (DEC-2026-10-09-15), re-chosen on 2026-10-27 and built together with LOOP-04. Acceptance: LOOP-01. *[REQ-loop-lookalike-rejection-verify-before-publish]*
+- [x] **LOOP-04**: Drift-consistency check for loops (user decision 2026-10-11; chosen 2026-10-27, D-01, and replaces LOOP-02, D-02): compare the loop's Sim3 with the map's own estimate of the query-match pose and reject when the difference exceeds what drift could accumulate along the path between them; bound rotation and translation per metre travelled; mono also needs a scale bound. Does not apply to merges (two maps share no world). Acceptance: the diagnosed example 2262 to 1587 (map puts the Frames 9.2 m and 176 degrees apart, the Sim3 claims 0.2 m and 6 degrees, stereo drift about 0.1 m) is rejected. *[REQ-loop-drift-consistency-check]*
 
 ### Map merging (Phase 2)
 
-- [ ] **MERGE-01**: Map merges get a hypothesis-independent false-match check (likely verify-before-publish, since the normal gate is not applied across maps and the drift check does not apply), while merging stays opt-in. Acceptance: no false merge on the corridor1 `--drop_frames` smoke (every observed merge so far was true); the thin integration margins are widened (map 1 holds 10-11 Frames against `atlas.min_frames_to_keep` 10; stereo seed 2 whole-run ratio 1.33-1.40 against the 1.5 bar). *[REQ-merge-false-match-protection]*
+- [x] **MERGE-01**: Map merges get a hypothesis-independent false-match check (likely verify-before-publish, since the normal gate is not applied across maps and the drift check does not apply), while merging stays opt-in. Acceptance: no false merge on the corridor1 `--drop_frames` smoke (every observed merge so far was true); the thin integration margins are widened (map 1 holds 10-11 Frames against `atlas.min_frames_to_keep` 10; stereo seed 2 whole-run ratio 1.33-1.40 against the 1.5 bar). *[REQ-merge-false-match-protection]*
 
 ### Global BA and Atlas (Phase 3)
 
@@ -77,6 +77,7 @@ None. All 27 pending requirements are mapped to phases. The remaining open items
 | Configuration-file parsing in the library | Configuration lives in the user application |
 | Committing the 145 MB `ORBvoc.txt` | Supplied through `$VOYAHSLAM_ORBVOC` |
 | Switching loop closing on by default | User decision 2026-10-10; revisit only with the user's explicit approval after Phase 2 |
+| LOOP-02 drift-bound gate | Replaced by LOOP-04 (user decision 2026-10-27, D-02): LOOP-04 compares the loop's Sim3 with the map's own relative pose, which covers the distance-against-drift bound and also catches rotation mismatches |
 
 ## Traceability
 
@@ -89,11 +90,11 @@ None. All 27 pending requirements are mapped to phases. The remaining open items
 | OWN-05 | Phase 1 | Complete |
 | OWN-06 | Phase 1 | Complete |
 | OWN-07 | Phase 1 | Complete |
-| LOOP-01 | Phase 2 | Pending |
-| LOOP-02 | Phase 2 | Pending (candidate, open decision) |
-| LOOP-03 | Phase 2 | Pending (candidate, open decision) |
-| LOOP-04 | Phase 2 | Pending (user decision 2026-10-11, scope open) |
-| MERGE-01 | Phase 2 | Pending |
+| LOOP-01 | Phase 2 | Complete (2026-11-06, plan 02-12 acceptance; user decision) |
+| LOOP-02 | Phase 2 | Out of Scope (D-02) |
+| LOOP-03 | Phase 2 | Complete (2026-11-06, plan 02-12 acceptance; user decision) |
+| LOOP-04 | Phase 2 | Complete (2026-11-06, plan 02-12 acceptance; user decision) |
+| MERGE-01 | Phase 2 | Complete (2026-11-06, plan 02-12 acceptance; user decision) |
 | GBA-01 | Phase 3 | Pending |
 | ATLAS-01 | Phase 3 | Pending |
 | EXTR-01 | Phase 4 | Pending |
@@ -115,8 +116,8 @@ None. All 27 pending requirements are mapped to phases. The remaining open items
 - Mapped to phases: 27
 - Unmapped: 0
 
-**Open decision (not a coverage gap):** LOOP-02, LOOP-03 and LOOP-04 are alternatives or complements. The user picks which are built in `/gsd-discuss-phase 2`; the ones not chosen move to Out of Scope with the reason, and LOOP-01 stays the acceptance for whatever is built.
+**Decided 2026-10-27** (`/gsd-discuss-phase 2`, D-01, D-02): both mechanisms are built, the drift-consistency check (LOOP-04) and verify-before-publish (LOOP-03). LOOP-04 replaces LOOP-02, which moves to Out of Scope; LOOP-01 stays the acceptance for what is built. LOOP-02 counts as mapped to Phase 2 only as a dropped entry: it is not a coverage gap.
 
 ---
 *Requirements defined: 2026-10-12*
-*Last updated: 2026-10-12: ownership audit inserted as Phase 1 (OWN-01..07), later phases renumbered*
+*Last updated: 2026-10-28: Phase 2 mechanism decided (D-01, D-02): LOOP-02 moved to Out of Scope, LOOP-03 and LOOP-04 chosen*

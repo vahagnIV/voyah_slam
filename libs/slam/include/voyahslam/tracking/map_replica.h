@@ -213,6 +213,8 @@ void MapReplica<TFeatureExtractor>::Apply(const events::Event& event) {
         case EventType::LoopDetected:
         case EventType::InitializationMeasurement:
         case EventType::GlobalBAFinished:
+        case EventType::LoopRejected:
+        case EventType::LoopCandidates:
             break;
     }
 }

@@ -20,7 +20,9 @@ using detail::FixesScale;
 using detail::IsValid;
 using detail::PointMatches;
 using detail::PointsOf;
+using detail::TimestampOf;
 using detail::ToSim3;
+using detail::WindowOf;
 using features::LeftOf;
 
 template <typename TFeatureExtractor>
@@ -52,15 +54,6 @@ std::vector<geometry::TPoint3DF> PositionsOf(const TReplica<TFeatureExtractor>& 
         }
     }
     return positions;
-}
-
-// `frame` followed by its top `count` covisible Frames.
-std::vector<map::FrameId> WindowOf(const map::CovisibilityIndex& covisibility, map::FrameId frame, size_t count) {
-    std::vector<map::FrameId> window{frame};
-    for (const auto& [neighbour, shared] : covisibility.Covisible(frame, count)) {
-        window.push_back(neighbour);
-    }
-    return window;
 }
 
 // The alive points observed by `frames`, once each, in order.
@@ -149,6 +142,45 @@ bool Disagrees(const NormalAgreement& agreement, const TReplica<TFeatureExtracto
 
 size_t Count(const PointMatches& matches) {
     return static_cast<size_t>(std::count_if(matches.begin(), matches.end(), [](const auto& m) { return m.has_value(); }));
+}
+
+// The pieces of a diagnosis record (D-17).
+void SetNormals(events::LoopCandidateRecord& out_record, const NormalAgreement& normals) {
+    out_record.normal_pairs = static_cast<uint32_t>(normals.pairs);
+    out_record.normal_disagreement = normals.disagreement;
+}
+
+// A confirmation's record: its candidate's identity and counts, none of the
+// candidate's normal or drift measurements.
+events::LoopCandidateRecord ConfirmationOf(const events::LoopCandidateRecord& candidate, map::FrameId frame) {
+    events::LoopCandidateRecord confirmation = candidate;
+    confirmation.site = events::LoopCandidateSite::CovisibleConfirmation;
+    confirmation.confirming_frame = frame;
+    confirmation.rejected_by = events::LoopGate::None;
+    confirmation.normal_pairs = 0;
+    confirmation.normal_disagreement = 0.0;
+    confirmation.has_drift = false;
+    confirmation.rotation_rad = 0.0;
+    confirmation.translation = 0.0;
+    confirmation.log_scale = 0.0;
+    confirmation.map_distance = 0.0;
+    confirmation.claimed_distance = 0.0;
+    confirmation.path_length = 0.0;
+    confirmation.median_spacing = 0.0;
+    confirmation.path_frames = 0;
+    return confirmation;
+}
+
+void SetDrift(events::LoopCandidateRecord& out_record, const DriftResidual& drift) {
+    out_record.has_drift = true;
+    out_record.rotation_rad = drift.rotation_rad;
+    out_record.translation = drift.translation;
+    out_record.log_scale = drift.log_scale;
+    out_record.map_distance = drift.map_distance;
+    out_record.claimed_distance = drift.claimed_distance;
+    out_record.path_length = drift.path.length;
+    out_record.median_spacing = drift.path.median_spacing;
+    out_record.path_frames = static_cast<uint32_t>(drift.path.num_frames);
 }
 
 // One query feature matched to a match-side point, as OptimizeSim3 takes it:
@@ -333,6 +365,7 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
     const map::CovisibilityIndex& covisibility = replica.covisibility();
     const TMonocular<TFeatureExtractor>& query_left = LeftOf<TFeatureExtractor>(query->measurement());
     const bool fix_scale = FixesScale(*query);
+    const DriftBounds& drift_bounds = fix_scale ? options.binocular_drift : options.monocular_drift;
     const PointMatches query_points = PointsOf(replica, *query);
     std::set<map::FrameId> connected;
     for (const auto& [frame, shared] : covisibility.Covisible(query_frame, std::numeric_limits<size_t>::max())) {
@@ -347,11 +380,25 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
             continue;
         }
         const TReplica<TFeatureExtractor>& match_replica = *match_side;
+        const bool is_loop = replica.map_id() == match_replica.map_id();
+        // The candidate's record, filled as its gates are met.
+        events::LoopCandidateRecord record;
+        record.match_map_id = match_map;
+        record.match_frame = candidate;
+        record.match_timestamp = TimestampOf(*match_replica.keyframe(candidate));
+        record.confirming_frame = query_frame;
+        record.kind = is_loop ? events::LoopKind::Loop : events::LoopKind::Merge;
+        record.site = events::LoopCandidateSite::Candidate;
+        const auto emit = [&](events::LoopGate gate) {
+            record.rejected_by = gate;
+            result.stats.records.push_back(record);
+        };
         // 1. The window, unless it touches the query's neighbourhood
         // (bAbortByNearKF); then SearchByBoW against each of its Frames.
         const std::vector<map::FrameId> window =
             WindowOf(match_replica.covisibility(), candidate, options.num_covisibles);
         if (std::any_of(window.begin(), window.end(), [&](map::FrameId f) { return connected.contains(f); })) {
+            emit(events::LoopGate::NearQuery);
             continue;
         }
         PointMatches bow_matches(query_points.size());
@@ -373,7 +420,9 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
             }
         }
         result.stats.bow_matches = std::max(result.stats.bow_matches, num_bow_matches);
+        record.bow_matches = static_cast<uint32_t>(num_bow_matches);
         if (num_bow_matches < options.min_bow_matches) {
+            emit(events::LoopGate::BowMatches);
             continue;
         }
 
@@ -410,7 +459,9 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
         const geometry::Sim3RansacResult ransac = geometry::SolveSim3Ransac(
             query_left.camera(), match_left.camera(), X1, pixels1, sigmas1, X2, pixels2, sigmas2, ransac_options);
         result.stats.ransac_inliers = std::max(result.stats.ransac_inliers, ransac.num_inliers);
+        record.ransac_inliers = static_cast<uint32_t>(ransac.num_inliers);
         if (!ransac.success || !IsValid(ransac.S_12)) {
+            emit(events::LoopGate::Ransac);
             continue;
         }
 
@@ -422,14 +473,18 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
                     options.coarse_projection_radius, options.coarse_projection_max_distance, options);
         const size_t num_coarse = Count(coarse);
         result.stats.coarse_projection_matches = std::max(result.stats.coarse_projection_matches, num_coarse);
+        record.coarse_projection = static_cast<uint32_t>(num_coarse);
         if (num_coarse < options.min_coarse_projection) {
+            emit(events::LoopGate::CoarseProjection);
             continue;
         }
         const std::optional<optimization::Sim3OptimizationResult> optimized =
             Optimize(replica, *query, match_replica, match, coarse, ransac.S_12, options);
         const size_t num_optimized = optimized ? optimized->num_inliers : 0;
         result.stats.optimized_inliers = std::max(result.stats.optimized_inliers, num_optimized);
+        record.optimized_inliers = static_cast<uint32_t>(num_optimized);
         if (num_optimized < options.min_optimized) {
+            emit(events::LoopGate::Optimized);
             continue;
         }
 
@@ -439,15 +494,33 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
                                        options.projection_max_distance, options);
         const size_t num_matches = Count(matches);
         result.stats.projection_matches = std::max(result.stats.projection_matches, num_matches);
+        record.projection_matches = static_cast<uint32_t>(num_matches);
+        record.sim3_scale = optimized->S_12.scale;
         if (num_matches < options.min_projection) {
+            emit(events::LoopGate::Projection);
             continue;
         }
-        // The normal gate (not in ORB-SLAM3).
+        // The drift gate (not in ORB-SLAM3; loops only: two maps share no
+        // world to drift in), then the normal gate.
+        std::optional<DriftResidual> drift;
+        if (is_loop) {
+            drift = MeasureDrift(optimized->S_12, query->T_cw, match.T_cw,
+                                 MeasurePath(replica, candidate, query_frame));
+            SetDrift(record, *drift);
+            if (ExceedsDrift(*drift, drift_bounds)) {
+                result.stats.drift_rejections.push_back({query_frame, candidate, *drift});
+                emit(events::LoopGate::Drift);
+                continue;
+            }
+        }
         const NormalAgreement normals = CompareNormals(replica, query_points, match_replica, matches);
+        SetNormals(record, normals);
         if (Disagrees(normals, replica, match_replica, options)) {
             result.stats.normal_rejections.push_back({query_frame, candidate, normals});
+            emit(events::LoopGate::Normals);
             continue;
         }
+        emit(events::LoopGate::None);
 
         // 5. Confirmations by the query's covisible Frames
         // (DetectCommonRegionsFromLastKF).
@@ -465,21 +538,44 @@ CommonRegionResult VerifyCandidates(const TReplica<TFeatureExtractor>& replica, 
             const PointMatches confirming =
                 Project(match_replica, *neighbour, S_neighbour_world, window_points, options.confirmation_radius,
                         options.confirmation_max_distance, options);
+            events::LoopCandidateRecord confirmation = ConfirmationOf(record, frame);
+            confirmation.projection_matches = static_cast<uint32_t>(Count(confirming));
             if (Count(confirming) < options.confirmation_projection) {
+                confirmation.rejected_by = events::LoopGate::Projection;
+                result.stats.records.push_back(confirmation);
                 continue;
+            }
+            if (is_loop) {
+                // The neighbour's own pair of Frames: its Sim3 against the
+                // candidate, over the path from the candidate to it.
+                const geometry::Sim3 S_neighbour_match =
+                    geometry::Compose(S_neighbour_world, ToSim3(match.T_cw.Inverse()));
+                const DriftResidual neighbour_drift = MeasureDrift(S_neighbour_match, neighbour->T_cw, match.T_cw,
+                                                                   MeasurePath(replica, candidate, frame));
+                SetDrift(confirmation, neighbour_drift);
+                if (ExceedsDrift(neighbour_drift, drift_bounds)) {
+                    result.stats.drift_rejections.push_back({frame, candidate, neighbour_drift});
+                    confirmation.rejected_by = events::LoopGate::Drift;
+                    result.stats.records.push_back(confirmation);
+                    continue;
+                }
             }
             const NormalAgreement confirming_normals =
                 CompareNormals(replica, PointsOf(replica, *neighbour), match_replica, confirming);
+            SetNormals(confirmation, confirming_normals);
             if (Disagrees(confirming_normals, replica, match_replica, options)) {
                 result.stats.normal_rejections.push_back({frame, candidate, confirming_normals});
+                confirmation.rejected_by = events::LoopGate::Normals;
+                result.stats.records.push_back(confirmation);
                 continue;
             }
+            result.stats.records.push_back(confirmation);
             ++num_coincidences;
         }
 
         if (!result.region || num_matches > result.region->num_matches) {
             result.region = CommonRegion{candidate,   match_map,        optimized->S_12, S_query_world,
-                                         std::move(matches), num_matches, num_coincidences, normals};
+                                         std::move(matches), num_matches, num_coincidences, normals, drift};
         }
     }
     return result;
@@ -531,6 +627,20 @@ std::optional<CommonRegion> RefineCommonRegion(const tracking::MapReplica<TFeatu
     if (query == nullptr || match == nullptr || !IsValid(S_query_world)) {
         return std::nullopt;
     }
+    // The refinement's record: no candidate gate is met, so those counts stay 0.
+    events::LoopCandidateRecord record;
+    record.match_map_id = match_replica.map_id();
+    record.match_frame = match_frame;
+    record.match_timestamp = TimestampOf(*match);
+    record.confirming_frame = query_frame;
+    record.kind = replica.map_id() == match_replica.map_id() ? events::LoopKind::Loop : events::LoopKind::Merge;
+    record.site = events::LoopCandidateSite::Refinement;
+    const auto emit = [&](events::LoopGate gate) {
+        if (out_stats != nullptr) {
+            record.rejected_by = gate;
+            out_stats->records.push_back(record);
+        }
+    };
     // FindMatchesByProjection: the match Frame's window.
     const std::vector<map::MapPointId> region_points =
         PointsSeenBy(match_replica, WindowOf(match_replica.covisibility(), match_frame, options.num_covisibles));
@@ -540,32 +650,117 @@ std::optional<CommonRegion> RefineCommonRegion(const tracking::MapReplica<TFeatu
     };
 
     const PointMatches matches = project(S_query_world);
+    record.projection_matches = static_cast<uint32_t>(Count(matches));
     if (Count(matches) < options.confirmation_projection) {
+        emit(events::LoopGate::Projection);
         return std::nullopt;
     }
     const geometry::Sim3 S_query_match = geometry::Compose(S_query_world, ToSim3(match->T_cw.Inverse()));
     const std::optional<optimization::Sim3OptimizationResult> optimized =
         Optimize(replica, *query, match_replica, *match, matches, S_query_match, options);
+    record.optimized_inliers = optimized ? static_cast<uint32_t>(optimized->num_inliers) : 0;
     if (!optimized || optimized->num_inliers <= options.refine_min_optimized) {
+        emit(events::LoopGate::Optimized);
         return std::nullopt;
     }
+    record.sim3_scale = optimized->S_12.scale;
     const geometry::Sim3 refined = geometry::Compose(optimized->S_12, ToSim3(match->T_cw));
     PointMatches refined_matches = project(refined);
     const size_t num_matches = Count(refined_matches);
+    record.projection_matches = static_cast<uint32_t>(num_matches);
     if (num_matches < options.refine_min_projection) {
+        emit(events::LoopGate::Projection);
         return std::nullopt;
     }
-    // The normal gate (not in ORB-SLAM3).
+    // The drift gate (loops only), then the normal gate (neither is in
+    // ORB-SLAM3).
+    std::optional<DriftResidual> drift;
+    if (replica.map_id() == match_replica.map_id()) {
+        drift = MeasureDrift(optimized->S_12, query->T_cw, match->T_cw, MeasurePath(replica, match_frame, query_frame));
+        SetDrift(record, *drift);
+        if (ExceedsDrift(*drift, FixesScale(*query) ? options.binocular_drift : options.monocular_drift)) {
+            if (out_stats != nullptr) {
+                out_stats->drift_rejections.push_back({query_frame, match_frame, *drift});
+            }
+            emit(events::LoopGate::Drift);
+            return std::nullopt;
+        }
+    }
     const NormalAgreement normals =
         CompareNormals(replica, PointsOf(replica, *query), match_replica, refined_matches);
+    SetNormals(record, normals);
     if (Disagrees(normals, replica, match_replica, options)) {
         if (out_stats != nullptr) {
             out_stats->normal_rejections.push_back({query_frame, match_frame, normals});
         }
+        emit(events::LoopGate::Normals);
         return std::nullopt;
     }
+    emit(events::LoopGate::None);
     return CommonRegion{match_frame, match_replica.map_id(), optimized->S_12, refined, std::move(refined_matches),
-                        num_matches, 0,                      normals};
+                        num_matches, 0,                      normals,         drift};
+}
+
+template <typename TFeatureExtractor>
+PathMeasure MeasurePath(const tracking::MapReplica<TFeatureExtractor>& replica, map::FrameId from, map::FrameId to) {
+    const uint32_t first = std::min(from.value, to.value);
+    const uint32_t last = std::max(from.value, to.value);
+    PathMeasure path;
+    std::vector<double> spacings;
+    std::optional<geometry::TVector3DF> previous;
+    // 64-bit counter: `last` may be UINT32_MAX.
+    for (uint64_t value = first; value <= last; ++value) {
+        const TKeyFrame<TFeatureExtractor>* keyframe = replica.keyframe(map::FrameId{static_cast<uint32_t>(value)});
+        if (keyframe == nullptr) {
+            continue;
+        }
+        ++path.num_frames;
+        const geometry::TVector3DF centre = keyframe->T_cw.Inverse().translation();
+        if (previous) {
+            spacings.push_back((centre - *previous).norm());
+            path.length += spacings.back();
+        }
+        previous = centre;
+    }
+    if (!spacings.empty()) {
+        std::sort(spacings.begin(), spacings.end());
+        const size_t middle = spacings.size() / 2;
+        path.median_spacing =
+            spacings.size() % 2 == 1 ? spacings[middle] : 0.5 * (spacings[middle - 1] + spacings[middle]);
+    }
+    return path;
+}
+
+DriftResidual MeasureDrift(const geometry::Sim3& S_query_match, const geometry::RigidTransformation& T_cw_query,
+                           const geometry::RigidTransformation& T_cw_match, const PathMeasure& path) {
+    // M maps the match camera to the query camera in the map; E is what the
+    // Sim3 adds to it.
+    const geometry::RigidTransformation M = T_cw_query * T_cw_match.Inverse();
+    const geometry::Sim3 E = geometry::Compose(geometry::Inverse(ToSim3(M)), S_query_match);
+    DriftResidual residual;
+    // Rounding can put the argument just outside [-1, 1]; a NaN trace stays
+    // NaN through clamp and acos, and ExceedsDrift rejects it.
+    residual.rotation_rad = std::acos(std::clamp(0.5 * (E.R.trace() - 1.0), -1.0, 1.0));
+    residual.translation = E.t.norm();
+    residual.log_scale = std::abs(std::log(E.scale));
+    residual.map_distance = M.translation().norm();
+    residual.claimed_distance = S_query_match.t.norm() / S_query_match.scale;
+    residual.path = path;
+    return residual;
+}
+
+bool ExceedsDrift(const DriftResidual& residual, const DriftBounds& bounds) {
+    if (!std::isfinite(residual.rotation_rad) || !std::isfinite(residual.translation) ||
+        !std::isfinite(residual.log_scale)) {
+        return true;
+    }
+    // An infinite rate over no path adds nothing (inf x 0 would be NaN).
+    const auto bound = [&](double floor, double rate) {
+        return residual.path.length > 0.0 ? floor + rate * residual.path.length : floor;
+    };
+    return residual.rotation_rad > bound(bounds.rotation_floor_rad, bounds.rotation_rate_rad) ||
+           residual.translation > bound(bounds.translation_floor, bounds.translation_rate) ||
+           residual.log_scale > bound(bounds.scale_floor, bounds.scale_rate);
 }
 
 #define INSTANTIATE_COMMON_REGION(FE)                                                                          \
@@ -579,7 +774,8 @@ std::optional<CommonRegion> RefineCommonRegion(const tracking::MapReplica<TFeatu
     template std::optional<CommonRegion> RefineCommonRegion<FE>(const tracking::MapReplica<FE>&, map::FrameId,    \
                                                                 const tracking::MapReplica<FE>&, map::FrameId,    \
                                                                 const geometry::Sim3&, const LoopCloserOptions&, \
-                                                                CommonRegionStats*);
+                                                                CommonRegionStats*);                              \
+    template PathMeasure MeasurePath<FE>(const tracking::MapReplica<FE>&, map::FrameId, map::FrameId);
 
 INSTANTIATE_COMMON_REGION(features::OrbFeatureExtractor)
 

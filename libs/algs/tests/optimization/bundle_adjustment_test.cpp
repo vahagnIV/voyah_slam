@@ -180,6 +180,121 @@ TEST(BundleAdjustTest, FlagsOutliersAndStaysAccurate) {
     EXPECT_LT(direction_error, 2.0 * degree);
 }
 
+/// The squared normalized reprojection error of an observation, over sigma^2 (identity K).
+double HandChi2(const BaProblem& problem, const BaObservation& observation) {
+    const TPoint3DF xc = problem.keyframe_poses[observation.keyframe].Transform(
+        TPoint3DF(problem.points.col(static_cast<Eigen::Index>(observation.point))));
+    const TPoint2DF error(xc.x() / xc.z() - observation.measurement.x(),
+                          xc.y() / xc.z() - observation.measurement.y());
+    return error.squaredNorm() / (observation.sigma * observation.sigma);
+}
+
+// Plan 02-03 relies on this: the Mapper's verification runs BundleAdjust with no
+// iteration at all and reads each observation's chi2 and inlier flag of the input.
+TEST(BundleAdjustTest, EvaluateOnlyReportsInputChi2) {
+    BundleAdjustmentOptions options;
+    options.robust_iterations = 0;
+    options.iterations = 0;
+
+    // A noise-free scene, both keyframes fixed, one observation moved 10 px.
+    const test::TwoViewScene scene =
+        test::MakeGeneralScene(20, 0.0, 0.0, 21, test::DefaultTransform());
+    BaProblem exact;
+    exact.keyframe_poses = {RigidTransformation::Identity(), scene.T_21};
+    exact.keyframe_fixed = {true, true};
+    exact.keyframe_cameras = {kNormalizedCamera, kNormalizedCamera};
+    exact.points = scene.points;
+    const double sigma = test::NormalizedSigma(1.0);
+    for (Eigen::Index i = 0; i < scene.points.cols(); ++i) {
+        const auto point = static_cast<size_t>(i);
+        exact.observations.push_back({0, point, scene.correspondences.x1.col(i), sigma});
+        exact.observations.push_back({1, point, scene.correspondences.x2.col(i), sigma});
+    }
+    const size_t moved = 7;
+    exact.observations[moved].measurement.x() += test::NormalizedSigma(10.0);
+
+    const BaResult result = BundleAdjust(exact, options);
+    ASSERT_TRUE(result.success);
+    EXPECT_EQ(result.iterations, 0);
+    ASSERT_EQ(result.inlier.size(), exact.observations.size());
+    for (size_t k = 0; k < exact.keyframe_poses.size(); ++k) {
+        EXPECT_EQ(result.keyframe_poses[k].rotation(), exact.keyframe_poses[k].rotation());
+        EXPECT_EQ(result.keyframe_poses[k].translation(), exact.keyframe_poses[k].translation());
+    }
+    EXPECT_EQ(result.points, exact.points);
+    for (size_t o = 0; o < exact.observations.size(); ++o) {
+        EXPECT_EQ(result.inlier[o], o != moved) << "observation " << o;
+    }
+    EXPECT_NEAR(result.chi2[moved], 100.0, 1e-6);
+
+    // The perturbed problem (keyframe 1 free, points off): every chi2 is the hand-computed
+    // one of the input, and poses and points stay.
+    BaProblem perturbed = MakePerturbedProblem(scene, 22);
+    perturbed.observations[moved].measurement.x() += test::NormalizedSigma(10.0);
+    const BaResult evaluated = BundleAdjust(perturbed, options);
+    ASSERT_TRUE(evaluated.success);
+    ASSERT_EQ(evaluated.chi2.size(), perturbed.observations.size());
+    EXPECT_EQ(evaluated.points, perturbed.points);
+    EXPECT_EQ(evaluated.keyframe_poses[0].rotation(), perturbed.keyframe_poses[0].rotation());
+    EXPECT_EQ(evaluated.keyframe_poses[0].translation(), perturbed.keyframe_poses[0].translation());
+    EXPECT_LT((evaluated.keyframe_poses[1].rotation() - perturbed.keyframe_poses[1].rotation()).norm(), 1e-12);
+    EXPECT_LT((evaluated.keyframe_poses[1].translation() - perturbed.keyframe_poses[1].translation()).norm(),
+              1e-12);
+    size_t num_outliers = 0;
+    for (size_t o = 0; o < perturbed.observations.size(); ++o) {
+        const double expected = HandChi2(perturbed, perturbed.observations[o]);
+        EXPECT_NEAR(evaluated.chi2[o], expected, 1e-9 * std::max(1.0, expected)) << "observation " << o;
+        EXPECT_EQ(evaluated.inlier[o], evaluated.chi2[o] <= options.huber_chi2) << "observation " << o;
+        num_outliers += evaluated.inlier[o] ? 0 : 1;
+    }
+    EXPECT_GE(num_outliers, 1u);
+}
+
+// Plan 02-10 (g2o `_sizePoses > 0` crash): every observation of the free keyframe is a wrong
+// pair (random points far from where the pose can explain them, with a tight sigma so that no chance fit survives), so the robust stage deactivates all of its
+// edges and the plain stage would keep only the edges of the fixed keyframe: no free pose block,
+// where g2o asserts in a Debug build. BundleAdjust reports failure instead.
+TEST(BundleAdjustTest, AllPairsWrongOfTheFreeKeyframeFailsInsteadOfAborting) {
+    const test::TwoViewScene scene =
+        test::MakeGeneralScene(200, 0.0, 0.0, 1, test::DefaultTransform());
+    BaProblem problem = MakePerturbedStart(scene, 11);
+    problem.keyframe_cameras = {kNormalizedCamera, kNormalizedCamera};
+    const double sigma = test::NormalizedSigma(0.01);
+    const Eigen::Index num_points = scene.points.cols();
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<double> wrong(-3.0, 3.0);
+    for (Eigen::Index i = 0; i < num_points; ++i) {
+        const auto point = static_cast<size_t>(i);
+        problem.observations.push_back({0, point, scene.correspondences.x1.col(i), sigma});
+        problem.observations.push_back(
+            {1, point, TPoint2DF(wrong(rng), wrong(rng)), sigma});
+    }
+
+    BundleAdjustmentOptions options;
+    options.robust_iterations = 10;
+    options.iterations = 10;
+    const BaResult result = BundleAdjust(problem, options);
+    EXPECT_FALSE(result.success);
+}
+
+// Every edge of the problem touches only fixed keyframes: nothing to optimize, so an
+// optimizing run fails (it used to abort in g2o); evaluating only still works.
+TEST(BundleAdjustTest, AllKeyframesFixedFailsWhenOptimizing) {
+    const test::TwoViewScene scene =
+        test::MakeGeneralScene(20, 0.0, 0.0, 21, test::DefaultTransform());
+    BaProblem problem = MakePerturbedProblem(scene, 22);
+    problem.keyframe_fixed = {true, true};
+
+    BundleAdjustmentOptions optimizing;
+    optimizing.iterations = 5;
+    EXPECT_FALSE(BundleAdjust(problem, optimizing).success);
+
+    BundleAdjustmentOptions evaluating;
+    evaluating.robust_iterations = 0;
+    evaluating.iterations = 0;
+    EXPECT_TRUE(BundleAdjust(problem, evaluating).success);
+}
+
 TEST(BundleAdjustTest, RejectsInvalidInput) {
     EXPECT_FALSE(BundleAdjust(BaProblem{}, BundleAdjustmentOptions{}).success);
 

@@ -62,10 +62,28 @@ struct PublishedFrame {
     std::optional<map::FrameId> parent;
 };
 
-// One published MapTransaction.
+// One published LoopRejected: every field of the event.
+struct Rejection {
+    map::MapId query_map_id{0};
+    map::MapId match_map_id{0};
+    map::FrameId query_frame{};
+    map::FrameId match_frame{};
+    double query_timestamp = 0.0;
+    double match_timestamp = 0.0;
+    events::LoopKind kind = events::LoopKind::Loop;
+    events::LoopRejectionReason reason = events::LoopRejectionReason::OutlierShare;
+    double outlier_share = 0.0;
+    double outlier_share_before = 0.0;
+    double max_outlier_share = 0.0;
+    uint32_t num_observations = 0;
+    bool evaluated = false;
+};
+
+// One published MapTransaction (or, if `rejection` is set, LoopRejected).
 struct Published {
     events::EventType type;
     map::MapId map_id;
+    std::optional<Rejection> rejection;
     bool new_map = false;
     std::optional<map::FrameId> start_frame;
     std::vector<PublishedFrame> frames;
@@ -155,6 +173,16 @@ protected:
                 EXPECT_TRUE(atlas_.map(id)->CheckConsistency()) << "map " << id.value;
             }
             Published p{event->type, event->map_id};
+            if (event->type == events::EventType::LoopRejected) {
+                const auto& rejected = static_cast<const events::LoopRejected&>(*event);
+                p.rejection = Rejection{rejected.query_map_id,       rejected.match_map_id,
+                                        rejected.query_frame,        rejected.match_frame,
+                                        rejected.query_timestamp,    rejected.match_timestamp,
+                                        rejected.kind,               rejected.reason,
+                                        rejected.outlier_share,      rejected.outlier_share_before,
+                                        rejected.max_outlier_share,  rejected.num_observations,
+                                        rejected.evaluated};
+            }
             if (event->type == events::EventType::MapTransaction) {
                 const auto* transaction = static_cast<const TTransaction*>(event.get());
                 p.new_map = transaction->new_map;
@@ -3514,6 +3542,125 @@ protected:
         : MapperLoopTest(SceneOptions(/*cull_frames=*/true)) {}
 };
 
+// Verify before publish (LOOP-03, D-06, D-08): the correction is built on a
+// copy of the map; a bar of 0 drops it as soon as one observation of the
+// verified windows is an outlier.
+class MapperLoopRejectTest : public MapperLoopTest {
+protected:
+    explicit MapperLoopRejectTest(double max_outlier_share = 0.0)
+        : MapperLoopTest(RejectOptions(max_outlier_share)) {}
+
+    static MapperOptions RejectOptions(double max_outlier_share) {
+        MapperOptions options = SceneOptions(/*cull_frames=*/false);
+        options.loop.max_outlier_share = max_outlier_share;
+        // DisplacedCorrectionHasHigherOutlierShare publishes the same place pair
+        // several times; the recently-rejected guard would ignore the repeats.
+        options.loop.max_recent_rejections = 0;
+        return options;
+    }
+};
+
+TEST_F(MapperLoopRejectTest, RejectedCorrectionLeavesMapUnchanged) {
+    BuildScene();
+    const map::MapId map{1};
+    const MapperTestAccess::MapDigest digest_before = MapperTestAccess::Digest(mapper_, map);
+    const uint64_t built_before = mapper_.num_transactions_built();
+    const uint32_t epoch_before = replica().map_epoch();
+    const size_t points_before = mapper_.num_map_points();
+    ASSERT_FALSE(digest_before.frames.empty());
+    ASSERT_FALSE(digest_before.points.empty());
+
+    PublishSceneLoop();
+    Drain();
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);  // no MapTransaction: only the rejection
+    const Published& rejected = published[0];
+    EXPECT_EQ(rejected.type, events::EventType::LoopRejected);
+    EXPECT_EQ(rejected.map_id, map);
+    ASSERT_TRUE(rejected.rejection.has_value());
+    const Rejection& r = *rejected.rejection;
+    EXPECT_EQ(r.kind, events::LoopKind::Loop);
+    EXPECT_EQ(r.reason, events::LoopRejectionReason::OutlierShare);
+    EXPECT_EQ(r.query_map_id, map);
+    EXPECT_EQ(r.match_map_id, map);
+    EXPECT_EQ(r.query_frame, Query().id);
+    EXPECT_EQ(r.match_frame, Match().id);
+    EXPECT_DOUBLE_EQ(r.query_timestamp, 0.05 * static_cast<double>(frames_.size() - 1));
+    EXPECT_DOUBLE_EQ(r.match_timestamp, 0.05 * static_cast<double>(kLoopMatch));
+    EXPECT_TRUE(std::isfinite(r.outlier_share));
+    EXPECT_GT(r.outlier_share, 0.0);
+    EXPECT_TRUE(std::isfinite(r.outlier_share_before));
+    EXPECT_DOUBLE_EQ(r.max_outlier_share, 0.0);
+    EXPECT_GT(r.num_observations, 0u);
+    EXPECT_TRUE(r.evaluated);
+    RecordProperty("share_after_before",
+                   std::to_string(r.outlier_share) + " (before " + std::to_string(r.outlier_share_before) + ") of " +
+                       std::to_string(r.num_observations));
+
+    // The live map is bit-for-bit what it was, nothing was published to the replica.
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map) == digest_before);
+    EXPECT_EQ(mapper_.num_transactions_built(), built_before);
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 1u);
+    EXPECT_EQ(mapper_.num_map_points(), points_before);
+    EXPECT_EQ(replica().map_epoch(), epoch_before);
+    ExpectReplicaConsistent();
+
+    // The map still works at epoch 0: a later Frame carries it.
+    std::vector<Eigen::Index> scene_of_feature;
+    auto event = std::make_shared<TFrameTracked>();
+    event->map_id = map;
+    event->timestamp = 10.0;
+    event->pose = replica().keyframe(Query().id)->T_cw;
+    event->measurement = test::Share(View(Query().T_true, 10.0, scene_of_feature));
+    event->reference_frame_id = Query().id;
+    event->num_inliers = 20;
+    event->map_epoch = 0;
+    tracker_.Notify(std::move(event));
+    Drain();
+    const std::vector<Published> created = TakeCaptured();
+    ASSERT_EQ(created.size(), 2u);
+    EXPECT_EQ(created[0].map_epoch, 0u);
+    EXPECT_EQ(created[1].map_epoch, 0u);
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 1u);
+}
+
+TEST_F(MapperLoopRejectTest, DisplacedCorrectionHasHigherOutlierShare) {
+    BuildScene();
+    const map::MapId map{1};
+    const MapperTestAccess::MapDigest digest_before = MapperTestAccess::Digest(mapper_, map);
+    // The outlier share of the attempt of the scene loop with similarity `S`
+    // (the bar of 0 drops it, so the map is the same for the next attempt).
+    const auto share_of = [&](const geometry::Sim3& S) {
+        PublishLoop(Query().id, Match().id, S, MatchedPoints());
+        Drain();
+        const std::vector<Published> published = TakeCaptured();
+        EXPECT_EQ(published.size(), 1u);
+        if (published.size() != 1 || !published[0].rejection) return std::numeric_limits<double>::quiet_NaN();
+        EXPECT_TRUE(published[0].rejection->evaluated);
+        return published[0].rejection->outlier_share;
+    };
+    const double true_share = share_of(TrueS());
+    ASSERT_TRUE(std::isfinite(true_share));
+    // Displaced d metres along the query camera's x axis, the same pairs; the
+    // smallest d of the list that separates the shares.
+    double bad_share = std::numeric_limits<double>::quiet_NaN();
+    double displacement = 0.0;
+    for (const double d : {3.0, 10.0}) {
+        displacement = d;
+        bad_share = share_of(geometry::Compose(geometry::Sim3{1.0, geometry::TMatrix33F::Identity(),
+                                                              geometry::TVector3DF(d, 0.0, 0.0)},
+                                               TrueS()));
+        ASSERT_TRUE(std::isfinite(bad_share));
+        if (bad_share >= 2.0 * true_share) break;
+    }
+    RecordProperty("true_share", std::to_string(true_share));
+    RecordProperty("displaced_share", std::to_string(bad_share));
+    RecordProperty("displacement_m", std::to_string(displacement));
+    EXPECT_GE(bad_share, 2.0 * true_share);
+    // Every attempt was dropped: the map never changed.
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map) == digest_before);
+}
+
 TEST_F(MapperLoopTest, CorrectsWindowPointsAndGraph) {
     BuildScene();
     ASSERT_EQ(frames_.size(), 3 * kLoopSideFrames);
@@ -5000,5 +5147,371 @@ TEST_F(MapperMergeTest, ChainedMergesThreeMaps) {
     EXPECT_EQ(TakeCaptured().size(), 2u);
     EXPECT_EQ(mapper_.num_keyframes(), all.size() + 1);
 }
+
+// Verify before publish for merges (MERGE-01, D-09): the merge runs on copies
+// of both maps. The helpers compare everything a merge that must not happen may
+// not change.
+class MapperMergeVerifyTest : public MapperMergeTest {
+protected:
+    explicit MapperMergeVerifyTest(MapperOptions options) : MapperMergeTest(std::move(options)) {}
+
+    static MapperOptions VerifyOptions(double max_outlier_share, size_t min_observations = 0, bool dry_run = false) {
+        MapperOptions options = SceneOptions(/*cull_frames=*/false);
+        options.loop.max_outlier_share = max_outlier_share;
+        options.loop.min_verification_observations = min_observations;
+        options.loop.dry_run = dry_run;
+        return options;
+    }
+
+    // Both maps, the active map and the counters of a merge that must not
+    // happen, compared before and after.
+    struct MergeState {
+        MapperTestAccess::MapDigest map_one;
+        MapperTestAccess::MapDigest map_two;
+        std::vector<map::MapId> map_ids;
+        std::optional<map::MapId> active;
+        map::MapId current{0};
+        size_t merges = 0;
+        size_t keyframes = 0;
+        size_t points = 0;
+        uint64_t built = 0;
+    };
+    [[nodiscard]] MergeState StateOfMaps() const {
+        MergeState state;
+        state.map_one = MapperTestAccess::Digest(mapper_, map::MapId{1});
+        state.map_two = MapperTestAccess::Digest(mapper_, map::MapId{2});
+        state.map_ids = MapperTestAccess::MapIds(mapper_);
+        state.active = MapperTestAccess::ActiveMap(mapper_);
+        state.current = mapper_.current_map_id();
+        state.merges = mapper_.num_merges();
+        state.keyframes = mapper_.num_keyframes();
+        state.points = mapper_.num_map_points();
+        state.built = mapper_.num_transactions_built();
+        return state;
+    }
+    void ExpectMergeState(const MergeState& before) const {
+        EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map::MapId{1}) == before.map_one);
+        EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map::MapId{2}) == before.map_two);
+        EXPECT_EQ(MapperTestAccess::MapIds(mapper_), before.map_ids);
+        EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), before.active);
+        EXPECT_EQ(mapper_.current_map_id(), before.current);
+        EXPECT_EQ(mapper_.num_merges(), before.merges);
+        EXPECT_EQ(mapper_.num_keyframes(), before.keyframes);
+        EXPECT_EQ(mapper_.num_map_points(), before.points);
+        EXPECT_EQ(mapper_.num_transactions_built(), before.built);
+        EXPECT_EQ(atlas_.map_ids(), (std::vector<map::MapId>{map::MapId{1}, map::MapId{2}}));
+        EXPECT_EQ(atlas_.active_map(), map::MapId{2});
+    }
+
+    // MergePairs() with every tenth pair's match point exchanged for the next
+    // such pair's: a false merge, as a look-alike place would give.
+    [[nodiscard]] std::vector<std::pair<map::MapPointId, map::MapPointId>> WrongMergePairs() const {
+        auto pairs = MergePairs();
+        std::vector<size_t> wrong;
+        for (size_t i = 0; i < pairs.size(); i += 10) wrong.push_back(i);
+        std::vector<map::MapPointId> match_points;
+        for (const size_t i : wrong) match_points.push_back(pairs[i].second);
+        for (size_t k = 0; k < wrong.size(); ++k) pairs[wrong[k]].second = match_points[(k + 1) % wrong.size()];
+        return pairs;
+    }
+    void PublishFalseMerge() { PublishLoop(Query().id, Match().id, MergeS(), WrongMergePairs(), 2, 1); }
+
+    // The merge (the scene's true one, or the false one), published and
+    // drained: the one LoopRejected it must give (no MapTransaction).
+    [[nodiscard]] Rejection ExpectOneMergeRejection(bool false_merge) {
+        if (false_merge) {
+            PublishFalseMerge();
+        } else {
+            PublishSceneMerge();
+        }
+        Drain();
+        const std::vector<Published> published = TakeCaptured();
+        EXPECT_EQ(published.size(), 1u);
+        if (published.size() != 1 || !published[0].rejection) {
+            ADD_FAILURE() << "no LoopRejected";
+            return {};
+        }
+        EXPECT_EQ(published[0].type, events::EventType::LoopRejected);
+        EXPECT_EQ(published[0].map_id, map::MapId{2});  // the absorbed (query) map
+        const Rejection& r = *published[0].rejection;
+        EXPECT_EQ(r.kind, events::LoopKind::Merge);
+        EXPECT_EQ(r.query_map_id, map::MapId{2});
+        EXPECT_EQ(r.match_map_id, map::MapId{1});
+        EXPECT_EQ(r.query_frame, Query().id);
+        EXPECT_EQ(r.match_frame, Match().id);
+        return r;
+    }
+
+    // A later FrameTracked of map 2 (still active, epoch 0) creates a Frame.
+    void ExpectMapTwoKeepsMapping() {
+        const size_t keyframes = mapper_.num_keyframes();
+        PublishReturnFrameTracked(2, 0, replica().keyframe(frames_.back().id)->observations);
+        Drain();
+        const std::vector<Published> created = TakeCaptured();
+        ASSERT_FALSE(created.empty());
+        for (const Published& transaction : created) {
+            EXPECT_EQ(transaction.map_id, map::MapId{2});
+            EXPECT_EQ(transaction.map_epoch, 0u);
+        }
+        EXPECT_EQ(mapper_.num_keyframes(), keyframes + 1);
+    }
+};
+
+// A bar of 0 drops a merge as soon as one observation of the weld is an
+// outlier. The scene's true merge has none (the weld absorbs the 1 deg / 4 cm
+// error of MergeS(), share 0.0000), so the rejected merge is the false one.
+class MapperMergeRejectTest : public MapperMergeVerifyTest {
+protected:
+    MapperMergeRejectTest() : MapperMergeVerifyTest(VerifyOptions(/*max_outlier_share=*/0.0)) {}
+};
+
+TEST_F(MapperMergeRejectTest, RejectedMergeKeepsBothMaps) {
+    BuildMergeScene();
+    ASSERT_FALSE(HasFatalFailure());
+    const MergeState before = StateOfMaps();
+    ASSERT_FALSE(before.map_one.frames.empty());
+    ASSERT_FALSE(before.map_two.frames.empty());
+    ASSERT_EQ(before.active, map::MapId{2});
+    ASSERT_EQ(before.merges, 0u);
+
+    const Rejection r = ExpectOneMergeRejection(/*false_merge=*/true);
+    ASSERT_FALSE(HasFailure());
+    EXPECT_EQ(r.reason, events::LoopRejectionReason::OutlierShare);
+    EXPECT_TRUE(r.evaluated);
+    EXPECT_TRUE(std::isfinite(r.outlier_share));
+    EXPECT_GT(r.outlier_share, 0.0);
+    EXPECT_TRUE(std::isfinite(r.outlier_share_before));
+    EXPECT_DOUBLE_EQ(r.max_outlier_share, 0.0);
+    EXPECT_GT(r.num_observations, 0u);
+    RecordProperty("weld_share_before",
+                   std::to_string(r.outlier_share) + " (before " + std::to_string(r.outlier_share_before) + ") of " +
+                       std::to_string(r.num_observations));
+
+    ExpectMergeState(before);
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 1u);
+    ExpectReplicaConsistent();
+    ExpectMapTwoKeepsMapping();
+}
+
+
+// D-20 (second half): a loop or merge whose windows hold fewer observations
+// than the minimum cannot be judged and is dropped.
+class MapperLoopFewObservationsTest : public MapperLoopTest {
+protected:
+    MapperLoopFewObservationsTest() : MapperLoopTest(FewOptions()) {}
+    static MapperOptions FewOptions() {
+        MapperOptions options = SceneOptions(/*cull_frames=*/false);
+        options.loop.min_verification_observations = 1000000;
+        return options;
+    }
+};
+
+TEST_F(MapperLoopFewObservationsTest, RejectsTooFewObservations) {
+    BuildScene();
+    const map::MapId map{1};
+    const MapperTestAccess::MapDigest digest_before = MapperTestAccess::Digest(mapper_, map);
+    const uint64_t built_before = mapper_.num_transactions_built();
+    PublishSceneLoop();
+    Drain();
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    ASSERT_TRUE(published[0].rejection.has_value());
+    const Rejection& r = *published[0].rejection;
+    EXPECT_EQ(r.kind, events::LoopKind::Loop);
+    EXPECT_EQ(r.reason, events::LoopRejectionReason::TooFewObservations);
+    EXPECT_TRUE(r.evaluated);
+    EXPECT_GT(r.num_observations, 0u);
+    EXPECT_LT(r.num_observations, 1000000u);
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map) == digest_before);
+    EXPECT_EQ(mapper_.num_transactions_built(), built_before);
+    ExpectReplicaConsistent();
+}
+
+// Plan 02-09 decision g: a rejection for too few observations is not remembered,
+// so the repeat of the same place pair (and of a covisible query) is attempted
+// again, unlike a bar failure (MapperLoopRetryTest).
+TEST_F(MapperLoopFewObservationsTest, TooFewObservationsIsRetried) {
+    BuildScene();
+    const MapperTestAccess::MapDigest digest_before = MapperTestAccess::Digest(mapper_, map::MapId{1});
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        PublishSceneLoop();
+        Drain();
+        const std::vector<Published> published = TakeCaptured();
+        ASSERT_EQ(published.size(), 1u) << "attempt " << attempt;
+        ASSERT_TRUE(published[0].rejection.has_value()) << "attempt " << attempt;
+        EXPECT_EQ(published[0].rejection->reason, events::LoopRejectionReason::TooFewObservations);
+    }
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 2u);
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map::MapId{1}) == digest_before);
+}
+
+class MapperMergeFewObservationsTest : public MapperMergeVerifyTest {
+protected:
+    MapperMergeFewObservationsTest()
+        : MapperMergeVerifyTest(VerifyOptions(/*max_outlier_share=*/1.0, /*min_observations=*/1000000)) {}
+};
+
+TEST_F(MapperMergeFewObservationsTest, RejectsTooFewObservations) {
+    BuildMergeScene();
+    ASSERT_FALSE(HasFatalFailure());
+    const MergeState before = StateOfMaps();
+    const Rejection r = ExpectOneMergeRejection(/*false_merge=*/false);
+    ASSERT_FALSE(HasFailure());
+    EXPECT_EQ(r.reason, events::LoopRejectionReason::TooFewObservations);
+    EXPECT_TRUE(r.evaluated);
+    EXPECT_GT(r.num_observations, 0u);
+    EXPECT_LT(r.num_observations, 1000000u);
+    ExpectMergeState(before);
+    ExpectMapTwoKeepsMapping();
+}
+
+TEST_F(MapperMergeFewObservationsTest, TooFewObservationsIsRetried) {
+    BuildMergeScene();
+    ASSERT_FALSE(HasFatalFailure());
+    const MergeState before = StateOfMaps();
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        const Rejection r = ExpectOneMergeRejection(/*false_merge=*/false);
+        ASSERT_FALSE(HasFailure()) << "attempt " << attempt;
+        EXPECT_EQ(r.reason, events::LoopRejectionReason::TooFewObservations);
+    }
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 2u);
+    ExpectMergeState(before);
+}
+
+// The dry run (RESEARCH Critical Finding 2): the correction is attempted,
+// measured and always discarded.
+class MapperLoopDryRunTest : public MapperLoopTest {
+protected:
+    MapperLoopDryRunTest() : MapperLoopTest(DryOptions()) {}
+    static MapperOptions DryOptions() {
+        MapperOptions options = SceneOptions(/*cull_frames=*/false);
+        options.loop.dry_run = true;
+        return options;
+    }
+};
+
+TEST_F(MapperLoopDryRunTest, DryRunMeasuresAndDiscards) {
+    BuildScene();
+    const map::MapId map{1};
+    const MapperTestAccess::MapDigest digest_before = MapperTestAccess::Digest(mapper_, map);
+    const uint64_t built_before = mapper_.num_transactions_built();
+    PublishSceneLoop();
+    Drain();
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);  // no MapTransaction
+    ASSERT_TRUE(published[0].rejection.has_value());
+    const Rejection& r = *published[0].rejection;
+    EXPECT_EQ(r.kind, events::LoopKind::Loop);
+    EXPECT_EQ(r.reason, events::LoopRejectionReason::DryRun);
+    EXPECT_TRUE(r.evaluated);
+    EXPECT_TRUE(std::isfinite(r.outlier_share));
+    EXPECT_TRUE(std::isfinite(r.outlier_share_before));
+    EXPECT_GT(r.num_observations, 0u);
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map) == digest_before);
+    EXPECT_EQ(mapper_.num_transactions_built(), built_before);
+    ExpectReplicaConsistent();
+
+    // A dry run measures each place pair once: the repeat is ignored.
+    PublishSceneLoop();
+    Drain();
+    EXPECT_TRUE(TakeCaptured().empty());
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map) == digest_before);
+}
+
+class MapperMergeDryRunTest : public MapperMergeVerifyTest {
+protected:
+    MapperMergeDryRunTest()
+        : MapperMergeVerifyTest(VerifyOptions(/*max_outlier_share=*/1.0, /*min_observations=*/0, /*dry_run=*/true)) {}
+};
+
+TEST_F(MapperMergeDryRunTest, DryRunMeasuresAndDiscards) {
+    BuildMergeScene();
+    ASSERT_FALSE(HasFatalFailure());
+    const MergeState before = StateOfMaps();
+    const Rejection r = ExpectOneMergeRejection(/*false_merge=*/false);
+    ASSERT_FALSE(HasFailure());
+    EXPECT_EQ(r.reason, events::LoopRejectionReason::DryRun);
+    EXPECT_TRUE(r.evaluated);
+    EXPECT_TRUE(std::isfinite(r.outlier_share));
+    EXPECT_TRUE(std::isfinite(r.outlier_share_before));
+    EXPECT_GT(r.num_observations, 0u);
+    ExpectMergeState(before);
+    ExpectMapTwoKeepsMapping();
+}
+
+// Pitfall 9: LoopDetected events queued before the LoopCloser saw a rejection
+// are ignored before any copy.
+class MapperLoopRetryTest : public MapperLoopTest {
+protected:
+    explicit MapperLoopRetryTest(size_t max_recent_rejections = 64)
+        : MapperLoopTest(RetryOptions(max_recent_rejections)) {}
+    static MapperOptions RetryOptions(size_t max_recent_rejections) {
+        MapperOptions options = SceneOptions(/*cull_frames=*/false);
+        options.loop.max_outlier_share = 0.0;
+        options.loop.max_recent_rejections = max_recent_rejections;
+        return options;
+    }
+    // The scene's loop from the Frame before the query (covisible with it),
+    // no point pairs.
+    void PublishNeighbourLoop() {
+        PublishLoop(frames_[frames_.size() - 2].id, Match().id, TrueS(), {});
+    }
+};
+
+TEST_F(MapperLoopRetryTest, RecentlyRejectedLoopIsNotRetried) {
+    BuildScene();
+    PublishSceneLoop();
+    Drain();
+    const std::vector<Published> first = TakeCaptured();
+    ASSERT_EQ(first.size(), 1u);
+    ASSERT_TRUE(first[0].rejection.has_value());
+    const MapperTestAccess::MapDigest digest = MapperTestAccess::Digest(mapper_, map::MapId{1});
+    const uint64_t built = mapper_.num_transactions_built();
+
+    // The same place pair again, and the same match from a Frame covisible with
+    // the rejected query: both ignored, no copy, no event.
+    PublishSceneLoop();
+    PublishNeighbourLoop();
+    Drain();
+    EXPECT_TRUE(TakeCaptured().empty());
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 1u);
+    EXPECT_EQ(mapper_.num_transactions_built(), built);
+    EXPECT_TRUE(MapperTestAccess::Digest(mapper_, map::MapId{1}) == digest);
+}
+
+class MapperLoopRetryDisabledTest : public MapperLoopRetryTest {
+protected:
+    MapperLoopRetryDisabledTest() : MapperLoopRetryTest(/*max_recent_rejections=*/0) {}
+};
+
+TEST_F(MapperLoopRetryDisabledTest, GuardOffAttemptsAgain) {
+    BuildScene();
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        PublishSceneLoop();
+        Drain();
+        const std::vector<Published> published = TakeCaptured();
+        ASSERT_EQ(published.size(), 1u) << "attempt " << attempt;
+        EXPECT_TRUE(published[0].rejection.has_value()) << "attempt " << attempt;
+    }
+    EXPECT_EQ(mapper_.num_corrections_rejected(), 2u);
+    // And the neighbour query is attempted too.
+    PublishNeighbourLoop();
+    Drain();
+    EXPECT_EQ(TakeCaptured().size(), 1u);
+}
+
+// The defaults of the loop verification (D-08, D-20; user decisions 2026-10-27,
+// 2026-11-03): ours, measured on corridor1 (docs/loop-closing-diagnosis.md
+// section 7), not ORB-SLAM3.
+TEST(MapperOptionsTest, LoopVerificationDefaults) {
+    const LoopCorrectionOptions loop;
+    EXPECT_DOUBLE_EQ(loop.max_outlier_share, 0.13);
+    EXPECT_EQ(loop.min_verification_observations, 2000u);
+    EXPECT_FALSE(loop.dry_run);
+    EXPECT_EQ(loop.max_recent_rejections, 64u);
+    EXPECT_EQ(MapperOptions{}.loop.max_outlier_share, loop.max_outlier_share);
+    EXPECT_EQ(MapperOptions{}.loop.min_verification_observations, loop.min_verification_observations);
+}
+
 } // namespace
 } // namespace voyahslam::mapping

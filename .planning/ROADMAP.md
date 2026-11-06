@@ -32,7 +32,7 @@ voyahslam is already implemented: tracking, mapping, relocalization, loop closin
 Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: API Ownership and Lifetime Contracts** - Finish the voyah_jni ownership audit: self-owning `shared_ptr<const T>` events (pools removed) and RAII observer subscriptions first, then thread affinity, lifecycle, extractor, logger and image fixes (ROADMAP "API hardening", inserted 2026-10-12) (completed 2026-10-27)
-- [ ] **Phase 2: Loop-Closing False-Positive Rejection** - Reject same-heading look-alike loops and false merges so loop closing and merging stop worsening corridor1 (ROADMAP step 6, first item)
+- [x] **Phase 2: Loop-Closing False-Positive Rejection** - Reject same-heading look-alike loops and false merges so loop closing and merging stop worsening corridor1 (ROADMAP step 6, first item) (completed 2026-11-06)
 - [ ] **Phase 3: Multi-Map and Global BA Hardening** - Bound global BA time and memory and let a lost Tracker relocalize into inactive maps
 - [ ] **Phase 4: Feature Front-End and Geometry Robustness** - Per-level FAST extractor, 5-point solver and full-FOV rays, descriptor-traits layering, own vocabulary
 - [ ] **Phase 5: Consumer Runtime and Platform Readiness** - Lossy delivery for display observers, storage and pool sizing, Tracker measurement policy, arm64/Android validation
@@ -137,55 +137,56 @@ Plans:
 
 **Goal**: Loop closing and map merging can be enabled on TUM-VI corridor1 without making the result worse, because same-heading look-alike loops and false merges are rejected while true returns are kept.
 **Depends on**: Nothing in code (sequencing: after Phase 1)
-**Requirements**: LOOP-01, LOOP-02, LOOP-03, LOOP-04, MERGE-01
+**Requirements**: LOOP-01, LOOP-03, LOOP-04, MERGE-01 (LOOP-02 is out of scope, D-02)
 **Success Criteria** (what must be TRUE):
   1. On corridor1 (Release, `--vocabulary --loop_closing`, full sequence, mono and stereo, two runs each as in the recorded smoke) the documented same-heading look-alikes (2215-2236 vs 692-807, 3210 to 792, 4666 to 4029, 5017 to 2950) and the opposite-facing 2262 to 1587 loop are not corrected, and the true return to the start room at the end of the run is still corrected.
   2. ATE with loop closing on is no worse than with it off, mono Sim3 0.341 / 0.500 m and stereo SE3 0.098 / 0.138 m (recorded no-loop-closing runs); no map is lost to a false correction.
   3. The merge smoke (`--drop_frames` on corridor1) shows no false merge, and the thin merge integration margins are wider than today (map 1 holds 10-11 Frames against the keep threshold 10; stereo whole-run ratio 1.33-1.40 against the 1.5 bar).
   4. The normal-consistency gate is retested after the fix and no longer rejects true returns (in the 2026-10-09 smoke it rejected 178 stereo and 70 mono return candidates after a false correction), and the synthetic `SlamTest.{Mono,Stereo}ClosesLoop` / `*MergesMaps` integration tests still pass.
 
-**Plans**: 13 plans (sequential; one release, voyahslam 0.10.0 on branch `feat/phase2-loop-rejection`, merged only on the user's "merge and push")
+**Plans**: 13/13 plans complete (sequential; one release, voyahslam 0.10.0 on branch `feat/phase2-loop-rejection`, merged only on the user's "merge and push")
 
 Plans:
 **Wave 1**
-- [ ] 02-01-PLAN.md — corridor1 run tool; D-14 baselines on 0.9.2 (3 mono, 3 stereo); phase decisions recorded; LOOP-02 to Out of Scope
+- [x] 02-01-PLAN.md — corridor1 run tool; D-14 baselines on 0.9.2 (3 mono, 3 stereo); phase decisions recorded; LOOP-02 to Out of Scope
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 02-02-PLAN.md — LoopRejected event (D-07) wired through the event layer, MapReplica and the viewer; DESIGN row
+- [x] 02-02-PLAN.md — LoopRejected event (D-07) wired through the event layer, MapReplica and the viewer; DESIGN row
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 02-03-PLAN.md — tracer: verify-before-publish for loops on a work copy of the map, outlier share, evaluate-only BA check; corridor1 copy cost
+- [x] 02-03-PLAN.md — tracer: verify-before-publish for loops on a work copy of the map, outlier share, evaluate-only BA check; corridor1 copy cost
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 02-04-PLAN.md — LoopCloser consumes LoopRejected: bounded, validated rejected-region memory
+- [x] 02-04-PLAN.md — LoopCloser consumes LoopRejected: bounded, validated rejected-region memory
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 02-05-PLAN.md — merges verified on copies of both maps (MERGE-01), fail closed on thin windows, dry-run mode, recently-rejected guard
+- [x] 02-05-PLAN.md — merges verified on copies of both maps (MERGE-01), fail closed on thin windows, dry-run mode, recently-rejected guard
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 02-06-PLAN.md — drift-consistency gate (LOOP-04) at candidates, confirmations and refinements
+- [x] 02-06-PLAN.md — drift-consistency gate (LOOP-04) at candidates, confirmations and refinements
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 02-07-PLAN.md — per-candidate records and the opt-in LoopCandidates event (D-17, D-21)
+- [x] 02-07-PLAN.md — per-candidate records and the opt-in LoopCandidates event (D-17, D-21)
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 02-08-PLAN.md — apps write the loop CSV (--loop_csv, --loop_dry_run); tools/loop_report.py
+- [x] 02-08-PLAN.md — apps write the loop CSV (--loop_csv, --loop_dry_run); tools/loop_report.py
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 02-09-PLAN.md — M2 dry-run measurement on corridor1, docs/loop-closing-diagnosis.md, user decides the defaults
+- [x] 02-09-PLAN.md — M2 dry-run measurement on corridor1, docs/loop-closing-diagnosis.md, user decides the defaults
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 02-10-PLAN.md — measured defaults set and pinned (D-13, D-08, D-20)
+- [x] 02-10-PLAN.md — measured defaults set and pinned (D-13, D-08, D-20)
 
 **Wave 11** *(blocked on Wave 10 completion)*
-- [ ] 02-11-PLAN.md — wider merge integration margins (D-16)
+- [x] 02-11-PLAN.md — wider merge integration margins (D-16)
 
 **Wave 12** *(blocked on Wave 11 completion)*
-- [ ] 02-12-PLAN.md — acceptance on corridor1 (M3 3+3 runs, M4 merge smoke), symptom first
+- [x] 02-12-PLAN.md — acceptance on corridor1 (M3 3+3 runs, M4 merge smoke), symptom first
 
 **Wave 13** *(blocked on Wave 12 completion)*
-- [ ] 02-13-PLAN.md — version 0.10.0 (D-19), release docs and gates (check_all, TSan, apps, conan)
-**Open decision (for `/gsd-discuss-phase 2`, do not pre-empt)**: which mechanism is built for loops. Options recorded in `docs/TODO.md` "TUM-VI tuning": (1) a drift-bound gate (LOOP-02), (2) verify-before-publish: reprojection error after the essential graph or the next local BA's initial cost (LOOP-03; rejected for the first round on 2026-10-09, listed again), (3) both. The user decision of 2026-10-11 asks for a drift-consistency check (LOOP-04: loop Sim3 against the map's own estimate, bounded per metre travelled, plus a mono scale bound); it is close to option 1 but is not stated to replace it. A drift check cannot apply to merges (two maps share no world), so MERGE-01 needs verify-before-publish or another hypothesis-independent check whatever is chosen for loops. Compare on corridor1 and decide with the user.
+- [x] 02-13-PLAN.md — version 0.10.0 (D-19), release docs and gates (check_all, TSan, apps, conan)
+
+**Decided 2026-10-27** (`/gsd-discuss-phase 2`, D-01, D-02): both mechanisms are built, a drift-consistency check in the LoopCloser (LOOP-04) and verify-before-publish in the Mapper (LOOP-03); LOOP-04 replaces LOOP-02 (Out of Scope in `.planning/REQUIREMENTS.md`). A drift check cannot apply to merges (two maps share no world), so MERGE-01 uses verify-before-publish only.
 **Notes**: Loop closing stays opt-in; flipping its default needs the user's explicit approval (DEC-2026-10-10-1). Re-run ThreadSanitizer after any loop-closing change. The false-loop diagnosis file cited in TODO is not in the working tree.
 
 ### Phase 3: Multi-Map and Global BA Hardening
@@ -268,7 +269,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 (decimal 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. API Ownership and Lifetime Contracts | 23/23 | Complete    | 2026-10-27 |
-| 2. Loop-Closing False-Positive Rejection | 0/12 | Planned | - |
+| 2. Loop-Closing False-Positive Rejection | 13/13 | Complete    | 2026-11-06 |
 | 3. Multi-Map and Global BA Hardening | 0/TBD | Not started | - |
 | 4. Feature Front-End and Geometry Robustness | 0/TBD | Not started | - |
 | 5. Consumer Runtime and Platform Readiness | 0/TBD | Not started | - |

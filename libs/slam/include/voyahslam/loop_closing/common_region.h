@@ -2,9 +2,13 @@
 #define VOYAHSLAM_LOOP_CLOSING_COMMON_REGION_H
 
 #include <cstddef>
+#include <limits>
+#include <numbers>
 #include <optional>
 #include <vector>
+#include <voyahslam/events/loop_candidates.h>
 #include <voyahslam/features/projection_matcher.h>
+#include <voyahslam/geometry/rigid_transformation.h>
 #include <voyahslam/geometry/sim3.h>
 #include <voyahslam/map/frame_id.h>
 #include <voyahslam/map/map_id.h>
@@ -13,6 +17,22 @@
 #include <voyahslam/tracking/map_replica.h>
 
 namespace voyahslam::loop_closing {
+
+// Drift consistency bounds (LOOP-04, D-10, D-12): a loop candidate is rejected
+// when its rotation, translation or |log scale| residual against the map's own
+// relative pose of the two Frames exceeds floor + rate times the path length
+// between them (map units: metres in stereo, the map's own unit in mono). A
+// residual exactly at its bound passes. A DriftBounds on its own is infinite
+// (measure only); the defaults of LoopCloserOptions are the corridor1 values
+// of D-13.
+struct DriftBounds {
+    double rotation_floor_rad = std::numeric_limits<double>::infinity();
+    double rotation_rate_rad = std::numeric_limits<double>::infinity();  // per unit of path
+    double translation_floor = std::numeric_limits<double>::infinity();
+    double translation_rate = std::numeric_limits<double>::infinity();   // per unit of path
+    double scale_floor = std::numeric_limits<double>::infinity();
+    double scale_rate = std::numeric_limits<double>::infinity();         // of |log scale|, per unit of path
+};
 
 // Place recognition (spec sections 2 and 4; ORB-SLAM3 NewDetectCommonRegions).
 // Values from the ORB-SLAM3 source (LoopClosing.cc, KeyFrameDatabase.cc).
@@ -57,6 +77,45 @@ struct LoopCloserOptions {
     // apart; pairs with an undefined normal do not count. Opposite-facing
     // false loops measured >= 0.89 on corridor1, true loops <= 0.05.
     double max_normal_disagreement = 0.5;
+    // Drift consistency (LOOP-04, user decisions 2026-10-11, 2026-10-27 and
+    // 2026-11-03; loops only, not merges): the candidate's Sim3 against the
+    // map's own relative pose of the two Frames; the visual-only stand-in for
+    // ORB-SLAM3's visual-inertial "BAD LOOP" guard. Chosen by the query's
+    // measurement type: a binocular map is metric, a monocular one has its own
+    // scale. Ours, measured on corridor1 (D-13; plan 02-09 dry runs of the
+    // uncorrected map: mono 3 runs, stereo 2 runs; docs/loop-closing-diagnosis.md
+    // section 7). Margin to true = bound / largest true-return value; margin to
+    // false = smallest look-alike value / bound.
+    //  - Translation: residual / path length above 0.05 (floor 0, rate 0.05),
+    //    both modes. True returns <= 0.0166 mono (3.0x), <= 0.0125 stereo
+    //    (4.0x); same-heading look-alikes >= 0.1617 mono (3.2x), >= 0.2676
+    //    stereo (5.4x). Opposite-facing pairs are not separated by it (mono
+    //    0.0284), the rotation bound and the normal gate stop them.
+    //  - Rotation: flat 5 degrees (rate 0), both modes. True returns <= 1.76
+    //    deg mono (2.8x), <= 1.17 deg stereo (4.3x); opposite-facing >= 179.56
+    //    deg (36x). Same-heading look-alikes (0.33 deg) are not separated by it.
+    //  - |log scale|: mono 0.5, stereo 0.05 (rate 0), a guard against an
+    //    extreme jump, not a separator. Stereo scale is fixed to 1 (residual
+    //    exactly 0). Mono true returns <= 0.194 (2.6x at 0.5; the user raised
+    //    it from 0.25 on 2026-11-03 after the third mono run left 1.29x), look-
+    //    alikes up to 0.101 are not separated by it.
+    // Phase 7 may refine these.
+    DriftBounds monocular_drift{.rotation_floor_rad = 5.0 * std::numbers::pi / 180.0,
+                                .rotation_rate_rad = 0.0,
+                                .translation_floor = 0.0,
+                                .translation_rate = 0.05,
+                                .scale_floor = 0.5,
+                                .scale_rate = 0.0};
+    DriftBounds binocular_drift{.rotation_floor_rad = 5.0 * std::numbers::pi / 180.0,
+                                .rotation_rate_rad = 0.0,
+                                .translation_floor = 0.0,
+                                .translation_rate = 0.05,
+                                .scale_floor = 0.05,
+                                .scale_rate = 0.0};
+    // Diagnosis (D-17, D-21): publish one events::LoopCandidates per query with
+    // a record per candidate and confirmation it evaluated. Off by default: no
+    // event reaches the Mapper's inbox or any other subscriber's.
+    bool publish_candidates = false;
     // Confirmations before a region is a loop (mnLoopNumCoincidences); later
     // queries in a row that fail to confirm before it is dropped
     // (mnLoopNumNotFound).
@@ -68,6 +127,14 @@ struct LoopCloserOptions {
     // detector never holds the Mapper's transactions, and only the queries
     // wait. This is also the back-pressure that bounds the loops it publishes.
     size_t max_query_backlog = 8;
+    // Regions the Mapper rejected (events::LoopRejected) that are not searched
+    // again: a candidate of the same kind in the rejected match Frame's window
+    // (the Frame plus its num_covisibles covisible ones), for the rejected
+    // query or a Frame covisible with it. Not ORB-SLAM3, which has no
+    // verification of a correction. The oldest is forgotten beyond this many;
+    // 256 is far above the look-alike places of a run (corridor1 has a
+    // handful) and a few kilobytes.
+    size_t max_rejected_regions = 256;
     // SolveSim3Ransac (Sim3Solver::SetRansacParameters, th2 9.21).
     int ransac_iterations = 300;
     double ransac_confidence = 0.99;
@@ -109,6 +176,34 @@ struct NormalRejection {
     NormalAgreement agreement;
 };
 
+// The path between two Frames of a map (D-11): the sum of the camera-centre
+// distances between consecutive surviving Frames, by FrameId, from the match to
+// the query; the median of those distances; the Frames counted.
+struct PathMeasure {
+    double length = 0.0;
+    double median_spacing = 0.0;
+    size_t num_frames = 0;
+};
+
+// The drift residual E = M^-1 o S_query_match of a candidate's Sim3 against the
+// map's own relative pose M = T_cw(query) T_cw(match)^-1 (D-10, D-12).
+struct DriftResidual {
+    double rotation_rad = 0.0;      // the angle of E's rotation
+    double translation = 0.0;       // ||E.t|| = ||t_S - t_M|| (query map units)
+    double log_scale = 0.0;         // |log E.scale| (0 in stereo, scale fixed to 1)
+    double map_distance = 0.0;      // ||M.t||: how far apart the map puts the Frames
+    double claimed_distance = 0.0;  // ||S.t|| / S.scale: how far apart the Sim3 puts them
+    PathMeasure path;
+};
+
+// A region, or a confirmation of one, that the drift gate rejected: `frame`'s
+// Sim3 against `match_frame`.
+struct DriftRejection {
+    map::FrameId frame;
+    map::FrameId match_frame;
+    DriftResidual residual;
+};
+
 // How far a detection got: the candidates, and per gate the most any of them
 // reached.
 struct CommonRegionStats {
@@ -120,6 +215,13 @@ struct CommonRegionStats {
     size_t projection_matches = 0;         // with the optimized Sim3
     // Candidates and covisible confirmations rejected by the normal gate.
     std::vector<NormalRejection> normal_rejections;
+    // Candidates and covisible confirmations of a loop rejected by the drift
+    // gate, in evaluation order.
+    std::vector<DriftRejection> drift_rejections;
+    // One record per candidate and covisible confirmation evaluated (and, from
+    // RefineCommonRegion, per later-query confirmation), in evaluation order
+    // (D-17).
+    std::vector<events::LoopCandidateRecord> records;
 };
 
 // A Frame of map `map` that DetectNBestCandidates chose.
@@ -157,12 +259,37 @@ struct CommonRegion {
     size_t num_coincidences = 0;
     // The normal gate's measurement over `matches`.
     NormalAgreement normals;
+    // The drift gate's measurement of the Sim3 (loops only).
+    std::optional<DriftResidual> drift;
 };
 
 struct CommonRegionResult {
     std::optional<CommonRegion> region;
     CommonRegionStats stats;
 };
+
+// D-11: walks the FrameIds from min(from, to) to max(from, to) in
+// `replica`, sums the distances between the camera centres of consecutive
+// Frames present, and takes the median of those distances. A range with one
+// Frame has length 0; a culled Frame is skipped (the polyline shortens, never
+// lengthens, RESEARCH Pitfall 10). O(id range x log n) without a new replica
+// accessor. After a merge the ids of the two maps interleave, so the sum
+// over-counts, the safe direction for true loops.
+template <typename TFeatureExtractor>
+[[nodiscard]] PathMeasure MeasurePath(const tracking::MapReplica<TFeatureExtractor>& replica, map::FrameId from,
+                                      map::FrameId to);
+
+// D-10: the residual of `S_query_match` (x_query = S x_match in camera
+// coordinates) against the map's own relative pose of the two Frames. The
+// rotation is acos((trace(E.R) - 1) / 2) with the argument clamped to [-1, 1].
+[[nodiscard]] DriftResidual MeasureDrift(const geometry::Sim3& S_query_match,
+                                         const geometry::RigidTransformation& T_cw_query,
+                                         const geometry::RigidTransformation& T_cw_match, const PathMeasure& path);
+
+// True when a component of `residual` is above floor + rate x path length of
+// `bounds` (strictly: a residual at its bound passes). A non-finite component
+// always exceeds, whatever the bounds (fail closed).
+[[nodiscard]] bool ExceedsDrift(const DriftResidual& residual, const DriftBounds& bounds);
 
 // ORB-SLAM3 DetectNBestCandidates for Frame `query_frame` of the atlas'
 // active map: the hits of every live map's FrameDatabase that are neither the

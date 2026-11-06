@@ -2,12 +2,15 @@
 #define VOYAHSLAM_LOOP_CLOSING_COMMON_REGION_INTERNAL_H
 
 #include <cmath>
+#include <cstddef>
 #include <optional>
 #include <variant>
 #include <vector>
 #include <voyahslam/features/measurement.h>
 #include <voyahslam/geometry/rigid_transformation.h>
 #include <voyahslam/geometry/sim3.h>
+#include <voyahslam/map/covisibility_index.h>
+#include <voyahslam/map/frame_id.h>
 #include <voyahslam/map/map_point_id.h>
 #include <voyahslam/tracking/map_replica.h>
 
@@ -31,6 +34,12 @@ inline geometry::Sim3 ToSim3(const geometry::RigidTransformation& T) {
     return {1.0, T.rotation(), T.translation()};
 }
 
+// The measurement timestamp of `keyframe` (left and right share it).
+template <typename TFeatureExtractor>
+double TimestampOf(const tracking::ReplicaKeyFrame<TFeatureExtractor>& keyframe) {
+    return std::visit([](const auto& measurement) { return measurement.timestamp(); }, keyframe.measurement());
+}
+
 // Per (left) feature of `keyframe`, the alive point it observes.
 template <typename TFeatureExtractor>
 PointMatches PointsOf(const tracking::MapReplica<TFeatureExtractor>& replica,
@@ -43,6 +52,18 @@ PointMatches PointsOf(const tracking::MapReplica<TFeatureExtractor>& replica,
         }
     }
     return points;
+}
+
+// `frame` followed by its top `count` covisible Frames: the window of a
+// candidate (and of a rejected region, which the LoopCloser must match to the
+// candidates by the same window).
+inline std::vector<map::FrameId> WindowOf(const map::CovisibilityIndex& covisibility, map::FrameId frame,
+                                          size_t count) {
+    std::vector<map::FrameId> window{frame};
+    for (const auto& [neighbour, shared] : covisibility.Covisible(frame, count)) {
+        window.push_back(neighbour);
+    }
+    return window;
 }
 
 } // namespace voyahslam::loop_closing::detail

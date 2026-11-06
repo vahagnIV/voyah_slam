@@ -65,6 +65,12 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
         log_->debug("Merge of Frame {} with Frame {}: invalid similarity, ignored", query.value, match.value);
         return;
     }
+    // The LoopCloser may have published this place pair again before it saw the
+    // Mapper reject it: no copy for a repeat.
+    if (RecentlyRejected(event)) {
+        log_->debug("Merge of Frame {} with Frame {}: region rejected recently, ignored", query.value, match.value);
+        return;
+    }
     const bool fix_scale = detail::BinocularOf<TFeatureExtractor>(query_record->frame.measurement()) != nullptr;
 
     // 1. The windows, each in its map (ORB-SLAM3 builds them before moving
@@ -83,25 +89,31 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
         }
     }
 
-    // 7 (first). Absorb: every Frame and point of the active map moves into
-    // the target by the id rule, and the target becomes the active map. From
-    // here on everything happens in the target.
-    MapState& absorbed = Active();
-    MapState& target = target_it->second;
+    // Absorb: every Frame and point of the active map moves into the target by
+    // the id rule, and the target becomes the active map. This runs on copies
+    // of both maps (MERGE-01, D-09): the live maps, the active map and
+    // current_map_id() stay as they are until the merge is accepted.
+    const MapState& absorbed_live = Active();
+    const MapState& target_live = target_it->second;
     std::vector<map::FrameId> absorbed_frames;
-    for (const std::optional<KeyFrameRecord>& record : absorbed.keyframes) {
+    for (const std::optional<KeyFrameRecord>& record : absorbed_live.keyframes) {
         if (record) {
             absorbed_frames.push_back(record->frame.id());
         }
     }
     const size_t num_target_frames = num_keyframes(target_id);
-    const size_t num_target_points = target.map_points.size();
-    const size_t num_absorbed_points = absorbed.map_points.size();
-    const std::vector<std::optional<map::MapPointId>> new_ids = AbsorbMap(absorbed, target);
-    maps_.erase(absorbed_id);
-    active_ = target_id;
-    active_state_ = &target;
-    current_map_id_.store(target_id, std::memory_order_release);
+    const size_t num_target_points = target_live.map_points.size();
+    const size_t num_absorbed_points = absorbed_live.map_points.size();
+    std::optional<MergeWorkingCopy> work;
+    work.emplace(*this, absorbed_id, target_id);
+    const double copy_ms = work->copy_ms();
+    const std::vector<std::optional<map::MapPointId>> new_ids = AbsorbMap(work->absorbed(), work->target());
+    work->SwitchToTarget();
+    // Each window's own health before anything is joined (the windows share no
+    // observation yet): logged, for the review of the bar.
+    std::vector<map::FrameId> windows = current_window;
+    windows.insert(windows.end(), merge_window.begin(), merge_window.end());
+    const CorrectionCheck before = MeasureOutliers(windows);
 
     auto merged = CreateTransaction();
     merged->map_epoch = ++Active().map_epoch;
@@ -124,11 +136,49 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
         }
     }
     FuseLoopPoints(correction, matched_points, merge_points, *merged);
-    // 5. The weld: the current window free, the merge window fixed.
+    // 5. The weld: the current window free, the merge window fixed. Its own
+    // outlier share, counted before it removes its outliers, is the gated
+    // value; the shares just before and after the weld are measured to log.
+    const CorrectionCheck pre_weld = MeasureOutliers(windows);
     std::vector<map::MapPointId> changed;
     const auto weld_start = std::chrono::steady_clock::now();
-    WeldWindows(current_window, merge_window, *merged, changed);
+    const CorrectionCheck weld = WeldWindows(current_window, merge_window, *merged, changed);
     const double weld_ms = detail::MillisecondsSince(weld_start);
+    const CorrectionCheck post_weld = MeasureOutliers(windows);
+
+    // The verdict, the loops' rule and bar (D-09).
+    const auto timestamp_of = [this](map::FrameId frame) {
+        return std::visit([](const auto& measurement) { return measurement.timestamp(); },
+                          FindKeyFrame(frame)->measurement());
+    };
+    const std::optional<events::LoopRejectionReason> verdict = Verdict(weld);
+    const bool dry_run = options_.loop.dry_run;
+    if (verdict || dry_run) {
+        // Dropped, or only measured (a dry run discards whatever the verdict was).
+        const events::LoopRejectionReason reason = dry_run ? events::LoopRejectionReason::DryRun : *verdict;
+        // Nothing of it was published: both copies go (the live maps and the
+        // active map are untouched), the transaction is not one that was built.
+        const double query_timestamp = timestamp_of(query);
+        const double match_timestamp = timestamp_of(match);
+        work.reset();
+        num_transactions_built_.fetch_sub(1, std::memory_order_acq_rel);
+        ResetTransactionScratch();
+        PublishRejection(event, events::LoopKind::Merge, reason, weld, before, query_timestamp, match_timestamp);
+        // Too thin to judge says nothing about the place (see the loop).
+        if (reason != events::LoopRejectionReason::TooFewObservations) {
+            RememberRejection(event, merge_window);
+        }
+        log_->info(
+            "Merge {}: map {} Frame {} (t={:.3f}) with map {} Frame {} (t={:.3f}): verdict {}, outlier share weld {:.4f} "
+            "(before {:.4f}, pre-weld {:.4f}, post-weld {:.4f}) of {} observations, bar {:.4f}, minimum {} "
+            "observations, work copy {:.1f} ms, {:.1f} ms total",
+            dry_run ? "dry run" : "rejected", absorbed_id.value, query.value, query_timestamp, target_id.value,
+            match.value, match_timestamp, detail::VerdictText(verdict), weld.outlier_share, before.outlier_share,
+            pre_weld.outlier_share, post_weld.outlier_share, weld.num_observations, options_.loop.max_outlier_share,
+            options_.loop.min_verification_observations, copy_ms, detail::MillisecondsSince(start));
+        return;
+    }
+
     // 6. The rest of the absorbed map.
     MoveRestOfMap(correction, absorbed_frames, fix_scale);
     // 7. The merge edge, kept as a loop edge (it starts a global BA of the
@@ -154,21 +204,20 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
         touched_.push_back(point);
     }
     FinishCorrection(*merged);
+    work->Commit();  // the target copy is the target map, the absorbed map is gone
     num_keyframes_.store(num_keyframes(target_id), std::memory_order_release);
     num_map_points_.store(Active().map_points.size(), std::memory_order_release);
     num_merges_.fetch_add(1, std::memory_order_acq_rel);
-    const auto timestamp_of = [this](map::FrameId frame) {
-        return std::visit([](const auto& measurement) { return measurement.timestamp(); },
-                          FindKeyFrame(frame)->measurement());
-    };
     log_->info(
         "Map {} merged into map {}: Frame {} (t={:.3f}) with Frame {} (t={:.3f}) (scale {:.3f}, fixed scale {}), "
         "windows {} / {} Frames, {} pairs, {} points fused, {} + {} -> {} Frames, {} + {} -> {} points, epoch {}, "
-        "{:.1f} ms (weld {:.1f} ms)",
+        "outlier share weld {:.4f} (before {:.4f}, pre-weld {:.4f}, post-weld {:.4f}) of {} observations, work copy "
+        "{:.1f} ms, {:.1f} ms (weld {:.1f} ms)",
         absorbed_id.value, target_id.value, query.value, timestamp_of(query), match.value, timestamp_of(match),
         event.S_query_match.scale, fix_scale, current_window.size(), merge_window.size(), matched_points.size(),
         losers_.size(), num_target_frames, absorbed_frames.size(), num_keyframes_.load(std::memory_order_relaxed),
-        num_target_points, num_absorbed_points, Active().map_points.size(), Active().map_epoch,
+        num_target_points, num_absorbed_points, Active().map_points.size(), Active().map_epoch, weld.outlier_share,
+        before.outlier_share, pre_weld.outlier_share, post_weld.outlier_share, weld.num_observations, copy_ms,
         detail::MillisecondsSince(start), weld_ms);
     observable_.Notify(std::move(merged));
 }
@@ -286,10 +335,10 @@ void Mapper<TFeatureExtractor>::ReRootTree(map::FrameId query, map::FrameId matc
 }
 
 template <typename TFeatureExtractor>
-void Mapper<TFeatureExtractor>::WeldWindows(const std::vector<map::FrameId>& free,
+auto Mapper<TFeatureExtractor>::WeldWindows(const std::vector<map::FrameId>& free,
                                             const std::vector<map::FrameId>& fixed,
                                             events::MapTransaction<TFeatureExtractor>& out_event,
-                                            std::vector<map::MapPointId>& out_changed) {
+                                            std::vector<map::MapPointId>& out_changed) -> CorrectionCheck {
     const MapQualityOptions& options = options_.map_quality;
     std::vector<map::FrameId> frames = free;
     frames.insert(frames.end(), fixed.begin(), fixed.end());
@@ -330,8 +379,9 @@ void Mapper<TFeatureExtractor>::WeldWindows(const std::vector<map::FrameId>& fre
             observed.emplace_back(observation.frame, points[p]);
         }
     }
+    CorrectionCheck check;
     if (points.empty() || problem.observations.empty()) {
-        return;
+        return check;
     }
     optimization::BundleAdjustmentOptions ba_options;
     ba_options.robust_iterations = options.ba_robust_iterations;
@@ -340,7 +390,14 @@ void Mapper<TFeatureExtractor>::WeldWindows(const std::vector<map::FrameId>& fre
     if (!result.success) {
         log_->warn("Merge weld of Frame {}: BA failed ({} Frames, {} points); the windows keep their poses",
                    free.front().value, frames.size(), points.size());
-        return;
+        return check;
+    }
+    // The weld's own check, before it removes anything.
+    if (result.inlier.size() == problem.observations.size()) {
+        check.num_observations = problem.observations.size();
+        check.num_outliers = static_cast<size_t>(std::count(result.inlier.begin(), result.inlier.end(), false));
+        check.outlier_share = static_cast<double>(check.num_outliers) / static_cast<double>(check.num_observations);
+        check.evaluated = true;
     }
     for (size_t i = 0; i < free.size(); ++i) {
         FindKeyFrame(frames[i])->mutable_pose() = result.keyframe_poses[i];
@@ -365,6 +422,7 @@ void Mapper<TFeatureExtractor>::WeldWindows(const std::vector<map::FrameId>& fre
     }
     log_->debug("Merge weld of Frame {}: {} free / {} fixed Frames, {} points, {} iterations, {} outliers",
                 free.front().value, free.size(), fixed.size(), points.size(), result.iterations, num_outliers);
+    return check;
 }
 
 template <typename TFeatureExtractor>
@@ -492,8 +550,9 @@ void Mapper<TFeatureExtractor>::MoveRestOfMap(const WindowCorrection& correction
     template std::vector<std::optional<map::MapPointId>> Mapper<FE>::AbsorbMap(MapState&, MapState&);      \
     template std::vector<map::FrameId> Mapper<FE>::MergeWindowOf(const MapState&, map::FrameId) const;     \
     template void Mapper<FE>::ReRootTree(map::FrameId, map::FrameId, events::MapTransaction<FE>&);         \
-    template void Mapper<FE>::WeldWindows(const std::vector<map::FrameId>&, const std::vector<map::FrameId>&, \
-                                          events::MapTransaction<FE>&, std::vector<map::MapPointId>&);     \
+    template Mapper<FE>::CorrectionCheck Mapper<FE>::WeldWindows(                                          \
+        const std::vector<map::FrameId>&, const std::vector<map::FrameId>&, events::MapTransaction<FE>&,   \
+        std::vector<map::MapPointId>&);                                                                    \
     template void Mapper<FE>::MoveRestOfMap(const WindowCorrection&, const std::vector<map::FrameId>&, bool);
 
 INSTANTIATE_MAPPER_MERGE(features::OrbFeatureExtractor)

@@ -2,9 +2,9 @@
 
 ## What This Is
 
-voyahslam is a lock-free, event-driven, ORB-SLAM3-inspired visual SLAM library (monocular and stereo) in C++20 on Eigen, packaged with Conan 2 (currently version 0.3.0). The Tracker, Mapper, LoopCloser, GlobalBA and viewer threads never share map data: each owns a replica of the map and they talk only through pooled publish/subscribe events, with the Mapper as the single writer. It targets Linux x86_64 and Android arm64-v8a (consumed from a Kotlin + JNI app through the Conan package); the apps in `examples/` are optional reference consumers.
+voyahslam is a lock-free, event-driven, ORB-SLAM3-inspired visual SLAM library (monocular and stereo) in C++20 on Eigen, packaged with Conan 2 (currently version 0.10.0). The Tracker, Mapper, LoopCloser, GlobalBA and viewer threads never share map data: each owns a replica of the map and they talk only through pooled publish/subscribe events, with the Mapper as the single writer. It targets Linux x86_64 and Android arm64-v8a (consumed from a Kotlin + JNI app through the Conan package); the apps in `examples/` are optional reference consumers.
 
-This is a brownfield project. The library is implemented and tested (746 tests in `check`, 773 in `check_all`); `.planning/` was initialized from the repo's own docs (41 documents ingested, see `.planning/intel/SYNTHESIS.md`). Only the pending work becomes roadmap phases.
+This is a brownfield project. The library is implemented and tested (910 tests in `check_all`); `.planning/` was initialized from the repo's own docs (41 documents ingested, see `.planning/intel/SYNTHESIS.md`). Only the pending work becomes roadmap phases.
 
 ## Core Value
 
@@ -52,13 +52,13 @@ Shipped, with their acceptance results recorded in `docs/DESIGN.md` section 8 an
 - ✓ `REQ-map-viewer` - `voyahviz::MapViewer` over event-only `SceneState`
 - ✓ `REQ-opencv-free-libraries` - FAST ported bit-exact, SIFT removed, no OpenCV in `voyah_*`
 - ✓ `REQ-packaging-and-android` - Conan 2 package 0.3.0, Android arm64 profile (device runs pending, PLAT-01)
+- ✓ OWN-01..07 - Phase 1 (0.4.0-0.9.2, merged to master): voyah_jni ownership audit, shared ownership lifecycle, RAII subscriptions, thread affinity
+- ✓ LOOP-01, LOOP-03, LOOP-04, MERGE-01 - Phase 2 (0.10.0): drift gate in the LoopCloser plus verify-before-publish for loops and merges; on corridor1 no look-alike corrected, no false merge, ATE within the bars. Read as "the start-room return is corrected wherever it is detected" (user, 2026-11-06): stereo never detects it (place recogniser, `docs/TODO.md`)
 
 ### Active
 
-The 20 pending requirements, all mapped to phases in `.planning/ROADMAP.md`. Full text with sources and acceptance in `.planning/REQUIREMENTS.md`.
+The 15 pending requirements, all mapped to phases in `.planning/ROADMAP.md`. Full text with sources and acceptance in `.planning/REQUIREMENTS.md`.
 
-- [ ] Finish the voyah_jni ownership audit: shared pool ownership, RAII observer subscriptions, thread affinity, lifecycle, extractor, logger, image (OWN-01..07) - Phase 1
-- [ ] Reject loop-closing look-alikes and false merges so loop closing and merging can be enabled on corridor1 (LOOP-01..04, MERGE-01) - Phase 2
 - [ ] Bound global BA time and memory; relocalize into inactive maps (GBA-01, ATLAS-01) - Phase 3
 - [ ] ORB extractor rework, geometry robustness, descriptor-traits layering, own vocabulary (EXTR-01, GEOM-01, LAYR-01, VOCAB-01) - Phase 4
 - [ ] Lossy observer delivery, storage and pool sizing, Tracker measurement policy, platform validation (EVT-01, MEM-01, TRKR-01, PLAT-01) - Phase 5
@@ -67,6 +67,7 @@ The 20 pending requirements, all mapped to phases in `.planning/ROADMAP.md`. Ful
 
 ### Out of Scope
 
+- LOOP-02 (drift-bound gate) - replaced by LOOP-04, which covers its bound and rotation (user decision 2026-10-27, D-02).
 - IMU / visual-inertial fusion and metric scale without an IMU - DESIGN Open Question 10 and the loop-closing spec list it as out of scope; mono scale drift is accepted.
 - SIFT and other non-ORB extractors - removed by user decision (2026-10-11); templates are instantiated for ORB only.
 - OpenCV inside the four `voyah_*` libraries - principle 8; only `voyahviz`, tests and benchmarks link it.
@@ -77,7 +78,7 @@ The 20 pending requirements, all mapped to phases in `.planning/ROADMAP.md`. Ful
 ## Context
 
 - **Source of truth.** `docs/DESIGN.md` (architecture, principles, decisions log, open questions; wins over any older spec), `docs/ROADMAP.md` (order of upcoming work) and `docs/TODO.md` (pending and deferred items, about 193 open) remain the project's own documents. `.planning/ROADMAP.md` is derived from `docs/ROADMAP.md` ("API hardening" is Phase 1; step 6 is split across Phase 2 and Phase 7) plus the strategic open items of `docs/TODO.md` (Phases 3-6). **It must be kept in sync with `docs/ROADMAP.md`**: when a step is added, reordered, finished or dropped there, update `.planning/ROADMAP.md` (and `.planning/REQUIREMENTS.md` traceability) in the same change, and the other way round. Deferred work still goes to `docs/TODO.md`; design decisions still go to the DESIGN decisions log in the same change.
-- **Status.** Done and merged (steps 0-5): restructure, map quality, own DBoW2, relocalization, loop detection and correction (opt-in), global BA, map merging. Remaining: ROADMAP step 6, "TUM-VI tuning", whose first item is loop-closing look-alike rejection. Loop closing, global BA and merging are opt-in (`--loop_closing`) and stay off by default until look-alikes are rejected.
+- **Status.** Done and merged (steps 0-5): restructure, map quality, own DBoW2, relocalization, loop detection and correction (opt-in), global BA, map merging. Remaining: ROADMAP step 6, "TUM-VI tuning", whose first item is loop-closing look-alike rejection. Loop closing, global BA and merging are opt-in (`--loop_closing`) and stay off by default: look-alikes are rejected since 0.10.0, but the user kept the default off on 2026-11-06 (peak RSS about 2x with loop closing; stereo cannot detect the start-room return yet).
 - **Reference data.** TUM-VI `dataset-corridor1_1024_16` (20 Hz stereo, 1024 x 1024, equidistant fisheye, baseline about 0.101 m) with a mocap room at the start and end, so end-of-run ATE measures loop-closing quality. Tuning is specified on `dataset-corridor1_512_16`. EuRoC (Brown-Conrady) has never been run on real images.
 - **Look-alike diagnosis.** Same-heading corridor look-alikes 7-30 m apart pass every ORB-SLAM3 visual gate and the added normal-consistency gate; a diagnosis document is cited in TODO (`.superpowers/sdd/2026-10-09-loop-closing/false-loop-diagnosis.md`) but is git-excluded and not present in the working tree.
 - **Open design questions** (DESIGN section 9): OQ 1 id width, 2 storage growth, 9 culling propagation, 10 IMU, 14 pool sizing, 17 mixed mono/binocular, 19 Tracker measurement policy, 21 ORB extraction speed, 22 fisheye rays beyond 90 degrees, 25 event pool lifetime. Those still pending are mapped to Phases 4-6 (OQ 25: Phase 1).
@@ -146,6 +147,10 @@ status: LOCKED. There are no ADRs; the effective locked set is `docs/DESIGN.md` 
 | Decision | Rationale | Outcome |
 |----------|-----------|---------|
 | Look-alike rejection mechanism for loops: drift-bound gate (LOOP-02), verify-before-publish (LOOP-03), or both; the 2026-10-11 user decision favours a drift-consistency check (LOOP-04) but does not say whether it replaces LOOP-02 or whether LOOP-03 is added | `docs/TODO.md` "TUM-VI tuning" says "compare on corridor1 and decide with the user"; merges cannot use a drift check (two maps share no world) and need verify-before-publish | — Pending: OPEN, decide in `/gsd-discuss-phase 2` |
+| Phase 2: both look-alike mechanisms built, LOOP-02 dropped: drift gate in the LoopCloser (LOOP-04) and verify-before-publish on a map copy in the Mapper (LOOP-03, MERGE-01); rejected places remembered, announced by `LoopRejected` | Drift catches same-heading look-alikes the visual gates pass; merges share no world frame, so only the outlier-share check applies to them (DEC-2026-10-27 rows in DESIGN) | ✓ Good (0.10.0, corridor1: 10 runs, no look-alike corrected, 4 of 4 merges true) |
+| Phase 2 measured defaults: drift translation 5% of path, rotation 5 deg, scale mono 0.5 / stereo 0.05; outlier share 0.13, min 2000 observations; merge ratio bar stays 1.5 (1.25 dropped) | Set from 3 mono / 2 stereo dry runs, margins 2-4x above the largest true value; mono scale bound raised 0.25 to 0.5 by the user | ✓ Good; held-out corridor3 / magistrale1 are noisier (share bar swings 0.02-0.25 on far geometry, a probably-true mono revisit drift-rejected; stereo Tracker backlog dropped on long runs), in `docs/TODO.md` |
+| Phase 2: loop closing stays off by default (DEC-2026-10-10-1 unchanged) | User decision 2026-11-06: peak RSS about 2x with loop closing (Android), stereo start-room return never detected | ✓ Good |
+| Phase 2: normal gate kept alongside the drift gate; removal deferred | Never fires on corridor1 runs (0 rejections) but unit-tested; decide on more data | — Pending |
 | Brownfield intake: shipped capabilities are Validated, only pending items are phased | Guidance for this ingest; keeps the roadmap about what is left | ✓ Good |
 | Step 6 is split: look-alike rejection is Phase 2, the remaining tuning is the last phase | ROADMAP says tuning is "at the very end" and look-alike rejection is its first item; tuned thresholds depend on the extractor, geometry and Tracker work in Phases 4-5 | — Pending user review of the ordering |
 | Phases 3-6 are groupings of open `docs/TODO.md` items, ordered by dependency and theme | `docs/ROADMAP.md` has no steps after 6; order is a planning proposal, not a user decision | — Pending user review |
@@ -153,4 +158,4 @@ status: LOCKED. There are no ADRs; the effective locked set is `docs/DESIGN.md` 
 | Defaults assumed because no `.planning/config.json` existed: standard granularity, sequential phase ids | Roadmapper defaults | — Pending config |
 
 ---
-*Last updated: 2026-10-12 after initialization from ingest (brownfield, 41 documents, no ADRs/PRDs)*
+*Last updated: 2026-11-06 after Phase 2 (loop-closing false-positive rejection, 0.10.0)*

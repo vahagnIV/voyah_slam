@@ -1,43 +1,43 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 02
-current_phase_name: Loop-Closing False-Positive Rejection
-status: executing
-stopped_at: Phase 2 context gathered
-last_updated: "2026-10-27T21:04:38.604Z"
-last_activity: 2026-10-27
-last_activity_desc: Phase 01 complete, transitioned to Phase 2
-state_head: a19769e45efe417556140950a3202613bd9892bc
+current_phase: 3
+current_phase_name: Multi-Map and Global BA Hardening
+status: planning
+stopped_at: Phase 02 complete, ready to plan Phase 3
+last_updated: "2026-11-06T14:46:29.648Z"
+last_activity: 2026-11-06
+last_activity_desc: Phase 02 complete, transitioned to Phase 3
+state_head: 4c788b758055db4c40f34f34533d6f81bc839585
 progress:
   total_phases: 7
-  completed_phases: 1
+  completed_phases: 2
   total_plans: 36
-  completed_plans: 23
-  percent: 14
+  completed_plans: 36
+  percent: 29
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-10-12)
+See: .planning/PROJECT.md (updated 2026-11-06)
 
 **Core value:** ORB-SLAM3-class accuracy on real sequences (TUM-VI corridor, mono and stereo) delivered through a lock-free, replica-per-thread, event-only architecture.
-**Current focus:** Phase 01 — API Ownership and Lifetime Contracts
+**Current focus:** Phase 03 — Multi-Map and Global BA Hardening
 
 ## Current Position
 
-Phase: 02 (Loop-Closing False-Positive Rejection) — READY TO EXECUTE
+Phase: 3 — Multi-Map and Global BA Hardening
 Plan: Not started
-Status: Ready to execute
-Last activity: 2026-10-27 — Phase 01 complete, transitioned to Phase 2
+Status: Ready to plan
+Last activity: 2026-11-06 — Phase 02 complete, transitioned to Phase 3
 
-Progress: [█░░░░░░░░░] 14%
+Progress: [███░░░░░░░] 29%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 23
+- Total plans completed: 36
 - Average duration: -
 - Total execution time: 0.0 hours
 
@@ -46,6 +46,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase | Plans | Total | Avg/Plan |
 |-------|-------|-------|----------|
 | 01 | 23 | - | - |
+| 02 | 13 | - | - |
 
 **Recent Trend:**
 - Last 5 plans: -
@@ -79,6 +80,19 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 01 P21 | 35 min | 3 tasks | 25 files |
 | Phase 01 P22 | 13 min | 3 tasks | 14 files |
 | Phase 01 P23 | gates + merge | 3 tasks | 0 files |
+| Phase 02 P01 | 2h | 3 tasks | 6 files |
+| Phase 02 P02 | 15min | 2 tasks | 9 files |
+| Phase 02 P03 | 70min | 3 tasks | 7 files |
+| Phase 02 P04 | 50 min | 3 tasks | 9 files |
+| Phase 02 P05 | 65min | 3 tasks | 8 files |
+| Phase 02 P06 | 65 min | 3 tasks | 7 files |
+| Phase 02 P07 | 50min | 3 tasks | 14 files |
+| Phase 02 P08 | 45 min | 3 tasks | 7 files |
+| Phase 02 P09 | 86min dry runs | 3 tasks | 2 files |
+| Phase 02 P10 | 3h | 3 tasks | 14 files |
+| Phase 02 P11 | 2h | 3 tasks | 3 files |
+| Phase 02 P12 | 3.3h (runs 2.3h) | 3 tasks | 3 files |
+| Phase 02 P13 | gates 1.5h | 2 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -88,7 +102,7 @@ Locked decisions are in PROJECT.md `<decisions>`; the full set is `docs/DESIGN.m
 Recent decisions affecting current work:
 
 - [2026-10-10]: Loop closing is opt-in and off by default (user decision); do not flip without explicit approval.
-- [2026-10-11]: Drift-consistency check for loops requested by the user; whether it replaces or complements a drift-bound gate, and whether verify-before-publish is added, is OPEN.
+- [2026-10-27]: Both look-alike mechanisms are built (LOOP-04 drift check, LOOP-03 verify-before-publish); LOOP-04 replaces LOOP-02 (Out of Scope). Decided in `/gsd-discuss-phase 2` (D-01, D-02, D-05).
 - [2026-10-12]: Object pools grow on overflow (0.3.0); `MapTransaction` must never be dropped.
 - [2026-10-12]: The voyah_jni ownership audit is Phase 1 (user decision); loop-closing look-alike rejection moved to Phase 2, later phases renumbered.
 - [Roadmap]: Step 6 split: look-alike rejection is Phase 2, remaining TUM-VI tuning is Phase 7 (last).
@@ -124,6 +138,10 @@ Recent decisions affecting current work:
 - [Phase 01]: 01-22: argument-value errors throw std::invalid_argument / std::out_of_range / std::length_error in every build; UsageError stays for call sequences; Image per-pixel accessors stay unchecked
 - [Phase 01]: 01-22: OrbFeatureExtractor rejects any pyramid level below 66 px (235 px with defaults) and invalid configurations with std::invalid_argument via shared ImagePyramid::LevelSize; package version 0.9.2, SOVERSION 0.9
 - [Phase 01]: Plan 01-23: 0.9.2 merged to master as a975ee7 on the user's literal 'merge and push'; branch fix/phase1-gaps kept
+- [Phase 02]: Both look-alike mechanisms built: drift gate (LOOP-04, loops only) and verify-before-publish on a map copy (LOOP-03, MERGE-01, loops and merges); LOOP-02 dropped; rejects announced by `LoopRejected`, places remembered (user decisions 2026-10-27)
+- [Phase 02]: Measured defaults: drift translation 5% of path, rotation 5 deg, scale mono 0.5 / stereo 0.05; outlier share 0.13, min 2000 observations; merge ratio bar stays 1.5
+- [Phase 02]: Acceptance on corridor1 (10 runs): no look-alike corrected, 4 of 4 merges true, ATE inside the bars; LOOP-01/03/04 and MERGE-01 complete under "start-room return corrected wherever detected" (stereo never detects it, place recogniser, `docs/TODO.md`) (user 2026-11-06)
+- [Phase 02]: Loop closing stays off by default (user 2026-11-06; peak RSS about 2x with it); 0.10.0 (SOVERSION 0.10, `TrackingLost` enumerator 5 to 7); full log in PROJECT.md Key Decisions
 
 ### Pending Todos
 
@@ -131,15 +149,17 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 
 ### Blockers/Concerns
 
-- [Phase 2] OPEN DECISION: drift-bound vs verify-before-publish vs both for loops (LOOP-02/03/04). Decide with the user in `/gsd-discuss-phase 2`. Merges need verify-before-publish regardless (no shared world).
-- [Phase 2] Merge integration margins are thin (map 1 holds 10-11 Frames vs keep threshold 10; stereo ratio 1.33-1.40 vs bar 1.5).
+- [Phase 2] Merge integration margins (02-11): map 1 now 24-55 Frames at the loss (asserted >= 20); the 1.25 ratio target is not reached (mono seed 3 1.262, stereo seed 5 1.299), bar stays 1.5; the merge tests added about 110 s to check_all (docs/TODO.md).
 - [Phase 2] The false-loop diagnosis file cited in TODO (`.superpowers/sdd/2026-10-09-loop-closing/false-loop-diagnosis.md`) is git-excluded and absent from the working tree.
+- [Phase 2] Branch `feat/phase2-loop-rejection` (0.10.0) is not merged: it awaits the user's literal "merge and push"; nothing is merged or pushed before that.
+- [Phase 2] Held-out runs (docs/loop-closing-diagnosis.md section 8, `docs/TODO.md`): stereo Tracker backlog dropped on long runs (magistrale1), outlier-share bar noisy on far geometry (0.02-0.25), a probably-true corridor3 mono revisit rejected by the drift gate; corridor1 only is accepted.
 - [Phase 6] LATE-01 contradicts the locked "no late joining" decision (DEC-2026-10-10-8) and needs explicit user approval.
 - [Phases 3-6] Their order and grouping are a planning proposal built from TODO items, not a user decision. Not yet in `docs/ROADMAP.md`; keep the two roadmaps in sync once agreed.
 - [Phase 1] Every audit item is an API break for voyah_jni: bump the minor version, recreate the Conan packages (linux-gcc13 static + shared, android-arm64) and tell the voyah_jni session.
-- [All] Acceptance bars are "to be specced" for most pending requirements; none were invented.
+- [All] Acceptance bars are "to be specced" for most pending requirements; were invented.
 - [All] Flaky tests on record: `GeometryTest.SquaredSampsonErrorScaleIndependent` (unseeded random matrix), `GlobalBundleAdjusterTest.StopInterruptsRunningBa` (test-only hang, now has 5 s deadlines). ASan runs abort in g2o (PLAT-01).
 - [All] No `.planning/config.json` existed: standard granularity and sequential phase ids were assumed.
+- 02-10: SlamTest.StereoGlobalBaRefinesLoop (synthetic stereo seed 3) fails at the default share bar 0.13 (true loop share 0.139-0.171); user decision needed on bar or scene (deferred-items.md)
 
 ## Deferred Items
 
@@ -151,6 +171,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-27T13:49:56.748Z
-Stopped at: Phase 2 context gathered
-Resume file: .planning/phases/02-loop-closing-false-positive-rejection/02-CONTEXT.md
+Last session: 2026-11-06
+Stopped at: Phase 02 complete (PROJECT.md and STATE.md evolved), ready to plan Phase 3; branch feat/phase2-loop-rejection awaits the user's literal "merge and push"
+Resume file: None

@@ -1146,6 +1146,22 @@ double PointsRmsError(const TSequence& sequence, const ProtocolRecorder& recorde
     return std::sqrt((aligned - truth).colwise().squaredNorm().mean());
 }
 
+// The synthetic scenes are small (700 points) and not calibrated against the
+// corridor1 values of the verification (D-08, D-13, D-20): a loop or merge
+// window holds 1265-2073 observations (loops) or 4600-4900 (merges), below the
+// minimum of LoopCorrectionOptions::min_verification_observations (2000), and
+// a true loop reaches an outlier share of 0.17 (stereo seed 3, Frame 18 with 0)
+// against the 0.13 bar. The loop and merge runs turn both off, the minimum to 0
+// and the share bar to 1 (never exceeded), so these tests exercise the
+// mechanics of loop closing, merging and global BA; the bar and the minimum
+// are pinned by MapperOptionsTest and the Mapper's MapperLoopRejectTest /
+// *FewObservationsTest (user decision 2026-11-05).
+mapping::MapperOptions WithoutVerificationBars(mapping::MapperOptions options) {
+    options.loop.min_verification_observations = 0;
+    options.loop.max_outlier_share = 1.0;
+    return options;
+}
+
 constexpr size_t kEndFrames = 20;
 constexpr size_t kScaleSpan = 15;
 
@@ -1162,7 +1178,7 @@ LoopRun RunLoop(const TSequence& sequence, size_t init_frames, bool monocular,
     if (mode == LoopMode::kEssentialGraph) global_ba_options.enabled = false;
     ProtocolRecorder recorder;
     RunCounts counts;
-    RunSequence(sequence, init_frames, mapper_options, recorder, counts,
+    RunSequence(sequence, init_frames, WithoutVerificationBars(mapper_options), recorder, counts,
                 {.vocabulary = PlaceVocabulary(),
                  .loop_closer_options = loop_closer_options,
                  .global_ba_options = global_ba_options,
@@ -1484,9 +1500,28 @@ test::SyntheticSequenceOptions MergeLoopOptions() {
     return options;
 }
 
+// The Frame density of a merge run (D-16, plan 02-11). With the defaults map 1
+// held 9-11 Frames at the loss against min_frames_to_keep (10): the keyframe
+// rule creates one Frame per about 13 frames, and the Mapper culls the
+// redundant ones (KeyFrameOptions::max_interval does not bind: the Mapper's
+// backlog is empty in lock step, so the inlier ratio decides). A higher ratio
+// creates Frames more often (ratio_stereo 1.0: nearly every tracked frame;
+// ratio_mono 0.93; 0.92 and 0.91 leave mono seeds at ratios of 1.4-1.7) and none is
+// culled as redundant (a ratio above 1 is never reached), which puts map 1 at
+// 24-32 Frames in stereo and 41-55 in mono. Test scenario only: the defaults
+// of KeyFrameOptions and MapQualityOptions are unchanged. The price is run
+// time: mono seeds 1-5 take about 2 min, stereo about 1.5 min (Debug -O2).
+mapping::MapperOptions MergeMapperOptions() {
+    mapping::MapperOptions options;
+    options.keyframe.ratio_mono = 0.93;
+    options.keyframe.ratio_stereo = 1.0;
+    options.map_quality.redundancy_ratio = 1.01;
+    return options;
+}
+
 // The blackout of a merge run: frames 140-165 (1.3 s), once map 1 has at
-// least min_frames_to_keep (10) Frames (measured 10-11: a thin margin, see
-// docs/TODO.md), and longer than MergeTrackerOptions' recently_lost_seconds,
+// least 2 * min_frames_to_keep (20) Frames (D-16: measured 24-55 with
+// MergeMapperOptions), and longer than MergeTrackerOptions' recently_lost_seconds,
 // so map 1 is lost for good and kept inactive; map 2 starts after it (stereo
 // at frame 166, mono about frame 174) in the area beyond map 1's, and
 // returns to map 1's area from frame 240 on.
@@ -1545,7 +1580,7 @@ MergeRun RunMerge(const TSequence& sequence, size_t init_frames, bool monocular,
     loop_closer_options.enabled = true;  // merging is part of loop closing
     ProtocolRecorder recorder;
     MergeRun run;
-    RunSequence(sequence, init_frames, mapper_options, recorder, run.counts,
+    RunSequence(sequence, init_frames, WithoutVerificationBars(mapper_options), recorder, run.counts,
                 {.tracker_options = MergeTrackerOptions(),
                  .vocabulary = PlaceVocabulary(),
                  .blackout = blackout,
@@ -1656,7 +1691,9 @@ MergeRun RunMerge(const TSequence& sequence, size_t init_frames, bool monocular,
 // live map, map 1, holding Frames of both parts; no tracking loss across the
 // merge (no TrackingLost after the blackout, every frame from map 2's start
 // tracked, the first after the merge included) and tracking to the end; and a
-// whole-run error at most 1.5x the baseline's. Records the numbers under
+// whole-run error at most 1.5x the baseline's (D-16 asked for 1.25x: not met by
+// every seed, see the measured comments above the tests and docs/TODO.md; the
+// bar is not loosened). Records the numbers under
 // `seed`; returns the merge run.
 template <typename TSequence>
 MergeRun ExpectMergesMaps(const TSequence& sequence, uint32_t seed, size_t init_frames, bool monocular,
@@ -1676,7 +1713,9 @@ MergeRun ExpectMergesMaps(const TSequence& sequence, uint32_t seed, size_t init_
     EXPECT_EQ(merged.maps_created, (std::vector<uint32_t>{1, 2}));
     EXPECT_EQ(merged.num_merges, 1u);
     EXPECT_EQ(merged.live_maps, std::vector<uint32_t>{1});  // the target survives
-    EXPECT_GT(merged.frames_before, 0u);
+    // D-16: map 1 holds at least twice the keep threshold at the loss, so one
+    // Frame fewer does not turn the scenario into a discarded map.
+    EXPECT_GE(merged.frames_before, 2 * mapping::AtlasOptions{}.min_frames_to_keep);
     EXPECT_GT(merged.frames_after, 0u);
     EXPECT_EQ(merged.lost_after_blackout, 0u);
     EXPECT_EQ(merged.untracked_after_start, 0u);
@@ -1716,7 +1755,7 @@ MergeRun ExpectMergesMaps(const TSequence& sequence, uint32_t seed, size_t init_
 // it is discarded as before the Atlas, whatever its size; with loop closing
 // the same loss keeps it (it is then merged: MonoMergesMaps).
 TEST(SlamTest, LostMapsDiscardedWithoutLoopClosing) {
-    mapping::MapperOptions mapper_options;
+    mapping::MapperOptions mapper_options = MergeMapperOptions();
     mapper_options.initializer.reconstruction.min_parallax_deg = 4.0;  // as MonoClosesLoop
     test::SyntheticSequenceOptions options = MergeLoopOptions();
     options.seed = 1;
@@ -1741,17 +1780,18 @@ TEST(SlamTest, LostMapsDiscardedWithoutLoopClosing) {
     EXPECT_EQ(merged.live_maps, std::vector<uint32_t>{1});
 }
 
-// Measured (2026-10-11, three runs; whole-run error merged / baseline, ratio,
-// the merge's query frame and Sim3 scale): seed 1 0.0109-0.0130 / 0.0101 m
-// (1.08-1.29x, frame 303, scale 0.862); seed 2 0.0054 / 0.0086 m (0.63x,
-// 311, 0.882); seed 3 0.0074 / 0.0056 m (1.31x, 294, 0.919). The first frame
-// after the merge is tracked by the motion model in every run. With the
-// blackout at frames 160-185 instead (one run, not adopted): 0.81 / 4.84 /
-// 3.30x, map 2's own open-loop drift (docs/TODO.md).
+// With MergeMapperOptions (D-16). Measured (2026-11-06, three runs, identical
+// to three digits; Frames of map 1 at the loss, whole-run error merged /
+// baseline): seed 1 55 Frames, 1.106x; seed 2 41, 1.054x; seed 3 52, 1.262x;
+// seed 4 51, 0.963x; seed 5 53, 0.948x. The bar is 1.5x: seed 3 is above the
+// 1.25x D-16 asked for (docs/TODO.md). Before (default Frame density,
+// 2026-10-11, seeds 1-3): 9-11 Frames, 0.63-1.31x. With the blackout at
+// frames 160-185 instead (one run, not adopted): 0.81 / 4.84 / 3.30x, map 2's
+// own open-loop drift (docs/TODO.md).
 TEST(SlamTest, MonoMergesMaps) {
-    mapping::MapperOptions mapper_options;
+    mapping::MapperOptions mapper_options = MergeMapperOptions();
     mapper_options.initializer.reconstruction.min_parallax_deg = 4.0;  // as MonoClosesLoop
-    for (uint32_t seed = 1; seed <= 3; ++seed) {
+    for (uint32_t seed = 1; seed <= 5; ++seed) {
         SCOPED_TRACE("seed " + std::to_string(seed));
         test::SyntheticSequenceOptions options = MergeLoopOptions();
         options.seed = seed;
@@ -1761,14 +1801,17 @@ TEST(SlamTest, MonoMergesMaps) {
     }
 }
 
-// Measured (2026-10-11, three runs): seed 1 0.0046-0.0047 / 0.0052 m
-// (0.90x, frame 310); seed 2 0.0041-0.0043 / 0.0031 m (1.33-1.40x, 322);
-// seed 3 0.0048-0.0050 / 0.0046 m (1.02-1.08x, 315). Blackout at 160-185
-// (one run, not adopted): 1.13 / 1.61 / 0.85x.
+// With MergeMapperOptions (D-16). Measured (2026-11-06, three runs, identical
+// except seed 2's ratio; Frames of map 1 at the loss, whole-run error merged /
+// baseline): seed 1 24 Frames, 0.942x; seed 2 26, 0.956-0.961x; seed 3 31,
+// 0.781x; seed 4 32, 1.220x; seed 5 27, 1.299x. The bar is 1.5x: seed 5 is
+// above the 1.25x D-16 asked for (docs/TODO.md). Before (default Frame
+// density, 2026-10-11, seeds 1-3): 10-11 Frames, 0.90-1.40x. Blackout at
+// 160-185 (one run, not adopted): 1.13 / 1.61 / 0.85x.
 TEST(SlamTest, StereoMergesMaps) {
-    mapping::MapperOptions mapper_options;
+    mapping::MapperOptions mapper_options = MergeMapperOptions();
     mapper_options.initializer.stereo_min_features = 150;  // as StereoClosesLoop
-    for (uint32_t seed = 1; seed <= 3; ++seed) {
+    for (uint32_t seed = 1; seed <= 5; ++seed) {
         SCOPED_TRACE("seed " + std::to_string(seed));
         test::SyntheticStereoSequenceOptions options;
         options.trajectory = MergeLoopOptions();

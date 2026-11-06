@@ -4,7 +4,9 @@
 #include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -20,6 +22,7 @@
 #include <voyahslam/events/global_ba_finished.h>
 #include <voyahslam/events/initialization_measurement.h>
 #include <voyahslam/events/loop_detected.h>
+#include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/map_transaction.h>
 #include <voyahslam/events/tracking_lost.h>
 #include <voyahslam/events/worker_thread.h>
@@ -59,6 +62,45 @@ struct LoopCorrectionOptions {
     // match Frame is kept regardless).
     size_t min_essential_weight = 100;
     int essential_iterations = 20;  // Levenberg-Marquardt iterations
+    // Verify before publish (LOOP-03, user decision 2026-10-27). A correction
+    // is built on a copy of the map; the share of observations of the query
+    // and match windows that fail the local BA's chi-square test after the
+    // essential graph (raw pixels, 5.991 mono / 7.815 stereo, or a depth <= 0)
+    // is measured. A correction above this share (a share equal to it is
+    // accepted) is dropped and announced as events::LoopRejected; so is one that
+    // cannot be evaluated. One bar for loops and merges (D-09); a merge is
+    // judged on the weld's own share (WeldWindows, before it removes outliers).
+    // Ours, measured on corridor1 (D-08; plan 02-09 dry runs of the uncorrected
+    // map, docs/loop-closing-diagnosis.md section 7): 0.13. Largest true share
+    // 0.1089 mono (bar 1.19x above it), 0.0820 stereo (1.58x); smallest false
+    // share 0.1679 mono (1.29x above the bar), 0.4505 stereo (3.5x). True merge
+    // weld shares <= 0.044 mono, <= 0.040 stereo (3x below the bar); the
+    // look-alike merges measured (0.007-0.019) pass, so a first merge has no
+    // protection beyond the visual gates. Fraction in [0, 1].
+    double max_outlier_share = 0.13;
+    // A loop or merge whose verified windows hold fewer observations than this
+    // cannot be judged and is dropped as events::LoopRejectionReason::
+    // TooFewObservations (fail closed, D-20); such a rejection is not
+    // remembered (neither by the Mapper's recently-rejected guard nor by the
+    // LoopCloser), so a repeat of the place is attempted again with the Frames
+    // added since. Ours, measured on corridor1 (D-20): 2000; the smallest true
+    // attempt had 4878 observations mono (2.4x), 9128 stereo (4.6x). 0 judges
+    // any evaluated correction.
+    size_t min_verification_observations = 2000;
+    // Measurement mode, not for production: every loop and merge that passes the
+    // guards is attempted on the copy, measured and always discarded, announced as
+    // LoopRejected with reason DryRun (the shares and the observation count say
+    // what was measured). The map never changes, so true returns and look-alikes
+    // are measured on the uncorrected map; the LoopCloser ignores DryRun, so it
+    // keeps detecting on that map. Discards are counted in num_corrections_rejected().
+    bool dry_run = false;
+    // The Mapper ignores a LoopDetected whose query is a recently rejected query
+    // (or covisible with it) and whose match is in that rejection's match window
+    // (events the LoopCloser published before it saw the rejection), before any
+    // copy. At most this many rejections (dry-run discards included) are kept,
+    // oldest forgotten first; 0 disables the guard. TooFewObservations rejections
+    // are not kept (they are retried).
+    size_t max_recent_rejections = 64;
 };
 
 // The Atlas (map-merging spec sections 1, 5). Values from ORB-SLAM3.
@@ -252,6 +294,11 @@ public:
     }
     // Merges applied (map merging).
     [[nodiscard]] size_t num_merges() const { return num_merges_.load(std::memory_order_acquire); }
+    // Corrections dropped by the verification (events::LoopRejected published),
+    // in total. Any thread.
+    [[nodiscard]] size_t num_corrections_rejected() const {
+        return num_corrections_rejected_.load(std::memory_order_acquire);
+    }
 
 private:
     friend struct MapperTestAccess;
@@ -354,6 +401,111 @@ private:
         return active_state_ != nullptr ? *active_state_ : kEmptyMap;
     }
     inline static const MapState kEmptyMap;
+
+    // A correction's scratch map (loop closing, LOOP-03 verify before publish):
+    // a copy of the active MapState that Active() is redirected to, so every
+    // step of the correction (which writes the map in place) edits the copy.
+    // Commit() moves the copy into the live map; leaving the scope without it
+    // drops the copy and the live map is exactly as it was. Mapper thread only.
+    class WorkingCopy {
+    public:
+        explicit WorkingCopy(Mapper& mapper)
+            : mapper_(mapper), live_(mapper.active_state_) {
+            assert(live_ != nullptr);
+            const auto start = std::chrono::steady_clock::now();
+            copy_ = *live_;
+            copy_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            mapper_.active_state_ = &copy_;
+        }
+        ~WorkingCopy() {
+            if (!done_) mapper_.active_state_ = live_;
+        }
+        WorkingCopy(const WorkingCopy&) = delete;
+        WorkingCopy& operator=(const WorkingCopy&) = delete;
+
+        // The copy becomes the live map; Active() is the live map again.
+        void Commit() {
+            assert(!done_);
+            *live_ = std::move(copy_);
+            mapper_.active_state_ = live_;
+            done_ = true;
+        }
+        // Milliseconds the copy took.
+        [[nodiscard]] double copy_ms() const { return copy_ms_; }
+
+    private:
+        Mapper& mapper_;
+        MapState* live_;
+        MapState copy_;
+        double copy_ms_ = 0.0;
+        bool done_ = false;
+    };
+
+    // A merge's scratch maps (MERGE-01, D-09): copies of the absorbed (active)
+    // map and of the target. The merge absorbs the first into the second and
+    // runs every step with Active() redirected to the target copy; the live
+    // maps, the active map and current_map_id() are not touched until Commit().
+    // Leaving the scope without it drops both copies and restores the active map.
+    // Mapper thread only.
+    class MergeWorkingCopy {
+    public:
+        MergeWorkingCopy(Mapper& mapper, map::MapId absorbed_id, map::MapId target_id)
+            : mapper_(mapper),
+              absorbed_id_(absorbed_id),
+              target_id_(target_id),
+              live_absorbed_(mapper.active_state_),
+              live_target_(&mapper.maps_.at(target_id)),
+              saved_active_(mapper.active_) {
+            assert(live_absorbed_ != nullptr && live_absorbed_ != live_target_);
+            const auto start = std::chrono::steady_clock::now();
+            target_ = *live_target_;
+            absorbed_ = *live_absorbed_;
+            copy_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        }
+        ~MergeWorkingCopy() {
+            if (!done_) {
+                mapper_.active_ = saved_active_;
+                mapper_.active_state_ = live_absorbed_;
+            }
+        }
+        MergeWorkingCopy(const MergeWorkingCopy&) = delete;
+        MergeWorkingCopy& operator=(const MergeWorkingCopy&) = delete;
+
+        [[nodiscard]] MapState& absorbed() { return absorbed_; }
+        [[nodiscard]] MapState& target() { return target_; }
+        // After AbsorbMap(absorbed(), target()): the target copy is the active map
+        // (the live maps and current_map_id() are as they were).
+        void SwitchToTarget() {
+            mapper_.active_ = target_id_;
+            mapper_.active_state_ = &target_;
+        }
+        // The merge is accepted: the target copy becomes the target map, the
+        // absorbed map is gone, the target is the active map. The live absorbed
+        // map is invalid afterwards.
+        void Commit() {
+            assert(!done_);
+            *live_target_ = std::move(target_);
+            mapper_.maps_.erase(absorbed_id_);
+            mapper_.active_ = target_id_;
+            mapper_.active_state_ = live_target_;
+            mapper_.current_map_id_.store(target_id_, std::memory_order_release);
+            done_ = true;
+        }
+        // Milliseconds both copies took.
+        [[nodiscard]] double copy_ms() const { return copy_ms_; }
+
+    private:
+        Mapper& mapper_;
+        map::MapId absorbed_id_;
+        map::MapId target_id_;
+        MapState* live_absorbed_;
+        MapState* live_target_;
+        std::optional<map::MapId> saved_active_;
+        MapState absorbed_;
+        MapState target_;
+        double copy_ms_ = 0.0;
+        bool done_ = false;
+    };
 
     // Marks in superseded_ each FrameTracked of batch_ that is followed in the
     // batch by a FrameTracked or a final TrackingLost of the same map.
@@ -606,6 +758,44 @@ private:
     // never detects such a candidate), or a loop edge links the query's window
     // to the match's.
     [[nodiscard]] bool IsClosedLoop(map::FrameId query, map::FrameId match) const;
+    // What the verification measures over a set of Frames: their observations
+    // run through the local BA's chi-square test with every Frame fixed.
+    struct CorrectionCheck {
+        double outlier_share = 0.0;
+        size_t num_observations = 0;
+        size_t num_outliers = 0;
+        bool evaluated = false;  // false: no observation, or BundleAdjust failed
+    };
+    // The share of outlier observations of `frames` in the active map: an
+    // evaluate-only BundleAdjust (no iteration) of the Frames at their poses, all
+    // fixed, their alive points and only their observations; outlier =
+    // BaResult::inlier false.
+    [[nodiscard]] CorrectionCheck MeasureOutliers(const std::vector<map::FrameId>& frames) const;
+    // The verdict on a correction's check, one rule for loops and merges (D-09):
+    // nullopt accepts it; a check that could not be evaluated fails closed
+    // (EvaluationFailed, D-20); a share above loop.max_outlier_share (a share equal
+    // to it is accepted) is OutlierShare.
+    [[nodiscard]] std::optional<events::LoopRejectionReason> Verdict(const CorrectionCheck& check) const;
+    // A rejected (or dry-run) correction's place pair, kept so that a queued repeat
+    // of it is ignored before it pays for a copy: the query, its map, the match map
+    // and the match's window.
+    struct RecentRejection {
+        map::MapId query_map;
+        map::MapId match_map;
+        map::FrameId query;
+        std::set<map::FrameId> match_window;
+    };
+    // `event` repeats a recent rejection: same maps, its match in the stored match
+    // window, its query the stored query or covisible with it in the active map.
+    [[nodiscard]] bool RecentlyRejected(const events::LoopDetected& event) const;
+    // Remembers the rejection of `event` (whose match window was `match_window`),
+    // keeping at most loop.max_recent_rejections.
+    void RememberRejection(const events::LoopDetected& event, const std::vector<map::FrameId>& match_window);
+    // Publishes a LoopRejected for a dropped correction of `kind` (map_id = the
+    // query map) and counts it.
+    void PublishRejection(const events::LoopDetected& event, events::LoopKind kind,
+                          events::LoopRejectionReason reason, const CorrectionCheck& after,
+                          const CorrectionCheck& before, double query_timestamp, double match_timestamp);
     // Steps 2-3 (CorrectLoop), the start of every correction: resets the
     // transaction scratch state (ResetTransactionScratch) that FuseLoopPoints
     // and FinishCorrection build on, so the steps must run in order on one
@@ -691,9 +881,13 @@ private:
     // window, merge window)): BundleAdjust of the `free` and `fixed` Frames
     // with every point they observe, through their observations only. Poses
     // and points are applied; outlier observations are removed once the robust
-    // stage has finished, and their points appended to `out_changed`.
-    void WeldWindows(const std::vector<map::FrameId>& free, const std::vector<map::FrameId>& fixed,
-                     events::MapTransaction<TFeatureExtractor>& out_event, std::vector<map::MapPointId>& out_changed);
+    // stage has finished, and their points appended to `out_changed`. Returns
+    // the weld's own check: its observations and the share of them that the BA
+    // marked outliers, counted before any is removed (a share measured after
+    // the removal under-reports); not evaluated if the BA did not run or failed.
+    CorrectionCheck WeldWindows(const std::vector<map::FrameId>& free, const std::vector<map::FrameId>& fixed,
+                                events::MapTransaction<TFeatureExtractor>& out_event,
+                                std::vector<map::MapPointId>& out_changed);
     // Step 6: each Frame of `absorbed_frames` outside the window takes the
     // merge similarity as CorrectWindow gives it, its points moving with their
     // reference Frame; then the essential graph of the absorbed Frames (the
@@ -742,6 +936,8 @@ private:
     std::atomic<size_t> num_global_ba_merges_{0};
     std::atomic<size_t> num_global_ba_rejected_{0};
     std::atomic<size_t> num_merges_{0};
+    std::atomic<size_t> num_corrections_rejected_{0};
+    std::deque<RecentRejection> recent_rejections_;  // oldest first; Mapper thread only
 
     std::atomic<MapperState> state_{MapperState::Initializing};  // Mapping iff a map is active
     // The map last made active (0 before the first): the active one while

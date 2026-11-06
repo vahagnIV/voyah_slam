@@ -14,11 +14,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <voyahslam/features/instantiation.h>
 #include <voyahslam/geometry/sim3.h>
 #include <voyahslam/map/point_statistics.h>
 #include <voyahslam/mapping/mapper.h>
+#include <voyahslam/optimization/bundle_adjustment.h>
 #include <voyahslam/optimization/essential_graph.h>
 #include "mapping/mapper_internal.h"
 
@@ -56,18 +58,40 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
         log_->debug("LoopDetected {} -> {}: loop already closed, ignored", query.value, match.value);
         return;
     }
+    // The LoopCloser may have published this place pair again before it saw the
+    // Mapper reject it: no copy for a repeat.
+    if (RecentlyRejected(event)) {
+        log_->debug("LoopDetected {} -> {}: region rejected recently, ignored", query.value, match.value);
+        return;
+    }
     const bool fix_scale = detail::BinocularOf<TFeatureExtractor>(query_record->frame.measurement()) != nullptr;
 
-    auto corrected = CreateTransaction();
-    corrected->map_epoch = ++Active().map_epoch;
-    const size_t num_points_before = Active().map_points.size();
-
     // 1. The window: the query and its connected Frames (CorrectLoop calls
-    // GetVectorCovisibleKeyFrames after UpdateConnections).
+    // GetVectorCovisibleKeyFrames after UpdateConnections). The verified
+    // Frames are those and the match's window.
     std::vector<map::FrameId> window = {query};
     for (const map::FrameId frame : Connected(query)) {
         window.push_back(frame);
     }
+    std::vector<map::FrameId> verified = window;
+    const std::vector<map::FrameId> match_window = MatchWindow(match);
+    for (const map::FrameId frame : match_window) {
+        if (std::find(verified.begin(), verified.end(), frame) == verified.end()) {
+            verified.push_back(frame);
+        }
+    }
+
+    // Verify before publish (LOOP-03, D-06): the correction edits the map in
+    // place, so it runs on a copy that Active() is redirected to. Accepted, the
+    // copy becomes the map; dropped, the live map is exactly as it was.
+    std::optional<WorkingCopy> work;
+    work.emplace(*this);
+    const double copy_ms = work->copy_ms();
+    auto corrected = CreateTransaction();
+    corrected->map_epoch = ++Active().map_epoch;
+    const size_t num_points_before = Active().map_points.size();
+    const CorrectionCheck before = MeasureOutliers(verified);
+
     // 2.-3. Window poses and points.
     const geometry::Sim3 S_query_world =
         geometry::Compose(event.S_query_match, ToSim3(FindKeyFrame(match)->pose()));
@@ -87,18 +111,211 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
     }(), *corrected);
     // 5.-6. Loop connections and the essential graph.
     OptimizeGraph(correction, match, fix_scale, *corrected);
+
+    // The verdict. A correction that cannot be evaluated fails closed (D-20).
+    const CorrectionCheck after = MeasureOutliers(verified);
+    const auto timestamp_of = [this](map::FrameId frame) {
+        return std::visit([](const auto& measurement) { return measurement.timestamp(); },
+                          FindKeyFrame(frame)->measurement());
+    };
+    const double max_share = options_.loop.max_outlier_share;
+    const std::optional<events::LoopRejectionReason> verdict = Verdict(after);
+    const bool dry_run = options_.loop.dry_run;
+    if (verdict || dry_run) {
+        // Dropped, or only measured (a dry run discards whatever the verdict was).
+        const events::LoopRejectionReason reason = dry_run ? events::LoopRejectionReason::DryRun : *verdict;
+        // Nothing of it was published: the copy goes, the transaction is not
+        // one that was built (num_transactions_built() counts published ones).
+        const double query_timestamp = timestamp_of(query);
+        const double match_timestamp = timestamp_of(match);
+        work.reset();
+        num_transactions_built_.fetch_sub(1, std::memory_order_acq_rel);
+        ResetTransactionScratch();
+        PublishRejection(event, events::LoopKind::Loop, reason, after, before, query_timestamp, match_timestamp);
+        // Too thin to judge says nothing about the place: more Frames add
+        // observations, so a repeat is attempted again (plan 02-09 decision g).
+        if (reason != events::LoopRejectionReason::TooFewObservations) {
+            RememberRejection(event, match_window);
+        }
+        if (dry_run) {
+            log_->info(
+                "Loop dry run: Frame {} (t={:.3f}) with Frame {} (t={:.3f}): verdict {}, outlier share {:.4f} "
+                "(before {:.4f}) of {} observations, bar {:.4f}, minimum {} observations, work copy {:.1f} ms, "
+                "{:.1f} ms total",
+                query.value, query_timestamp, match.value, match_timestamp, detail::VerdictText(verdict),
+                after.outlier_share, before.outlier_share, after.num_observations, max_share,
+                options_.loop.min_verification_observations, copy_ms, detail::MillisecondsSince(start));
+        } else {
+            log_->info(
+                "Loop rejected: Frame {} (t={:.3f}) with Frame {} (t={:.3f}): {}, outlier share {:.4f} (before "
+                "{:.4f}) of {} observations, bar {:.4f}, work copy {:.1f} ms, {:.1f} ms total",
+                query.value, query_timestamp, match.value, match_timestamp, detail::VerdictText(verdict),
+                after.outlier_share, before.outlier_share, after.num_observations, max_share, copy_ms,
+                detail::MillisecondsSince(start));
+        }
+        return;
+    }
+
     // 7. The loop edge.
     AddLoopEdge(query, match, *corrected);
     // 8. One transaction.
     FinishCorrection(*corrected);
+    const size_t num_merged = losers_.size();
+    work->Commit();
     num_map_points_.store(Active().map_points.size(), std::memory_order_release);
     log_->info(
-        "Loop corrected: Frame {} with Frame {} (scale {:.3f}, fixed scale {}), window {} Frames, {} "
-        "pairs, {} points merged, {} -> {} points, epoch {}, {:.1f} ms",
-        query.value, match.value, event.S_query_match.scale, fix_scale, window.size(),
-        event.matched_points.size(), losers_.size(), num_points_before, Active().map_points.size(), Active().map_epoch,
+        "Loop corrected: Frame {} (t={:.3f}) with Frame {} (t={:.3f}) (scale {:.3f}, fixed scale {}), window {} "
+        "Frames, {} pairs, {} points merged, {} -> {} points, outlier share {:.4f} (before {:.4f}) of {} "
+        "observations, work copy {:.1f} ms, epoch {}, {:.1f} ms",
+        query.value, timestamp_of(query), match.value, timestamp_of(match), event.S_query_match.scale, fix_scale,
+        window.size(), event.matched_points.size(), num_merged, num_points_before, Active().map_points.size(),
+        after.outlier_share, before.outlier_share, after.num_observations, copy_ms, Active().map_epoch,
         detail::MillisecondsSince(start));
     observable_.Notify(std::move(corrected));
+}
+
+template <typename TFeatureExtractor>
+auto Mapper<TFeatureExtractor>::MeasureOutliers(const std::vector<map::FrameId>& frames) const -> CorrectionCheck {
+    // The same observations the local BA tests: raw pixels, sigma_px *
+    // level_scale^level, chi-square 5.991 mono / 7.815 stereo, a depth <= 0 an
+    // outlier. No iteration: every Frame stays at its pose, every point at its
+    // position, and BundleAdjust only reports each observation's chi2 and
+    // inlier flag.
+    std::vector<map::FrameId> alive;
+    std::unordered_map<uint32_t, size_t> frame_index;
+    for (const map::FrameId frame : frames) {
+        if (FindKeyFrame(frame) != nullptr && frame_index.emplace(frame.value, alive.size()).second) {
+            alive.push_back(frame);
+        }
+    }
+    std::vector<map::MapPointId> points;
+    std::unordered_set<uint32_t> seen;
+    for (const map::FrameId frame : alive) {
+        for (const map::MapPointId point : Active().covisibility.Points(frame)) {
+            if (Active().map_points.IsValid(point) && seen.insert(point.value).second) {
+                points.push_back(point);
+            }
+        }
+    }
+    optimization::BaProblem problem;
+    for (const map::FrameId frame : alive) {
+        const TKeyFrame& keyframe = *FindKeyFrame(frame);
+        problem.keyframe_poses.push_back(keyframe.pose());
+        problem.keyframe_fixed.push_back(true);
+        problem.keyframe_cameras.push_back(detail::LeftOf<TFeatureExtractor>(keyframe.measurement()).camera());
+        problem.keyframe_stereo.push_back(detail::BaStereoOf<TFeatureExtractor>(keyframe.measurement()));
+    }
+    problem.points.resize(3, static_cast<Eigen::Index>(points.size()));
+    for (size_t p = 0; p < points.size(); ++p) {
+        problem.points.col(static_cast<Eigen::Index>(p)) = Active().map_points.Position(points[p]);
+        for (const map::PointObservation& observation : Active().covisibility.Observations(points[p])) {
+            const auto k = frame_index.find(observation.frame.value);
+            if (k == frame_index.end()) {
+                continue;  // an observer outside the Frames
+            }
+            problem.observations.push_back(detail::BaObservationOf<TFeatureExtractor>(
+                FindKeyFrame(observation.frame)->measurement(), observation.feature, k->second, p,
+                options_.fuse.sigma_px, options_.fuse.level_scale));
+        }
+    }
+    CorrectionCheck check;
+    if (points.empty() || problem.observations.empty()) {
+        return check;
+    }
+    optimization::BundleAdjustmentOptions ba_options;
+    ba_options.robust_iterations = 0;
+    ba_options.iterations = 0;
+    const optimization::BaResult result = optimization::BundleAdjust(problem, ba_options);
+    if (!result.success || result.inlier.size() != problem.observations.size()) {
+        return check;
+    }
+    check.num_observations = problem.observations.size();
+    check.num_outliers = static_cast<size_t>(std::count(result.inlier.begin(), result.inlier.end(), false));
+    check.outlier_share = static_cast<double>(check.num_outliers) / static_cast<double>(check.num_observations);
+    check.evaluated = true;
+    return check;
+}
+
+template <typename TFeatureExtractor>
+std::optional<events::LoopRejectionReason> Mapper<TFeatureExtractor>::Verdict(const CorrectionCheck& check) const {
+    if (!check.evaluated) {
+        return events::LoopRejectionReason::EvaluationFailed;
+    }
+    if (check.num_observations < options_.loop.min_verification_observations) {
+        return events::LoopRejectionReason::TooFewObservations;
+    }
+    if (check.outlier_share > options_.loop.max_outlier_share) {
+        return events::LoopRejectionReason::OutlierShare;
+    }
+    return std::nullopt;
+}
+
+template <typename TFeatureExtractor>
+bool Mapper<TFeatureExtractor>::RecentlyRejected(const events::LoopDetected& event) const {
+    if (recent_rejections_.empty()) {
+        return false;
+    }
+    // The query's covisible Frames, looked up once if a rejection needs them.
+    std::optional<std::set<map::FrameId>> query_covisible;
+    for (const RecentRejection& rejected : recent_rejections_) {
+        if (rejected.query_map != event.query_map_id || rejected.match_map != event.match_map_id ||
+            !rejected.match_window.contains(event.match_frame)) {
+            continue;
+        }
+        if (rejected.query == event.query_frame) {
+            return true;
+        }
+        if (!query_covisible) {
+            query_covisible.emplace();
+            for (const auto& [frame, shared] :
+                 Active().covisibility.Covisible(event.query_frame, std::numeric_limits<size_t>::max())) {
+                query_covisible->insert(frame);
+            }
+        }
+        if (query_covisible->contains(rejected.query)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename TFeatureExtractor>
+void Mapper<TFeatureExtractor>::RememberRejection(const events::LoopDetected& event,
+                                                  const std::vector<map::FrameId>& match_window) {
+    const size_t capacity = options_.loop.max_recent_rejections;
+    if (capacity == 0) {
+        return;
+    }
+    recent_rejections_.push_back({event.query_map_id, event.match_map_id, event.query_frame,
+                                  std::set<map::FrameId>(match_window.begin(), match_window.end())});
+    while (recent_rejections_.size() > capacity) {
+        recent_rejections_.pop_front();
+    }
+}
+
+template <typename TFeatureExtractor>
+void Mapper<TFeatureExtractor>::PublishRejection(const events::LoopDetected& event, events::LoopKind kind,
+                                                 events::LoopRejectionReason reason, const CorrectionCheck& after,
+                                                 const CorrectionCheck& before, double query_timestamp,
+                                                 double match_timestamp) {
+    auto rejected = std::make_shared<events::LoopRejected>();
+    rejected->map_id = event.query_map_id;
+    rejected->priority = false;
+    rejected->query_map_id = event.query_map_id;
+    rejected->match_map_id = event.match_map_id;
+    rejected->query_frame = event.query_frame;
+    rejected->match_frame = event.match_frame;
+    rejected->query_timestamp = query_timestamp;
+    rejected->match_timestamp = match_timestamp;
+    rejected->kind = kind;
+    rejected->reason = reason;
+    rejected->outlier_share = after.outlier_share;
+    rejected->outlier_share_before = before.outlier_share;
+    rejected->max_outlier_share = options_.loop.max_outlier_share;
+    rejected->num_observations = static_cast<uint32_t>(after.num_observations);
+    rejected->evaluated = after.evaluated;
+    num_corrections_rejected_.fetch_add(1, std::memory_order_acq_rel);
+    observable_.Notify(std::move(rejected));
 }
 
 template <typename TFeatureExtractor>
@@ -389,7 +606,17 @@ void Mapper<TFeatureExtractor>::FinishCorrection(events::MapTransaction<TFeature
         const WindowCorrection&, map::FrameId) const;                                                     \
     template void Mapper<FE>::OptimizeGraph(const WindowCorrection&, map::FrameId, bool,                  \
                                             events::MapTransaction<FE>&);                                 \
-    template void Mapper<FE>::FinishCorrection(events::MapTransaction<FE>&);
+    template void Mapper<FE>::FinishCorrection(events::MapTransaction<FE>&);                              \
+    template Mapper<FE>::CorrectionCheck Mapper<FE>::MeasureOutliers(const std::vector<map::FrameId>&)    \
+        const;                                                                                            \
+    template std::optional<events::LoopRejectionReason> Mapper<FE>::Verdict(const CorrectionCheck&)       \
+        const;                                                                                            \
+    template bool Mapper<FE>::RecentlyRejected(const events::LoopDetected&) const;                        \
+    template void Mapper<FE>::RememberRejection(const events::LoopDetected&,                              \
+                                                const std::vector<map::FrameId>&);                        \
+    template void Mapper<FE>::PublishRejection(const events::LoopDetected&, events::LoopKind,             \
+                                               events::LoopRejectionReason, const CorrectionCheck&,       \
+                                               const CorrectionCheck&, double, double);
 
 INSTANTIATE_MAPPER_LOOP(features::OrbFeatureExtractor)
 
