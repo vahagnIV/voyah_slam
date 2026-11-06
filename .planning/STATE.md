@@ -2,17 +2,17 @@
 gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: Loop-Closing False-Positive Rejection
-status: executing
-stopped_at: Completed 02-12-PLAN.md
-last_updated: "2026-11-06T11:12:03.349Z"
+status: verifying
+stopped_at: Completed 02-13-PLAN.md
+last_updated: "2026-11-06T13:56:55.129Z"
 last_activity: 2026-10-28
 last_activity_desc: Phase 02 execution started
-state_head: 90d114481412616d9a40baf278703c0f2ae8f2f8
+state_head: 344f41843d8c91a4c5ac59df2750e14cd3b7be31
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 36
-  completed_plans: 35
+  completed_plans: 36
   percent: 14
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-10-12)
 
 Phase: 02 (Loop-Closing False-Positive Rejection) — EXECUTING
 Plan: 13 of 13
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-10-28 — Phase 02 execution started
 
 Progress: [█░░░░░░░░░] 14%
@@ -91,6 +91,7 @@ Progress: [█░░░░░░░░░] 14%
 | Phase 02 P10 | 3h | 3 tasks | 14 files |
 | Phase 02 P11 | 2h | 3 tasks | 3 files |
 | Phase 02 P12 | 3.3h (runs 2.3h) | 3 tasks | 3 files |
+| Phase 02 P13 | gates 1.5h | 2 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -157,6 +158,7 @@ Recent decisions affecting current work:
 - [Phase 02]: 02-10: TooFewObservations retried (not remembered), EvaluationFailed remembered; BundleAdjust fails instead of aborting with no free pose
 - [Phase 02]: 02-11: merge tests use MergeMapperOptions (ratio_stereo 1.0, ratio_mono 0.93, no redundancy culling): map 1 holds 24-55 Frames at the loss; ratio bar stays 1.5 (1.25 not met: mono seed 3 1.262, stereo seed 5 1.299)
 - [Phase 02]: 02-12: acceptance on corridor1 (10 runs): no look-alike corrected, one map each, 4 of 4 merges true, mono ATE 0.057-0.127 m (bar 0.5845), stereo 0.108-0.116 m (bar 0.1336); stereo start-room return never detected (not a gate); defaults unchanged, loop closing stays off; requirements not marked complete pending user
+- [Phase 02]: 02-13: package version 0.10.0 (SOVERSION 0.10), TrackingLost enumerator 5 to 7; all release gates green (check_all 910/910, TSan 0 warnings, three conan packages); loop closing stays off by default; nothing merged, branch awaits the user's literal 'merge and push'
 
 ### Pending Todos
 
@@ -184,6 +186,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-06T11:11:57.240Z
-Stopped at: Completed 02-12-PLAN.md
+Last session: 2026-11-06T13:56:55.023Z
+Stopped at: Completed 02-13-PLAN.md
 Resume file: None
