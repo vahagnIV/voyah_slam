@@ -624,6 +624,91 @@ the return. corridor3 stereo lost tracking twice. Both are in `docs/TODO.md`.
 the gates. Follow-ups in `docs/TODO.md`: the app's dropped backlog, stereo throughput, and the share bar's
 spread on far geometry.
 
+## Acceptance (plan 02-12, 2026-11-06)
+
+**The symptom, first.** On full corridor1 with loop closing on and the plan 02-10 defaults, none of the
+five documented look-alikes (2215-2236 vs 692-807, 3210 to 792, 4666 to 4029, 5017 to 2950, and the
+opposite-facing 2262 to 1587) was corrected in any of 10 runs; the start-room return was corrected in
+mono in every run where it was detected (4 of 5) and was never detected in stereo (5 of 5; it stops at
+RANSAC, a place-recogniser limit, so the stereo return is not corrected and this acceptance cannot show
+it); and the ATE with loop closing is below the worst 0.9.2 baseline in every run (mono 0.0928-0.1265 m
+against 0.5845 m, stereo 0.1082-0.1118 m against 0.1336 m). Every run ends with one map and no applied
+merge is false.
+
+- **Setup.** Branch `feat/phase2-loop-rejection` at `4096515` (library code of `b805a8f`, then tests and
+  documents only), Release apps rebuilt, `--rate=0 --vocabulary --loop_closing --loop_csv`, global BA on,
+  one run at a time with nothing else running. Commands:
+
+```
+tools/corridor1_runs.sh mono   accept_mono   3 --loop_closing --loop_csv RUNDIR/loops.csv
+tools/corridor1_runs.sh stereo accept_stereo 3 --loop_closing --loop_csv RUNDIR/loops.csv
+tools/corridor1_runs.sh mono   merge_mono    2 --loop_closing --drop_frames 1500:1700 --loop_csv RUNDIR/loops.csv
+tools/corridor1_runs.sh stereo merge_stereo  2 --loop_closing --drop_frames 1500:1700 --loop_csv RUNDIR/loops.csv
+python3 tools/loop_report.py <run dirs> --dataset $D --reference $R/baseline_stereo/run1/trajectory.txt --mode <mode> --markdown
+```
+
+  Reports: `$HOME/data/voyahslam-runs/phase2/reports/02-12-{accept,merge}_{mono,stereo}[_run<N>].md`.
+
+| run | ATE (bar) | maps | corrected loops / merges | drift-gate rejections | normal gate | Mapper rejections | look-alikes corrected | start room: detected / corrected |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| accept mono 1 | 0.1151 m (0.5845) | 1 | 3 | 6 | 0 | 0 | none | yes / yes (5752->508) |
+| accept mono 2 | 0.0928 m (0.5845) | 1 | 3 | 19 | 0 | 0 | none | yes / yes (5752->508) |
+| accept mono 3 | 0.1265 m (0.5845) | 1 | 4 | 6 | 0 | 0 | none | yes / yes (5751->324) |
+| accept stereo 1 | 0.1083 m (0.1336) | 1 | 4 | 6 | 0 | 0 | none | no / no |
+| accept stereo 2 | 0.1082 m (0.1336) | 1 | 3 | 8 | 0 | 0 | none | no / no |
+| accept stereo 3 | 0.1118 m (0.1336) | 1 | 4 | 4 | 0 | 0 | none | no / no |
+| merge mono 1 | 0.1062 m (0.5845) | 1 | 3 loops + 1 merge | 9 | 0 | 0 | none | yes / yes (5752->508) |
+| merge mono 2 | 0.0569 m (0.5845) | 1 | 3 loops + 1 merge | 6 | 0 | 0 | none | no / no |
+| merge stereo 1 | 0.1160 m (0.1336) | 1 | 4 loops + 1 merge | 6 | 0 | 0 | none | no / no |
+| merge stereo 2 | 0.1110 m (0.1336) | 1 | 3 loops + 1 merge | 5 | 0 | 0 | none | no / no |
+
+Wall time and peak RSS: mono 528-570 s, 2.32-2.43 GB; stereo 1079-1132 s, 2.88-2.97 GB (baselines: mono
+513-557 s and 0.89-0.99 GB, stereo 1082-1116 s and 1.46-1.50 GB). Every `app.log` has an `atlas:` line and
+no `terminate called` and no `BA failed`.
+
+### Look-alikes
+The drift gate stopped the same-heading look-alikes before the verification: translation / path 0.16 to
+0.58 against the bar 0.05 (3.2x to 11.6x), for example mono 2211-2226 -> 690-791 (15 m, 0.20), 3204-3215 ->
+783-791 (22 m, 0.20), 3504-3507 -> 698-704 (30 m, 0.22), stereo 5017-5028 -> 2947-2962 (30 m, 0.27),
+4669-4730 -> 4032-4094 (22 m, 0.57-0.58), 3429 -> 1362 (23 m, 0.23). The opposite-facing pairs
+(2262-2269 -> 1587-1590, 4525-4530 -> 1365-1367, 3880-3882 -> 3131-3269, 3747 -> 3507) stop at
+rotation 180 degrees (bound 5). One drift-gate rejection in each of three stereo runs
+(4694-4697 -> 634) is a place the reference puts 0.8-1.0 m apart but the camera faces 174-176 degrees
+away: opposite-facing, not a true return. The Mapper rejected no correction, so no share was ever needed
+against a look-alike in these runs. "Between" class corrections (ref 1.0-1.14 m: stereo 4143->1893,
+5028->552) are not look-alikes (false is at least 2 m); mono corrects the same places at 0.72-0.84 m.
+
+### Start room return
+Mono: corrected in accept runs 1-3 and merge run 1 (query 5751-5752, match 324-508), with translation /
+path 0.000, rotation 0.64-0.84 degrees, share 0.022-0.034; not detected in merge mono run 2 (no record of
+the pair passes RANSAC, no rejection either). Stereo: not detected in any of the 5 runs, as in the dry
+runs (section 7.4). Nothing in the gates stops it.
+
+### Margins of section 7 on the acceptance runs
+No true correction was rejected by a bound or the share bar. The largest accepted share is 0.0610 (mono)
+and 0.0630 (stereo), 2.1x under 0.13 (section 7.3: 1.19x on the dry runs, which counted attempts not
+gated by the drift bound); the largest true `|log s|` 0.1109 (bar 0.5, 4.5x), rotation 1.09 degrees (bar
+5, 4.6x), translation / path 0.0066 on 22 m and 0.007 on a short path of 2.90 map units (bar 0.05, 7x:
+the first short true loop seen, accepted). The thin mono margins did not bite in five mono runs; the
+largest true share of the dry runs (0.1089) did not recur.
+
+### Merges
+Each M4 run lost map 1 to the blackout (3 RecentlyLost, 1 Lost) and merged map 2 into map 1 about 4 s
+(wall) later: mono 1782->1428 and 1782->1420 (0.76 and 0.88 m on the reference, weld share 0.0019 and
+0.0012), stereo 1784->1431 and 1784->1426 (0.63 and 0.67 m, weld 0.0020 and 0.0020); 229-336 ms each,
+work copy 12-14 ms. All four are class true (no false merge). The surviving map is the only map, so the
+default ATE is its ATE (0.0569-0.1160 m; 2026-10-11: 0.448 / 0.664 m mono and 20 m stereo after a false
+loop). `summary.tsv` counts 3 `merged into map` lines per merge (Mapper and two Tracker lines); the atlas
+reports 1 merge per run.
+
+### Normal gate retest
+The normal gate rejected no record in any of the 10 runs, so its rejections of true returns are 0
+(70 mono, 178 and 188 stereo on 2026-10-09, after a false correction). The gate is unchanged.
+
+### Not shown here
+A look-alike first merge still has no measured protection (section 7.5); the stereo start-room return is
+not detected; loop closing stays off by default (DEC-2026-10-10-1).
+
 ## Appendix: the margin computation
 
 The margins of section 5 come from this computation over the `loops.csv` files (it imports

@@ -465,7 +465,7 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       smoke): 202–247 ms per merge (windows 25–30 / 26 Frames); a local BA
       or a `FrameTracked` waits that long. Make it interruptible if merges
       on larger windows take longer.
-- [ ] **Hypothesis-independent check for merges (step 6):** the normal gate
+- [x] **Hypothesis-independent check for merges (step 6):** the normal gate
       is not applied to merges (ruling 2026-10-10: the two maps' worlds are
       related only by the merge hypothesis), so false-merge protection is
       weaker than for loops. Candidates: a gravity / up-direction
@@ -477,6 +477,11 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       `LoopRejected`); verify-before-publish for merges is implemented
       (plan 02-05, on copies of both maps, gated on the weld's own outlier
       share); ticked when the merge smoke of plan 02-12 shows no false merge.
+      **Ticked (plan 02-12, 2026-11-06):** the merge smoke (2 mono + 2 stereo,
+      `--drop_frames 1500:1700`) applied 4 merges, all class true (ref
+      0.63-0.88 m, weld share 0.0012-0.0020 against the bar 0.13); no false
+      merge. The residual risk, a look-alike FIRST merge, stays in its own item
+      below (none was seen, none is protected).
 - [x] **`BundleAdjust` aborts when the plain stage keeps only edges of fixed
       Frames (found in plan 02-05):** a merge whose point pairs are all wrong
       makes the robust stage deactivate every edge of the free window, and g2o
@@ -514,7 +519,9 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       bound is the pure rate 0.05 x path in both modes (floor 0). The
       shortest true paths measured are 19.5 map units (mono) and 4.95 m
       (stereo), where true translation / path is still far below 0.05, so the
-      data cannot say whether a floor is needed. If a short true loop is
+      data cannot say whether a floor is needed. Plan 02-12 (2026-11-06) saw a
+      shorter one accepted: mono 2026->1930, path 2.90 map units, translation /
+      path 0.007 (7x under the bar). If a short true loop is
       rejected by the translation bound, add a floor (the fitted option (b) of
       `docs/loop-closing-diagnosis.md` section 5.1 was 12 median Frame
       spacings).
@@ -532,6 +539,8 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       candidates each get through, in run 3 none of 64 does. This is a place
       recogniser limit, not a Phase 2 gate. Plan 02-12 cannot show a corrected
       stereo start room return, and the mono one only when it is detected.
+      **Plan 02-12 (2026-11-06):** stereo not detected in 5 of 5 runs; mono
+      detected and corrected in 4 of 5 runs (accept 3 of 3, merge 1 of 2).
 - [ ] **Thin mono margins of the chosen defaults (plan 02-09, third mono
       run):** outlier share bar 0.13 sits 1.19x above the largest true share
       (0.1089) and 1.29x below the smallest false; the scale guard 0.25 sits
@@ -539,6 +548,11 @@ Spec `docs/superpowers/specs/2026-10-09-loop-closing-design.md`; DESIGN
       degrees 2.84x above the largest true (1.76). Check in the plan 02-12
       acceptance runs that no true return is dropped by them
       (`docs/loop-closing-diagnosis.md` section 7).
+      **Checked in plan 02-12 (2026-11-06, 5 mono runs, mono scale guard now
+      0.5):** no true return dropped; largest accepted share 0.0610 (2.1x
+      under 0.13), largest true `|log s|` 0.1109 (4.5x), rotation 1.09 degrees
+      (4.6x). Stays open: the dry runs' true share tail (0.1089) did not recur
+      in these runs, but only 5 mono runs support it.
 - [ ] **The full_slam apps drop the Tracker's backlog at the end of the input
       (held-out runs, 2026-11-05):** magistrale1 stereo (dry run, `--rate=0`)
       fed all 15447 frames but the Tracker had handled 8161 (408 s of 772 s)
@@ -789,7 +803,14 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
 
 ## TUM-VI tuning (roadmap step 6)
 
-- [ ] **First: reject same-heading look-alikes in loop closing.** On
+- [x] **First: reject same-heading look-alikes in loop closing.** Done in
+      Phase 2 (plans 02-03 to 02-10); acceptance plan 02-12 (2026-11-06, 10
+      corridor1 runs, DESIGN "Smoke, look-alike rejection (Phase 2, 0.10.0)"):
+      no documented look-alike corrected in any run, every run one map, mono
+      ATE 0.057-0.127 m and stereo 0.108-0.116 m against the bars 0.5845 /
+      0.1336 m, the normal gate rejected 0 true returns (70 / 178 / 188 on
+      2026-10-09). The stereo start-room return is not detected (item below),
+      so it is not corrected. Original item: On
       corridor1, a regular corridor pattern repeats 7–30 m apart with the
       same heading. Examples:
       - frames 2215–2236 against 692–807 (14.9 m apart);
@@ -824,6 +845,10 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
       Implemented in Phase 2 plan 02-06 (`MeasureDrift` / `ExceedsDrift`, bounds
       in `LoopCloserOptions::monocular_drift` / `binocular_drift`, infinite
       until measured); the defaults are measured in plans 02-09 / 02-10.
+      **Ticked with the acceptance of plan 02-12 (2026-11-06):** the drift
+      gate stopped 4-19 records per run in 10 corridor1 runs, none of the five
+      documented look-alikes was corrected, and no true correction was rejected
+      by a bound (DESIGN "Smoke, look-alike rejection (Phase 2, 0.10.0)").
       Original item:
       Reject a loop whose correction cannot be explained by drift. Compare
       the loop's Sim3 with the map's own estimate of the query–match pose,
@@ -844,6 +869,13 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
         idea.
       - **Merges:** the check does not apply, because two maps share no
         world. They need verify-before-publish instead (item 2 above).
+- [ ] **Switching loop closing on by default needs the user's explicit
+      approval (DEC-2026-10-10-1).** Phase 2's acceptance numbers are in DESIGN
+      ("Smoke, look-alike rejection (Phase 2, 0.10.0)"): 10 corridor1 runs, no
+      look-alike corrected, ATE below the worst baseline, one map each, no false
+      merge. The cost to weigh: peak RSS 2.3-2.4 GB mono and 2.9-3.0 GB stereo
+      with loop closing (2.4x / 2.0x of the baselines), and the stereo
+      start-room return is not detected. Deferred idea, not done in Phase 2.
 - [ ] **Remove the normal gate if drift consistency makes it redundant.**
       Decide on the corridor1 numbers in a later phase (Phase 2 D-04, deferred):
       if the normal gate rejects nothing the drift gate does not, drop it and

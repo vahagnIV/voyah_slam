@@ -2462,16 +2462,23 @@ its order. Global BA is step 4c (see "Global BA"), map merging step 5 (the merge
   the integration tests the end error with loop closing is 0.04–0.15 of the
   error without, with the scale drift corrected. On corridor1, stereo loops
   between nearby views correct in 231–688 ms with a clean next BA.
-- *What fails:* on corridor1 it makes the ATE worse. Same-heading
-  look-alikes (a corridor pattern repeating 7–30 m apart) pass every gate,
-  and correcting one breaks the map. Mono goes from 0.341 / 0.500 m without
-  to 0.679 / 0.669 m with; stereo from 0.098 / 0.138 m to 1.295 / 18.16 m.
-- *Normal gate weakness:* once a bad correction has rotated the map, the
-  gate also blocks the true return (below).
-- *Default:* off. Enable it with `LoopCloserOptions::enabled` or the apps'
+- *What failed (2026-10-10, fixed by Phase 2):* on corridor1 it made the ATE
+  worse. Same-heading look-alikes (a corridor pattern repeating 7–30 m apart)
+  passed every gate, and correcting one broke the map. Mono went from 0.341 /
+  0.500 m without to 0.679 / 0.669 m with; stereo from 0.098 / 0.138 m to
+  1.295 / 18.16 m. With the drift gate and verify-before-publish (plans
+  02-03 to 02-10) none of the five documented look-alikes was corrected in
+  10 corridor1 runs, every run kept one map and no merge was false; mono ATE
+  0.057–0.127 m, stereo 0.108–0.116 m (below the worst baseline of each
+  mode). See "Smoke, look-alike rejection (Phase 2, 0.10.0)" below.
+- *What still fails:* the place recogniser never detects the start-room
+  return in stereo and misses it in mono in some runs (not a gate; TODO).
+- *Normal gate weakness:* once a bad correction rotated the map, the gate also
+  blocked the true return (below); with no false correction the gate
+  rejected nothing in the Phase 2 acceptance runs.
+- *Default:* off (DEC-2026-10-10-1, switching it on needs the user's explicit
+  approval). Enable it with `LoopCloserOptions::enabled` or the apps'
   `--loop_closing`.
-- *Next:* look-alike rejection is the first item of roadmap step 6 (TUM-VI
-  tuning).
 
 **Baselines re-measured on 0.9.2 (2026-10-28, D-14).** Phase 2 starts from
 fresh no-loop-closing runs, so that a shift in the baseline is never read as
@@ -3286,6 +3293,128 @@ How to read the table:
     local BA after it started at 3.9–5.1·10⁸, and map 1 was lost 13–22
     frames after the correction.
 
+**Smoke, look-alike rejection (Phase 2, 0.10.0).** The acceptance of plan
+02-12 on full corridor1 with the plan 02-10 defaults (the package version
+bump to 0.10.0 is plan 02-13). Setup:
+- corridor1 1024, the full sequence of 5990 frames;
+- Release, ORB 1500, `--vocabulary ORBvoc.bin`, `--rate=0`, `--loop_closing`
+  (global BA on, the default), `--loop_csv`, debug logs, headless;
+- 2026-11-06, one run at a time with nothing else running, by
+  `tools/corridor1_runs.sh`; code revision `4096515` (library code of
+  `b805a8f`, tests and documents since); outputs under
+  `~/data/voyahslam-runs/phase2/{accept,merge}_{mono,stereo}/run<N>` (command
+  line and revision in `cmd.txt`), reports by `tools/loop_report.py` with the
+  stereo baseline run 1 as the reference, in
+  `~/data/voyahslam-runs/phase2/reports/02-12-*.md`;
+- M3: 3 mono and 3 stereo runs; M4: 2 mono and 2 stereo runs with
+  `--drop_frames 1500:1700`;
+- no default was changed and nothing was tuned on these runs.
+
+**What the user sees, first.**
+- **No look-alike was corrected in any of the 10 runs.** None of the four
+  documented pairs (2215–2236 vs 692–807, 3210→792, 4666→4029, 5017→2950)
+  nor the opposite-facing 2262→1587 was even published to the Mapper; the
+  drift gate stopped 4–19 records per run (the same-heading look-alikes
+  7–32 m away, the opposite-facing pairs 2262–2269→1587–1590 and
+  4525–4530→1365–1367, and in stereo the opposite-facing view of
+  4694–4697→634), and the Mapper rejected nothing.
+- **Start-room return: detected and corrected in mono in 3 of 3 acceptance
+  runs (5752→508, 5752→508, 5751→324); in stereo it was not detected in
+  any of the 5 stereo runs (3 acceptance, 2 merge).** Stereo never reaches the
+  gates: the candidates stop at RANSAC, as measured in the dry runs
+  (`docs/loop-closing-diagnosis.md` section 7.4), a place-recogniser limit
+  and not a loop-rejection failure. So the stereo start-room return is
+  **not corrected**, and this acceptance cannot show it. In mono the return
+  was also not detected in merge run 2 (detected and corrected in merge run
+  1); no correction or rejection record of that pair exists there.
+- **ATE with loop closing is below the worst baseline in every run, and below
+  the baseline range for mono:** mono 0.0928–0.1265 m against the bar 0.5845 m
+  (baselines 0.369–0.5845 m); stereo 0.1082–0.1118 m against the bar
+  0.1336 m (baselines 0.076–0.134 m). The 2026-10-09 runs with loop closing
+  were 0.67–0.68 m (mono) and 1.3 / 18.2 m (stereo).
+- **Every run ends with one map**, no map lost to a false correction and no
+  false merge: the four applied merges (one per M4 run) are all class true
+  (0.63–0.88 m on the reference).
+
+M3 (3 mono, 3 stereo with `--loop_closing`). "Drift / normals / Mapper" are
+the records the drift gate and the normal gate rejected and the corrections
+the Mapper's verification rejected. "Normal gate on true returns" is the
+count of the normal gate's rejections of returns at most 1 m apart on the
+reference. RecentlyLost / Lost are the Tracker's state changes.
+
+| Run | Maps | Loops corrected (query→match, ref) | Look-alikes corrected | Start-room return (detected / corrected) | Drift / normals / Mapper | Normal gate on true returns | RecentlyLost / Lost | Frames, points | ATE against the bar |
+|---|---|---|---|---|---|---|---|---|---|
+| Mono 1 | 1 | 5028→560 (0.72 m), 5361→4660 (0.14), 5752→508 (0.55) | none | yes / yes | 6 / 0 / 0 | 0 | 2 / 0 | 1490, 88 739 | Sim3 **0.1151 m** (918 / 5834), bar 0.5845 |
+| Mono 2 | 1 | 5028→559 (0.77), 5360→4664 (0.39), 5752→508 (0.55) | none | yes / yes | 19 / 0 / 0 | 0 | 2 / 0 | 1473, 87 798 | Sim3 **0.0928 m** (917 / 5833), bar 0.5845 |
+| Mono 3 | 1 | 1786→1418 (0.72), 5036→572 (0.46), 5362→4660 (0.13), 5751→324 (0.59) | none | yes / yes | 6 / 0 / 0 | 0 | 2 / 0 | 1479, 87 510 | Sim3 **0.1265 m** (917 / 5833), bar 0.5845 |
+| Stereo 1 | 1 | 2025→1930 (0.50), 4143→1893 (1.02, between), 5028→552 (1.14, between), 5358→4656 (0.25) | none | **no** / no | 6 / 0 / 0 | 0 | 2 / 0 | 1596, 98 383 | SE3 **0.1083 m** (1039 / 5952), bar 0.1336 |
+| Stereo 2 | 1 | 2026→1930 (0.48), 5028→552 (1.14, between), 5360→4663 (0.32) | none | **no** / no | 8 / 0 / 0 | 0 | 2 / 0 | 1589, 96 907 | SE3 **0.1082 m** (1038 / 5957), bar 0.1336 |
+| Stereo 3 | 1 | 2029→1930 (0.45), 4143→1882 (0.73), 5028→560 (0.72), 5359→4657 (0.21) | none | **no** / no | 4 / 0 / 0 | 0 | 2 / 0 | 1594, 98 005 | SE3 **0.1118 m** (1038 / 5952), bar 0.1336 |
+
+Wall time and peak RSS: mono 542–570 s and 2.39–2.43 GB (baselines
+513–557 s and 0.89–0.99 GB), stereo 1128–1132 s and 2.93–2.97 GB (baselines
+1082–1116 s and 1.46–1.50 GB). A "between" class return (ref 1–2 m) is a
+place the reference puts 1.0–1.14 m apart, not a false loop (at least 2 m);
+the same places are corrected in the mono runs at 0.72–0.84 m. Corrections
+took 226–2798 ms, no `BA failed` and no `terminate called` in any `app.log`.
+
+M4 (2 mono, 2 stereo with `--loop_closing --drop_frames 1500:1700`). In every
+run the blackout lost map 1 (3 RecentlyLost, 1 Lost), map 2 started at the
+end of it and was merged into map 1 about 4 s later; the app's `merges` count
+in `summary.tsv` (3) counts the three log lines of one merge, the atlas
+reports one merge per run.
+
+| Run | Maps | Merge (query→match image, ref, class, weld share) | Loops corrected | ATE of the surviving map | Peak RSS, wall |
+|---|---|---|---|---|---|
+| Mono 1 | 1 | 1782→1428 (0.76 m, true, 0.0019, 374 + 44 → 418 Frames, 299 ms) | 5033→560, 5359→4657, 5752→508 (start room) | Sim3 **0.1062 m** (918 / 5549) | 2.41 GB, 528 s |
+| Mono 2 | 1 | 1782→1420 (0.88 m, true, 0.0012, 361 + 45 → 406, 304 ms) | 2026→1930, 5028→560, 5361→4661 (start room not detected) | Sim3 **0.0569 m** (917 / 5550) | 2.32 GB, 532 s |
+| Stereo 1 | 1 | 1784→1431 (0.63 m, true, 0.0020, 358 + 38 → 396, 336 ms) | 2026→1927, 4143→1893, 5028→552, 5360→4662 | SE3 **0.1160 m** (1038 / 5665) | 2.89 GB, 1085 s |
+| Stereo 2 | 1 | 1784→1426 (0.67 m, true, 0.0020, 358 + 37 → 395, 328 ms) | 4143→1895, 5033→560, 5359→4663 | SE3 **0.1110 m** (1039 / 5671) | 2.88 GB, 1079 s |
+
+The merge is the same blackout-then-merge as in the 2026-10-11 merge smoke
+above (query at frame 1782–1784 against Frames 1420–1431, 229–336 ms), now
+with the verification on a copy of both maps: weld share 0.0012–0.0020 against
+the bar 0.13, work copy 12–14 ms. **No false merge:** all 4 applied merges are
+class true. The merge runs ended with ATEs of 0.057–0.116 m, against 0.448 /
+0.664 m (mono) and 20 m (stereo) in the 2026-10-11 runs, which a false loop
+had broken later. After a merge the Tracker was lost twice in each
+run, 4–8 min (wall) later, as many times as in the baseline runs, and each
+time recovered into map 1.
+
+**Conclusions.**
+1. Look-alikes: not one of the five documented pairs was corrected in 10
+   corrections-on runs, in both modes. The drift gate rejected the detected
+   same-heading ones (translation / path 0.16–0.58 against the bar 0.05,
+   3.2x to 11.6x above) before the verification was reached, so the
+   outlier-share bar was never needed for them. The documented symptom of 2026-10-09 (a false correction breaks
+   the map and the ATE rises to 0.67 m mono and 1.3–18 m stereo) did not
+   occur.
+2. Start-room return: corrected wherever it was detected (mono, 4 of the 5 runs;
+   in the fifth it was not detected). Stereo does not detect it (RANSAC,
+   place recogniser): no claim is made for it. Mono missed it in 1 of the 5
+   mono runs here (merge run 2) and in 1 of 3 earlier dry runs.
+3. ATE: no run above its bar; mono with loop closing 0.057–0.127 m against
+   baselines of 0.369–0.5845 m (loop closing now helps), stereo
+   0.108–0.116 m inside the baseline spread.
+4. Normal-gate retest (success criterion 4): the normal gate rejected nothing
+   in any of the 10 runs, so its rejections of true returns are 0 against 70
+   (mono), 178 and 188 (stereo) in the 2026-10-09 runs. Those came after a
+   false correction, which no longer happens. The gate itself is unchanged.
+5. Thin mono margins, checked on all 3 + 2 mono runs: the largest outlier
+   share of an accepted correction is 0.0610 (stereo 0.0630), 2.1x under the
+   bar 0.13; the largest true `|log s|` 0.1109 (bar 0.5, 4.5x); the largest
+   true rotation 1.09 degrees (bar 5, 4.6x); the largest true translation /
+   path 0.0066 on a 22 m path and 0.007 on a short path of 2.90 map units (bar
+   0.05, 7x). No true loop was rejected by any bound or by the share bar
+   (Mapper rejections: 0). Records of a true place the drift gate rejected:
+   the place 4694–4697→634 (ref 0.8–1.0 m but the camera turned 174–176
+   degrees, rotation 179–180 degrees), in 3 stereo runs; that is an
+   opposite-facing view, not a true return.
+6. Cost: peak RSS is 2.4x (mono) and 2.0x (stereo) of the no-loop-closing
+   baselines (global BA and the work copies, TODO "Work-copy cost").
+7. Loop closing stays off by default (DEC-2026-10-10-1); the numbers above
+   are for the user's decision.
+
 ## Global BA (roadmap step 4c)
 
 Spec: `docs/superpowers/specs/2026-10-10-global-ba-design.md`; plan
@@ -3991,6 +4120,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-11-03 | **`BundleAdjust` fails instead of aborting when no active edge touches a free pose.** `run_pass` returns false when every level-0 edge touches only fixed keyframes (after the robust stage deactivated all edges of the free ones, or when all keyframes are fixed and iterations are asked for); the weld then reports "BA failed" and the merge is dropped as `EvaluationFailed`. `BundleAdjustTest.AllPairsWrongOfTheFreeKeyframeFailsInsteadOfAborting`, `AllKeyframesFixedFailsWhenOptimizing`. | g2o asserted `_sizePoses > 0` (Debug; undefined in Release): a false merge with grossly wrong pairs is the case the verification is for. A Mapper-level test was not cheap: a merge with every pair wrong on a far-off similarity was still welded by the BA. |
 | 2026-11-05 | **Synthetic integration runs turn both verification bars off (user decision, D-08, D-20).** `RunLoop` / `RunMerge` in `slam_test.cpp` (`WithoutVerificationBars`) set `min_verification_observations` to 0 and `max_outlier_share` to 1 (never exceeded; loops and merges share the one bar, D-09). Shipped defaults stay 0.13 / 2000. | The two values are calibrated on corridor1 real data; the synthetic scenes (700 points) are not: loop windows hold 1265-2073 observations and a true loop reaches share 0.17 (stereo seed 3, Frame 18 with 0, against 0.13), which made `StereoGlobalBaRefinesLoop` fail depending on timing. These tests check the mechanics of loop closing, merging and global BA; the bar and its default are pinned by `MapperOptionsTest` and the Mapper's verification tests (`MapperLoopRejectTest`, `*FewObservationsTest`). Supersedes the 2026-11-03 note that the share bar is exercised by the synthetic runs. The corridor1 start-room check (plan 02-12) is the real-data test of the bar. |
 | 2026-11-06 | **Merge integration margins widened (D-16).** `MergeMapperOptions()` (`ratio_stereo` 1.0, `ratio_mono` 0.93, `redundancy_ratio` 1.01) is the Frame density of `SlamTest.{Mono,Stereo}MergesMaps` and `LostMapsDiscardedWithoutLoopClosing`: map 1 holds 24–55 Frames at the loss (asserted at least 2 x `min_frames_to_keep`), seeds 1–5. The ratio bar stays 1.5x: the 1.25x target is not met (mono seed 3 1.262, stereo seed 5 1.299, three repeats). Alternatives swept: `keyframe.max_interval` 0.5 / 0.33 (no effect), later blackouts with longer sequences (stereo 20 Frames at best, mono 15), lower ratios (mono ratio over 1.5 below 0.93), blackout position (ratio moves 2x per seed). | The Frames are the only knob that reached 20 in both modes; the 1.25 miss is the one-seam drift of map 2 (TODO), and a bar fitted to five seeds would loosen nothing but hide it, so the bar is neither moved nor tuned (T-02-25). Cost: `check_all` wall time grows from about 30 s to 141 s (the two merge tests are the longest, 116 s and 141 s alone in the parallel run; TODO). |
+| 2026-11-06 | **Phase 2 acceptance on corridor1 (plan 02-12): defaults unchanged, loop closing stays off.** 10 runs at the plan 02-10 defaults (3 mono + 3 stereo `--loop_closing`; 2 + 2 with `--drop_frames 1500:1700`): no documented look-alike corrected, every run one map, every applied merge class true, mono ATE 0.057–0.127 m (bar 0.5845), stereo 0.108–0.116 m (bar 0.1336); the start-room return is corrected in mono wherever it is detected (4 of 5 runs) and never detected in stereo (RANSAC, place recogniser; not a gate). | The acceptance is the outcome of LOOP-01 on real data; the numbers go to the user, who decides about switching loop closing on (DEC-2026-10-10-1). No default was tuned on these runs; the thin mono margins held (share 2.1x, `\|log s\|` 4.5x, rotation 4.6x above the largest true value). |
 
 ## 9. Open Questions
 
