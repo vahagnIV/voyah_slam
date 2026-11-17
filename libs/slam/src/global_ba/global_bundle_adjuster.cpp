@@ -33,7 +33,8 @@ void GlobalBundleAdjuster<TFeatureExtractor>::Stop() {
             throw;
         }
         if (num_runs_started() > 0) {  // once: the stop lambda runs for a running component only
-            log_->info("Global BA: {} runs, {} interrupted", num_runs_started(), num_runs_interrupted());
+            log_->info("Global BA: {} runs, {} interrupted, {} budget reached", num_runs_started(),
+                       num_runs_interrupted(), num_runs_budget_reached());
         }
     },
     // A refused call (own worker thread, any state) throws before the lambda and before
@@ -103,6 +104,8 @@ bool GlobalBundleAdjuster<TFeatureExtractor>::ApplyArrived(map::MapId map_id, ui
 
 template <typename TFeatureExtractor>
 void GlobalBundleAdjuster<TFeatureExtractor>::Run() {
+    // The budget's clock (D-19): building the problem and the graph count against it.
+    const auto start = std::chrono::steady_clock::now();
     if (run_hook_) {
         run_hook_();
     }
@@ -123,9 +126,19 @@ void GlobalBundleAdjuster<TFeatureExtractor>::Run() {
         interrupted = stop_requested() || ApplyArrived(map_id, map_epoch);
         return interrupted;
     };
-    const auto start = std::chrono::steady_clock::now();
-    std::optional<GlobalBaSolution> solution = RunGlobalBa(run_map, options_, should_stop);
-    const double ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const auto elapsed_s = [&start] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    };
+    const GlobalBaCallbacks callbacks{
+        // Evaluated by the BA after a finished iteration, once should_stop did not fire.
+        .budget_exhausted = [&] { return elapsed_s() >= options_.time_budget_s; },
+        .on_iteration =
+            [&](const optimization::BaIterationStats& stats) {
+                log_->info("Global BA of map {} at epoch {}: iteration {} chi2 {:.6g} in {:.1f} ms", map_id.value,
+                           map_epoch, stats.iteration, stats.chi2, stats.milliseconds);
+            }};
+    std::optional<GlobalBaSolution> solution = RunGlobalBa(run_map, options_, should_stop, callbacks);
+    const double ms = 1e3 * elapsed_s();
     if (interrupted) {
         num_runs_interrupted_.fetch_add(1, std::memory_order_acq_rel);
         log_->info("Global BA of map {} at epoch {} interrupted after {:.1f} ms", map_id.value, map_epoch, ms);
@@ -149,6 +162,11 @@ void GlobalBundleAdjuster<TFeatureExtractor>::Run() {
         num_runs_interrupted_.fetch_add(1, std::memory_order_acq_rel);
         log_->info("Global BA of map {} at epoch {} discarded: stop requested", map_id.value, map_epoch);
         return;
+    }
+    if (solution->budget_reached) {
+        num_runs_budget_reached_.fetch_add(1, std::memory_order_acq_rel);
+        log_->info("Global BA of map {} at epoch {} budget reached after {} iterations ({:.1f} ms, budget {:.1f} s)",
+                   map_id.value, map_epoch, solution->iterations, ms, options_.time_budget_s);
     }
     Publish(map_id, map_epoch, std::move(*solution));
 }

@@ -1,6 +1,7 @@
 #include "voyahslam/optimization/bundle_adjustment.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <istream>
@@ -113,36 +114,78 @@ private:
     RigidTransformation T_rl_;
 };
 
-/// Evaluates should_stop once (Check) and after every LM iteration (as a g2o post-iteration
-/// action) until it returns true; the result is the optimizer's force-stop flag.
-class StopCheck : public g2o::HyperGraphAction {
+/// The per-iteration hook of one BundleAdjust call. As a g2o post-iteration action it runs after
+/// every finished LM iteration: it records the iteration's plain chi2 and wall time (BaResult::
+/// iteration_stats, on_iteration), then evaluates should_stop and, only if that did not fire,
+/// budget_exhausted. Check() evaluates should_stop alone before the first iteration. Both are
+/// sticky; either one raises the optimizer's force-stop flag (Flag()). should_stop wins over the
+/// budget at the same evaluation, so a budget never hides an interruption (the global BA publishes
+/// a budget-reached run but never an interrupted one).
+class IterationCheck : public g2o::HyperGraphAction {
 public:
-    explicit StopCheck(const std::function<bool()>& should_stop) : should_stop_(should_stop) {}
+    IterationCheck(const BundleAdjustmentOptions& options, BaResult& result)
+        : options_(options), result_(result) {}
+
+    /// Must be called once the optimizer exists (it is constructed after this action).
+    void Attach(g2o::SparseOptimizer* optimizer) { optimizer_ = optimizer; }
+
+    /// Takes the start time of the next iteration (right before optimizer.optimize).
+    void Mark() { mark_ = Clock::now(); }
 
     /// Evaluates should_stop unless it already returned true; true = stop.
     bool Check() {
-        if (!stop_) {
-            stop_ = should_stop_();
+        if (!stop_ && options_.should_stop) {
+            stop_ = options_.should_stop();
+            halt_ = halt_ || stop_;
         }
         return stop_;
     }
 
     [[nodiscard]] bool Stopped() const { return stop_; }
-    bool* Flag() { return &stop_; }
+    /// Stopped or budget reached: nothing more is optimized.
+    [[nodiscard]] bool Halted() const { return halt_; }
+    [[nodiscard]] bool BudgetReached() const { return budget_ && !stop_; }
+    bool* Flag() { return &halt_; }
 
     // initializeOptimization also fires the post-iteration actions, with iteration -1.
     g2o::HyperGraphAction* operator()(const g2o::HyperGraph* /*graph*/,
                                       Parameters* parameters) override {
         const auto* iteration = dynamic_cast<const ParametersIteration*>(parameters);
-        if (iteration != nullptr && iteration->iteration >= 0) {
-            Check();
+        if (iteration == nullptr || iteration->iteration < 0) {
+            return this;
+        }
+        // Recomputed here: after a rejected last LM trial the cached errors are those of the
+        // rejected step. (g2o's batch statistics stay off: their record is a process-wide
+        // static, shared with the Mapper's concurrent local BA.)
+        optimizer_->computeActiveErrors();
+        const Clock::time_point now = Clock::now();
+        BaIterationStats stats;
+        stats.iteration = static_cast<int>(result_.iteration_stats.size());
+        stats.chi2 = optimizer_->activeChi2();
+        stats.milliseconds = 1e3 * std::chrono::duration<double>(now - mark_).count();
+        mark_ = now;
+        result_.iteration_stats.push_back(stats);
+        if (options_.on_iteration) {
+            options_.on_iteration(stats);
+        }
+        Check();
+        if (!stop_ && !budget_ && options_.budget_exhausted) {
+            budget_ = options_.budget_exhausted();
+            halt_ = halt_ || budget_;
         }
         return this;
     }
 
 private:
-    const std::function<bool()>& should_stop_;
+    using Clock = std::chrono::steady_clock;
+
+    const BundleAdjustmentOptions& options_;
+    BaResult& result_;
+    g2o::SparseOptimizer* optimizer_ = nullptr;
+    Clock::time_point mark_ = Clock::now();
     bool stop_ = false;
+    bool budget_ = false;
+    bool halt_ = false;
 };
 
 bool IsFinite(const RigidTransformation& pose) {
@@ -216,7 +259,7 @@ BaResult BundleAdjust(const BaProblem& problem, const BundleAdjustmentOptions& o
                  options.robust_iterations, options.iterations);
 
     // Outlives the optimizer, which holds a pointer to it and to its flag.
-    StopCheck stop_check(options.should_stop);
+    IterationCheck stop_check(options, result);
     using BlockSolver = g2o::BlockSolver_6_3;
     auto linear_solver = std::make_unique<g2o::LinearSolverEigen<BlockSolver::PoseMatrixType>>();
     g2o::SparseOptimizer optimizer;
@@ -224,7 +267,8 @@ BaResult BundleAdjust(const BaProblem& problem, const BundleAdjustmentOptions& o
     optimizer.setAlgorithm(new g2o::OptimizationAlgorithmLevenberg(
         std::make_unique<BlockSolver>(std::move(linear_solver))));
     optimizer.setVerbose(false);
-    if (options.should_stop) {
+    stop_check.Attach(&optimizer);
+    if (options.should_stop || options.budget_exhausted || options.on_iteration) {
         optimizer.addPostIterationAction(&stop_check);
         optimizer.setForceStopFlag(stop_check.Flag());
     }
@@ -336,6 +380,7 @@ BaResult BundleAdjust(const BaProblem& problem, const BundleAdjustmentOptions& o
             Log()->debug("BA {} stage failed: optimizer could not initialize (no active edges?)", stage);
             return false;
         }
+        stop_check.Mark();
         const int performed = optimizer.optimize(iterations);
         if (performed <= 0) {
             Log()->debug("BA {} stage failed: optimizer returned {}", stage, performed);
@@ -354,13 +399,13 @@ BaResult BundleAdjust(const BaProblem& problem, const BundleAdjustmentOptions& o
 
     // The stage that runs next (0 robust, 1 plain); reported if should_stop interrupts it.
     int stage = 0;
-    if (options.should_stop && stop_check.Check()) {
+    if (stop_check.Check()) {
         Log()->debug("BA interrupted before the first iteration");
     } else if (options.robust) {
         if (!run_pass("robust", options.robust_iterations)) {
             return result;
         }
-        if (!stop_check.Stopped()) {
+        if (!stop_check.Halted()) {
             // Deactivate the outliers of the robust pass; the plain pass runs without a kernel.
             size_t num_deactivated = 0;
             for (size_t i = 0; i < edges.size(); ++i) {
@@ -386,9 +431,12 @@ BaResult BundleAdjust(const BaProblem& problem, const BundleAdjustmentOptions& o
         }
     }
     result.interrupted = stop_check.Stopped();
+    result.budget_reached = stop_check.BudgetReached();
     result.stage_reached = result.interrupted ? stage : 2;
     if (result.interrupted) {
         Log()->debug("BA interrupted in stage {} after {} iterations", stage, result.iterations);
+    } else if (result.budget_reached) {
+        Log()->debug("BA budget reached in stage {} after {} iterations", stage, result.iterations);
     }
 
     // Fixed keyframes keep their input pose exactly; free ones are read back.

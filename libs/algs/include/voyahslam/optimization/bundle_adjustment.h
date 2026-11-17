@@ -15,6 +15,15 @@
 
 namespace voyahslam::optimization {
 
+/// What one finished LM iteration looked like (BaResult::iteration_stats,
+/// BundleAdjustmentOptions::on_iteration).
+struct BaIterationStats {
+    int iteration = 0;               ///< 0-based, counted over both stages.
+    double chi2 = 0.0;               ///< Plain chi2 of the active edges after it.
+    double milliseconds = 0.0;       ///< Its wall time.
+    double solve_milliseconds = 0.0; ///< Wall time inside the linear solver; 0 when not measured.
+};
+
 /// Two stages like ORB-SLAM3's local BA: robust_iterations with the Huber kernel, then the
 /// edges with chi2 above their threshold (huber_chi2 mono, stereo_chi2 stereo) or depth <= 0
 /// are deactivated and iterations more run without a kernel. With robust == false: one plain
@@ -29,6 +38,13 @@ struct BundleAdjustmentOptions {
     /// (on the calling thread); once it returns true nothing more is optimized and the result
     /// is interrupted. Empty = never stop.
     std::function<bool()> should_stop;
+    /// Time budget: evaluated only after a finished LM iteration, never before the first, so at
+    /// least one iteration always completes under it (D-05). True ends the run with
+    /// BaResult::budget_reached and the estimates of the iteration that just finished; when
+    /// should_stop fires at the same evaluation the run is interrupted instead. Empty = no budget.
+    std::function<bool()> budget_exhausted;
+    /// Called (on the calling thread) after every finished LM iteration with its statistics.
+    std::function<void(const BaIterationStats&)> on_iteration;
 };
 
 struct BaObservation {
@@ -64,6 +80,12 @@ struct BaResult {
     /// The stage that was running when interrupted (0 robust, before the start included;
     /// 1 plain, also the single pass of robust == false); 2 = finished.
     int stage_reached = 2;
+    /// budget_exhausted returned true (and should_stop did not): the estimates are those of the
+    /// last finished iteration; success is as for a complete run.
+    bool budget_reached = false;
+    /// Per finished iteration, in order. Recorded only when should_stop, budget_exhausted or
+    /// on_iteration is set (the per-iteration chi2 costs one error evaluation); else empty.
+    std::vector<BaIterationStats> iteration_stats;
 };
 
 /// Jointly refines keyframe poses (T_cw) and world points by minimizing the raw-pixel
@@ -71,7 +93,8 @@ struct BaResult {
 /// (Levenberg-Marquardt, points marginalized), each through its keyframe's camera; a stereo
 /// observation (right_x set) adds the row right.Project(T_rl T_cw X).x() - right_x.
 /// Fixed keyframes keep their input pose. An interrupted run still returns the estimates
-/// reached so far (success true if finite). Invalid input (no keyframes, points or
+/// reached so far (success true if finite); so does a run ended by options.budget_exhausted
+/// (budget_reached, not interrupted), after at least one finished iteration. Invalid input (no keyframes, points or
 /// observations; keyframe_fixed, keyframe_cameras or a non-empty keyframe_stereo of the wrong
 /// size; a non-finite pose, point, measurement, right_x, K or rig; sigma <= 0; an
 /// out-of-range index; right_x on a keyframe without a rig) yields success == false without
