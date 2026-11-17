@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
 status: executing
-stopped_at: Completed 03-02-PLAN.md
-last_updated: "2026-11-17T19:50:37.174Z"
+stopped_at: Completed 03-03-PLAN.md
+last_updated: "2026-11-17T20:44:57.139Z"
 last_activity: 2026-11-17
 last_activity_desc: Phase 03 execution started
-state_head: e1f90eedc61bc150f546b34e58a21b2e8e6fc858
+state_head: c48113d51e905143dc1d486e22d3fdb9b3a41b0b
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 38
+  completed_plans: 39
   percent: 29
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 ## Current Position
 
 Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
-Plan: 3 of 15
+Plan: 4 of 15
 Status: Ready to execute
 Last activity: 2026-11-17 — Phase 03 execution started
 
@@ -95,6 +95,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 02 P13 | gates 1.5h | 2 tasks | 7 files |
 | Phase 03 P01 | 20 min | 2 tasks | 11 files |
 | Phase 03 P02 | 38 min | 2 tasks | 8 files |
+| Phase 03 P03 | 53 min | 3 tasks | 15 files |
 
 ## Accumulated Context
 
@@ -147,6 +148,7 @@ Recent decisions affecting current work:
 - [Phase 03]: D-01/D-02/D-05/D-19: global BA time budget (GlobalBaOptions::time_budget_s, default unbounded) keeps its partial result; clock starts at Run(); one iteration always completes; stop > superseded > budget
 - [Phase 03]: D-04/D-06: stop request and budget cut an LM iteration via abort_poll_edges (edges + LinearSolver decorator raise g2o's force-stop flag); result = last finished iteration snapshot; g2o unpatched
 - [Phase 03]: Local BA keeps iteration-granular stops: abort_poll_edges defaults to 0, only RunGlobalBa sets it (1024)
+- [Phase 03]: 03-03: --gba_time_budget is std::optional<double> in the apps (explicit inf stays distinct from 'not given'); memory marks are process-wide readings, attribution by subtraction in plan 03-05
 
 ### Pending Todos
 
@@ -176,6 +178,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-17T19:50:37.054Z
-Stopped at: Completed 03-02-PLAN.md
+Last session: 2026-11-17T20:44:57.064Z
+Stopped at: Completed 03-03-PLAN.md
 Resume file: None
