@@ -737,6 +737,20 @@ BA" (smoke table there).
       (`abort_poll_edges`, DESIGN "Cut inside an iteration (D-04, D-06)"); the
       remaining `Stop()` wait is measured on corridor1 in plan 03-04. The item
       stays open until plan 03-06 sets the default budget.
+      **Update 2026-11-18 (plan 03-04):** measured on corridor1 (DESIGN "Global
+      BA time-budget measurement (Phase 3, M1/M2)"). `Slam::Stop()` with a global
+      BA running: 1121 and 905 ms on the stereo map of about 1150 Frames (before
+      6-8 s), 2516 and 1654 ms at the end of the two mono runs (about 1400-1450
+      Frames); the five next-correction cuts took 0.7-3.3 s. Still above one
+      second on large maps: the waits fell in iteration 0 or 1 of a run, in the
+      Schur build or a linear solve (up to 17 s in iteration 0 of the
+      interrupted runs), which g2o cannot stop. Open: RESEARCH A10, raise the
+      GlobalBA stop flag before `Slam::Stop()` joins the Tracker and the
+      LoopCloser (a new non-blocking call; the stop order is a documented
+      convention, so a DESIGN note first), the next option if a latency bar is
+      wanted; not done in Phase 3 plan 03-04. Also open: the log has no
+      starting chi2 (the drop of iteration 0 is invisible), and the same map size
+      took 18-44 s in stereo across runs (cause unidentified).
 - [ ] **More maps with global BA on corridor1** (2026-10-10 smoke): both mono
       runs and stereo run 2 with global BA lost map 1 after a false-loop
       correction (2, 2 and 4 maps), while the four essential-graph-only runs

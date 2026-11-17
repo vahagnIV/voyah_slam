@@ -3549,8 +3549,9 @@ problem and the graph, `buildStructure` in the first iteration, the Schur
 complement `BlockSolver::solve` builds before it calls the linear solver, and
 one pass over the residuals or the linearization up to the next poll. Each
 solve's wall time is recorded in `BaIterationStats::solve_milliseconds`. The
-remaining `Slam::Stop()` wait is measured on corridor1 (plan 03-04); no number
-is promised (D-06). The GlobalBA's `should_stop` now also runs inside g2o
+remaining `Slam::Stop()` wait was measured on corridor1 (plan 03-04, "Global BA
+time-budget measurement (Phase 3, M1/M2)" below: 0.9-1.1 s on a large stereo
+map, 1.6-2.5 s on a large mono map); no number is promised (D-06). The GlobalBA's `should_stop` now also runs inside g2o
 callbacks on the GlobalBA thread (stop atomic, inbox drain, which applies
 transactions to the replica; `RunGlobalBa` reads the replica only before its
 first poll); ThreadSanitizer is clean on the GlobalBA, Mapper and integration
@@ -3734,7 +3735,8 @@ How to read the table:
   had 3 of 4 runs interrupted by the next correction after 15–35 s. An
   interruption landed at the next LM iteration, up to about 6 s later on the
   largest mono map (measured before 2026-11-17; the in-iteration cut now
-  shortens it, to be re-measured in plan 03-04). TODO: an iteration or size cap.
+  shortens it; re-measured in plan 03-04, see "Global BA time-budget measurement
+  (Phase 3, M1/M2)" below). TODO: an iteration or size cap.
 - **Merge** 3.8–31.7 ms, growing with the map; the result event 0.56–3.31 MB
   (about 32 bytes per point; the points dominate).
 - **Memory:** global BA raises the peak RSS from 2.28 / 2.33 to 4.23 GB in
@@ -3744,6 +3746,208 @@ How to read the table:
 - Mono run 1 with global BA overlapped Debug builds and tests during its
   first 7 minutes, so its first three GBA times may be inflated; the other
   seven runs ran alone.
+
+**Global BA time-budget measurement (Phase 3, M1/M2).** Plan 03-04 measured
+what the default `GlobalBaOptions::time_budget_s` should be (D-03) and how long
+`Slam::Stop()` still waits with the in-iteration cut (D-06). Nothing here
+changes behaviour; the default is the user's decision, taken from these tables
+and set by plan 03-06.
+
+*Setup.*
+- Code: branch `feat/phase3-gba-atlas` at `d83e95c` (plans 03-01..03-03: budget,
+  in-iteration cut, measurement lines), Release apps rebuilt from it; no budget
+  (`time_budget_s` +infinity), so every run is the 10-iteration global BA of
+  today.
+- corridor1 1024, the full sequence (5990 images), `--rate=0 --vocabulary
+  ORBvoc.bin --loop_closing --loop_csv RUNDIR/loops.csv`, one run at a time on
+  an otherwise idle machine, through `tools/corridor1_runs.sh`.
+- Labels under `~/data/voyahslam-runs/phase3/`: `gba_mono` (2 runs),
+  `gba_stereo` (2 runs), `stop_stereo` (2 runs, `--max-frames=5048`). Columns are
+  those of `summary.tsv`. Per-iteration extracts of every run were made from
+  `app.log` (scratch, not in the repository).
+- A run's "total" is the app's "Frames, points in X ms" or "interrupted after X
+  ms" time, counted from the start of `Run()` (the clock a budget would use,
+  D-19, so setup is inside it). "s" in the tables is seconds. An interrupted run
+  logs no Frame or point count.
+
+*The runs* (`summary.tsv`):
+
+| Run | Wall | Peak RSS | ATE | Maps | Loops corrected | GBA runs (finished / interrupted) | Longest GBA | Stop() |
+|---|---|---|---|---|---|---|---|---|
+| `gba_mono` 1 | 671 s | 2.25 GB | Sim3 0.0993 m (918 / 5836) | 1 | 3 | 1 / 2 | 42.3 s (interrupted) | 2516 ms |
+| `gba_mono` 2 | 621 s | 2.25 GB | Sim3 0.1045 m (918 / 5837) | 1 | 3 | 0 / 3 | 45.9 s (interrupted) | 1654 ms |
+| `gba_stereo` 1 | 1203 s | 2.74 GB | SE3 0.1057 m (1038 / 5982) | 1 | 4 | 3 / 1 | 78.5 s (interrupted) | 2.4 ms |
+| `gba_stereo` 2 | 1166 s | 2.78 GB | SE3 0.1130 m (1039 / 5957) | 1 | 3 | 2 / 1 | 65.7 s (interrupted) | 107.8 ms |
+
+**Table 1: every global BA run** (largest single iteration and largest linear
+solve of the run; setup is the uninterruptible part before the first poll).
+
+Mono:
+
+| Run | Epoch | Frames | Points | Setup ms | Iterations finished | Total ms | Outcome | Max iteration ms | Max solve ms |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | n/a | n/a | 492.5 | 5 | 42298.2 | interrupted (next correction) | 11074.8 | 9545.6 |
+| 1 | 2 | 1391 | 83084 | 356.1 | 10 | 36497.0 | result | 3884.6 | 3150.7 |
+| 1 | 4 | n/a | n/a | 391.4 | 1 | 30473.7 | interrupted (Stop at the end) | 14721.5 | 13219.8 |
+| 2 | 1 | n/a | n/a | 439.3 | 6 | 38955.4 | interrupted (next correction) | 14196.4 | 12347.6 |
+| 2 | 2 | n/a | n/a | 306.8 | 2 | 45892.9 | interrupted (next correction) | 19105.4 | 17316.9 |
+| 2 | 3 | n/a | n/a | 368.8 | 0 | 25189.7 | interrupted (Stop at the end) | n/a | n/a |
+
+Stereo:
+
+| Run | Epoch | Frames | Points | Setup ms | Iterations finished | Total ms | Outcome | Max iteration ms | Max solve ms |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | 447 | 29687 | 173.5 | 10 | 4292.7 | result | 467.7 | 235.3 |
+| 1 | 3 | 539 | 36178 | 119.0 | 10 | 5129.5 | result | 551.0 | 285.4 |
+| 1 | 5 | n/a | n/a | 533.5 | 6 | 78534.1 | interrupted (next correction) | 15563.7 | 14106.4 |
+| 1 | 6 | 1482 | 90155 | 470.4 | 10 | 62460.1 | result | 6219.6 | 5580.9 |
+| 2 | 1 | 1144 | 74878 | 424.3 | 10 | 17986.9 | result | 1885.3 | 1302.3 |
+| 2 | 3 | n/a | n/a | 355.2 | 5 | 65722.6 | interrupted (next correction) | 18841.6 | 17154.6 |
+| 2 | 4 | 1491 | 92182 | 412.6 | 10 | 59917.8 | result | 5975.8 | 5413.2 |
+
+Reading table 1:
+- **The symptom is reproduced.** Stereo global BA of about 1500 Frames takes 60-62
+  s to finish (Phase 2: 47.8-67.4 s, 2026-10-10: up to 85 s), and the two
+  stereo runs that the next correction interrupted had already run 78.5 s and
+  65.7 s and published nothing. In mono the next correction interrupted three
+  runs (42.3, 39.0 and 45.9 s of work lost) and the stop at the end of the run
+  cut two more (30.5 and 25.2 s); the one finished mono run took 36.5 s at 1391
+  Frames.
+- **The same map size does not cost the same time.** Three stereo runs of
+  about 1150 Frames took 18.0 s (`gba_stereo` 2, epoch 1), 20.4 s (`stop_stereo`
+  2, epoch 3, 1160 Frames) and 43.6 s (`stop_stereo` 1, epoch 1, 1151 Frames;
+  its iterations alternate 1.7 s and 4.5-6.3 s on the same data). The two
+  largest finished stereo runs agree (62.5 / 59.9 s). Iteration 0 of the six
+  interrupted runs that finished it took 11-19 s, against 3.9-6.1 s for the
+  large finished runs (it includes building the structure); one reading, not
+  checked, is a rejected LM trial step repeated inside the iteration: the log
+  has one solve time per iteration. The cause is not identified (nothing else
+  was started on the machine). A wall-clock budget absorbs this variance, an
+  iteration cap would not, which supports D-01.
+- The 10 iterations are the cost: for the finished stereo runs of about 1500
+  Frames an iteration is 5.8-6.2 s with 5.2-5.6 s in the linear solve, and
+  setup is 0.4-0.5 s.
+
+**Table 2: the chi2 curve.** The log has the plain chi2 after each finished
+iteration, not the starting chi2, so the drop of iteration 0 itself is not
+visible; "drop" is from iteration 0's chi2 to the last logged iteration (all 10,
+or, marked, the run's last finished one when it was interrupted). The seconds
+are cumulative from the start of `Run()` (setup plus the iterations up to and
+including the iteration that first reaches the share; the iteration number is in
+brackets).
+
+Mono:
+
+| Run | Epoch | Outcome | Iterations | chi2 iter 0 | chi2 last | s to 90 % | s to 95 % | s to 99 % | s end of last iteration |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | interrupted | 5 | 8.8209e5 | 8.2346e5 | 25.3 (3) | 25.3 (3) | 32.0 (4) | 32.0 |
+| 1 | 2 | result | 10 | 4.7865e5 | 4.7537e5 | 21.5 (5) | 25.0 (6) | 31.8 (8) | 35.3 |
+| 1 | 4 | interrupted | 1 | n/a | n/a | one iteration only | | | |
+| 2 | 1 | interrupted | 6 | 2.0024e6 | 1.9918e6 | 27.6 (4) | 33.9 (5) | 33.9 (5) | 33.9 |
+| 2 | 2 | interrupted | 2 | 1.7159e6 | 1.7123e6 | 28.9 (1) | 28.9 (1) | 28.9 (1) | 28.9 |
+| 2 | 3 | interrupted | 0 | n/a | n/a | no iteration finished | | | |
+
+Stereo:
+
+| Run | Epoch | Outcome | Iterations | chi2 iter 0 | chi2 last | s to 90 % | s to 95 % | s to 99 % | s end of last iteration |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | result | 10 | 1.7296e5 | 1.7235e5 | 1.7 (3) | 2.5 (5) | 2.8 (6) | 3.9 |
+| 1 | 3 | result | 10 | 1.9592e5 | 1.9584e5 | 2.0 (3) | 2.9 (5) | 3.8 (7) | 4.7 |
+| 1 | 5 | interrupted | 6 | 6.5734e5 | 6.4584e5 | 46.4 (3) | 46.4 (3) | 65.8 (5) | 65.8 |
+| 1 | 6 | result | 10 | 5.2274e5 | 5.2085e5 | 36.3 (5) | 42.5 (6) | 54.8 (8) | 61.0 |
+| 2 | 1 | result | 10 | 4.4532e5 | 4.4403e5 | 10.5 (5) | 12.2 (6) | 15.4 (8) | 17.0 |
+| 2 | 3 | interrupted | 5 | 1.7092e6 | 1.3821e6 | 23.1 (1) | 23.1 (1) | 37.8 (2) | 64.1 |
+| 2 | 4 | result | 10 | 5.2726e5 | 5.2547e5 | 35.3 (5) | 41.0 (6) | 52.7 (8) | 58.5 |
+
+Reading table 2:
+- After iteration 0 the chi2 moves little in most runs: the last logged value is
+  0.0-0.4 % below iteration 0's in the finished stereo runs and 0.7 % in the
+  finished mono run (0.2-1.7 % in the interrupted ones, except the two below),
+  but the long tail is slow: on the
+  two largest finished stereo runs 90 % of that remaining drop takes 35-36 s,
+  99 % takes 53-55 s. Two interrupted runs are different: `gba_stereo` 2 epoch
+  3 fell 19 % after iteration 0 (1.709e6 to 1.382e6, nearly all in iteration 1),
+  and `gba_mono` 1 epoch 1 fell 6.6 %. The runs whose iteration 0 is far from
+  the optimum are the ones a short budget would publish too early.
+- What the table cannot say: how far iteration 0 itself moved the map from the
+  loop-corrected start (the starting chi2 is not logged; a TODO below). Not a
+  statement about ATE: chi2 is the BA's own cost.
+
+**Table 3 (M2, D-06): the `Slam::Stop()` wait.** The two `stop_stereo` runs
+stop with `--max-frames=5048`, 20 images after the image of the correction that
+started `gba_stereo` 1's longest run (Frame 1878 of that run, image 5028 by
+timestamp; the tool counts images, the log counts Frames, so the index came from
+the timestamps). Both runs had a global BA in progress when the app stopped.
+
+| Run | Maps / loops | The stop came | GlobalBA "stopped a running run in" | App "Slam::Stop() took" | Before (Phase 2 smoke) |
+|---|---|---|---|---|---|
+| `stop_stereo` 1 | 1 / 2 | 2053.5 ms into the run of map 1, epoch 3 (setup 349.6 ms done, no iteration finished) | 1120.8 ms | 1121.5 ms | 6-8 s |
+| `stop_stereo` 2 | 1 / 3 | 2052.3 ms into the run of map 1, epoch 5 (setup 351.4 ms done, no iteration finished) | 904.0 ms | 905.1 ms | 6-8 s |
+
+Other cut latencies seen in the M1 runs (same code):
+
+| Run | Cut by | Latency |
+|---|---|---|
+| `gba_mono` 1, epoch 4 | Stop at the end of the run, in iteration 1 (iteration 0 took 14.7 s) | 2495.2 ms (Stop() 2516.4 ms) |
+| `gba_mono` 2, epoch 3 | Stop at the end of the run, in iteration 0 (not finished after 25.2 s) | 1634.0 ms (Stop() 1653.7 ms) |
+| `gba_mono` 1, epoch 1; 2, epoch 1; 2, epoch 2 | next correction (the "Loop corrected" log line to the "interrupted after" line) | 1.69 s; 1.83 s; 3.30 s |
+| `gba_stereo` 1, epoch 5; 2, epoch 3 | next correction | 2.44 s; 0.69 s |
+| `gba_stereo` 1 and 2 | Stop() with no global BA active | 2.4 ms; 107.8 ms |
+
+Reading table 3: with the cut inside the iteration the stop wait fell from 6-8
+s to **0.9-1.1 s** on the stereo map of about 1150 Frames, and to **1.6-2.5 s**
+on the mono map of about 1400-1450 Frames; the five next-correction cuts took
+0.7-3.3 s (the earlier measurement: up to about 6 s on the largest mono map).
+This is a measurement, not a promise (D-06): the four stop waits fell in
+iteration 0 (three) or iteration 1 (one) of a run, where the part g2o cannot be
+stopped in (the Schur build, the linear solve) is long, and the log does not
+split the wait further than that. The uninterruptible parts are
+setup (0.1-0.5 s of every run, and it has finished before the stop in all these
+cases), the Schur-complement build and the linear solve. A solve of a stereo map
+of about 1500 Frames takes 5.2-5.6 s in a steady iteration and up to 14-17 s in
+iteration 0 of the interrupted runs; a stop that lands in one waits for the rest
+of it, the likely reason the mono waits are longer than the stereo ones. The wait is
+still above one second on the large maps: the TODO records RESEARCH A10 as the
+next option.
+
+**Candidate budgets.** The budget clock starts at `Run()` (D-19), the cut lands
+at the next poll after the budget (D-04), one iteration always completes
+(D-05), so a run ends at the budget plus the part of the iteration in progress
+that cannot be cut (a linear solve: up to 5.6 s in a steady stereo iteration,
+up to 17 s in iteration 0 of the runs above). "Largest stereo" is the largest
+of the seven stereo runs above counting the interrupted ones (the ends are the
+end of the iteration in which the budget falls, an upper bound, from table 2's
+iteration times); "chi2 over last" is the chi2 of the kept iteration above the
+run's last logged chi2 (table 2; for the interrupted runs that is not the
+converged value). Rows come from table 1 and 2: stereo (1, 5), (1, 6), (2, 3),
+(2, 4) and mono (1, 1), (1, 2), (2, 1), (2, 2).
+
+| Budget | Largest stereo run ends | chi2 over last, finished stereo (1, 6) / (2, 4) | chi2 over last, stereo (1, 5) / (2, 3) interrupted by the next correction | Mono runs (1, 1), (2, 1), (2, 2) that the next correction cut after 42 / 39 / 46 s |
+|---|---|---|---|---|
+| none (today) | 78.5 s (interrupted, nothing published); finished 62.5 s | 0 | the runs are lost | all three lost |
+| 20 s | <= 27 s | +0.12 % / +0.12 % (3 iterations) | +1.78 % (1 iteration) / **+23.67 % (1 iteration)** | all three published, ends <= 23 / 21 / 29 s with 2 / 3 / 1 iterations (+1.00 % / +0.39 % / +0.21 %) |
+| 30 s | <= 39 s | +0.08 % / +0.05 % (4 / 5 iterations) | +0.70 % / +0.36 % (2 iterations) | (1, 1) and (2, 1) published, ends <= 32 / 34 s (+0.20 % / +0.03 %); (2, 2) not before the next correction in the worst case (its iteration 2 is a 9.5 s solve; ends <= 46 s) |
+| 45 s | <= 53 s | +0.01 % / +0.01 % (7 iterations) | +0.40 % / +0.02 % (3 iterations) | none (their interruptions come at 39-46 s; (2, 2) ends <= 46 s) |
+
+Reading the candidates:
+- **20 s** gives the shortest stereo wait (<= 27 s against 62-78 s) and rescues all
+  three interrupted mono runs, but on a heavy iteration 0 it publishes one
+  iteration only, and `gba_stereo` 2 epoch 3 shows what that can be: a map whose
+  chi2 is still 24 % above where one more iteration takes it. A value below the
+  first-iteration time (14-19 s here) cannot bound the run below that time at
+  all.
+- **30 s** keeps two iterations on the heaviest runs (chi2 within 0.7 %), bounds
+  the largest stereo run at about 39 s, and rescues two of the three mono runs.
+- **45 s** bounds the largest stereo run at about 53 s with 3-7 iterations
+  kept (chi2 within 0.4 %), and rescues no mono run: the mono waits that were
+  lost came at 39-46 s.
+- The one finished mono run (1391 Frames, 36.5 s) would end at <= 22 s with 20
+  s (5 iterations, +0.08 %), <= 32 s with 30 s (8 iterations, +0.01 %), and be
+  unchanged with 45 s.
+- Scope: corridor1 only, two runs per mode, an uncontrolled spread of the same
+  map size (table 1 note); `time_budget_s` stays a library default that an app
+  overrides with `--gba_time_budget=S`, and plan 03-14's acceptance runs check
+  ATE against the Phase 2 bars for whichever value is set (T-03-11).
 
 ## 7. Coding Conventions
 
