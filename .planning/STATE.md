@@ -1,18 +1,18 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 3
+current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
 status: executing
-stopped_at: Phase 3 context gathered
-last_updated: "2026-11-06T20:44:00.044Z"
-last_activity: 2026-11-06
-last_activity_desc: Phase 02 complete, transitioned to Phase 3
-state_head: 85161b19964eefd7cc74da8f6e6dacb366c28cab
+stopped_at: Completed 03-01-PLAN.md
+last_updated: "2026-11-17T19:11:20.344Z"
+last_activity: 2026-11-17
+last_activity_desc: Phase 03 execution started
+state_head: 9e4ea600e324c85c06ca5c8ee9f79ed1360dd6ed
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 36
+  completed_plans: 37
   percent: 29
 ---
 
@@ -27,10 +27,10 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 
 ## Current Position
 
-Phase: 3 (Multi-Map and Global BA Hardening) — READY TO EXECUTE
-Plan: Not started
+Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
+Plan: 2 of 15
 Status: Ready to execute
-Last activity: 2026-11-06 — Phase 02 complete, transitioned to Phase 3
+Last activity: 2026-11-17 — Phase 03 execution started
 
 Progress: [███░░░░░░░] 29%
 
@@ -93,6 +93,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 02 P11 | 2h | 3 tasks | 3 files |
 | Phase 02 P12 | 3.3h (runs 2.3h) | 3 tasks | 3 files |
 | Phase 02 P13 | gates 1.5h | 2 tasks | 7 files |
+| Phase 03 P01 | 20 min | 2 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -142,6 +143,7 @@ Recent decisions affecting current work:
 - [Phase 02]: Measured defaults: drift translation 5% of path, rotation 5 deg, scale mono 0.5 / stereo 0.05; outlier share 0.13, min 2000 observations; merge ratio bar stays 1.5
 - [Phase 02]: Acceptance on corridor1 (10 runs): no look-alike corrected, 4 of 4 merges true, ATE inside the bars; LOOP-01/03/04 and MERGE-01 complete under "start-room return corrected wherever detected" (stereo never detects it, place recogniser, `docs/TODO.md`) (user 2026-11-06)
 - [Phase 02]: Loop closing stays off by default (user 2026-11-06; peak RSS about 2x with it); 0.10.0 (SOVERSION 0.10, `TrackingLost` enumerator 5 to 7); full log in PROJECT.md Key Decisions
+- [Phase 03]: D-01/D-02/D-05/D-19: global BA time budget (GlobalBaOptions::time_budget_s, default unbounded) keeps its partial result; clock starts at Run(); one iteration always completes; stop > superseded > budget
 
 ### Pending Todos
 
@@ -171,6 +173,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-06T19:29:51.236Z
-Stopped at: Phase 3 context gathered
-Resume file: .planning/phases/03-multi-map-and-global-ba-hardening/03-CONTEXT.md
+Last session: 2026-11-17T19:11:20.229Z
+Stopped at: Completed 03-01-PLAN.md
+Resume file: None
