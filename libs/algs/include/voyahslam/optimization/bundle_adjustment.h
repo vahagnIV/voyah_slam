@@ -45,6 +45,13 @@ struct BundleAdjustmentOptions {
     std::function<bool()> budget_exhausted;
     /// Called (on the calling thread) after every finished LM iteration with its statistics.
     std::function<void(const BaIterationStats&)> on_iteration;
+    /// > 0: should_stop, and budget_exhausted once an iteration has finished (D-05), are also
+    /// polled inside every LM iteration, every this many edge evaluations (residuals and
+    /// linearization) and before each linear solve. A trigger cuts the iteration off through
+    /// g2o's force-stop flag and the result is the last finished iteration (the input when none
+    /// finished): never the state of the cut one. 0 = polled only between iterations (the
+    /// default; the Mapper's local BA and every other caller).
+    size_t abort_poll_edges = 0;
 };
 
 struct BaObservation {

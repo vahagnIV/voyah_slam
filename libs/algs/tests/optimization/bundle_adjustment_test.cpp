@@ -950,5 +950,45 @@ TEST(BundleAdjustTest, OnIterationReportsEveryFinishedIteration) {
     ExpectSameEstimates(plain, observed);
 }
 
+// --- Cut inside an iteration (GBA-01, D-04, D-06)
+
+/// A noisy problem whose first iterations all improve the estimates.
+BaProblem CutScene(uint32_t seed) {
+    const test::TwoViewScene scene = test::MakeGeneralScene(
+        300, 0.10, test::NormalizedSigma(0.5), 2, test::DefaultTransform());
+    return MakePerturbedProblem(scene, seed);
+}
+
+TEST(BundleAdjustTest, BudgetInsideIterationKeepsLastFinishedIteration) {
+    const BaProblem problem = CutScene(12);
+    const BaResult reference = BundleAdjust(problem, PlainPass(2));
+    ASSERT_TRUE(reference.success);
+    ASSERT_EQ(reference.iterations, 2);
+
+    BundleAdjustmentOptions options = PlainPass(6);
+    options.abort_poll_edges = 1;
+    std::vector<int> finished;
+    options.on_iteration = [&finished](const BaIterationStats& stats) {
+        finished.push_back(stats.iteration);
+    };
+    int polls_in_iteration_two = 0;
+    options.budget_exhausted = [&] {
+        if (finished.size() < 2) {
+            return false;
+        }
+        return ++polls_in_iteration_two == 5;
+    };
+
+    const BaResult cut = BundleAdjust(problem, options);
+
+    ASSERT_TRUE(cut.success);
+    EXPECT_TRUE(cut.budget_reached);
+    EXPECT_FALSE(cut.interrupted);
+    EXPECT_EQ(cut.iterations, 2);
+    EXPECT_EQ(cut.iteration_stats.size(), 2u);
+    EXPECT_EQ(finished, (std::vector<int>{0, 1}));
+    ExpectSameEstimates(reference, cut);
+}
+
 }  // namespace
 }  // namespace voyahslam::optimization
