@@ -710,7 +710,11 @@ BA" (smoke table there).
       1.47 GB without and 2.24 / 2.38 GB with. Global BA adds another full
       replica plus the g2o problem of a full BA. Each replica holds every
       Frame's measurement; find what dominates (measurements, BoW,
-      per-replica copies, the BA problem) before trimming. Since 2026-10-10
+      per-replica copies, the BA problem) before trimming. Since plan 03-03
+      (Phase 3) the processes log heap / RSS / peak marks at the GlobalBA's runs
+      (start, setup, end) and at the Mapper's loop and merge work copies
+      (`voyahslam::CurrentMemoryUsage()`); the split itself is measured in plan
+      03-05. Since 2026-10-10
       (map merging Task 1) the measurements are shared, not copied per
       replica and event: the same run (default flags plus `--vocabulary`)
       peaked at **1.21 GB** (1794 Frames, 114k points; 1.7 GB before).

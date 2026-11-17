@@ -3134,7 +3134,10 @@ map is never corrected; the app prints "Loop dry run: on"; without
 written to <file>" and "corrections rejected: K"
 (`Mapper::num_corrections_rejected()`).
 
-`tools/corridor1_runs.sh` runs an app on corridor1 N times one at a time and
+`tools/corridor1_runs.sh` runs an app on corridor1 N times one at a time (output
+root `$HOME/data/voyahslam-runs/phase3` by default; since plan 03-03 its
+`summary.tsv` ends with the global BA columns `gba_runs gba_interrupted
+gba_budget gba_max_ms stop_ms`, see "Global BA") and
 replaces the token `RUNDIR` in the app flags by the run's directory, so
 `--loop_csv RUNDIR/loops.csv` gives each run its own CSV. `tools/loop_report.py`
 (standard-library Python, like `tools/ate.py`) reads the runs' `loops.csv` and
@@ -3588,6 +3591,39 @@ Mapper → GlobalBA → Mapper. Start: Mapper, GlobalBA, LoopCloser, Tracker;
 Stop in reverse. With loop closing off nothing is created, so behaviour is
 exactly as before. The apps print "Global BA: on/off" from `global_ba()` and
 take `--no_global_ba`.
+
+**Measurement lines (Phase 3).** Plan 03-03 added log lines (info level, read
+only: no behaviour changed) so the defaults of D-03, D-06 and D-07 are chosen
+from corridor1 data. A line is a reading of the process at that moment, not a
+component's own size; the memory split per component comes from the controlled
+runs of plan 03-05, by subtraction between marks.
+- *D-03, the budget:* every iteration logs "Global BA of map M at epoch E:
+  iteration I chi2 C in X ms, linear solve Y ms" (`BaIterationStats`), and a run
+  ends with its result, "interrupted after" or "budget reached after" line.
+- *D-06, the cut latency:* "setup X ms" (from the start of `Run()` to the first
+  poll: the uninterruptible problem and graph construction, the part a stop
+  waits for), and "Global BA stopped a running run in X ms" from
+  `GlobalBundleAdjuster::Stop()` whenever a run was active when the stop was
+  requested (`run_active_`, from raising the stop flag to the worker's join).
+  The apps print "Slam::Stop() took X ms".
+- *D-07, memory:* `voyahslam::CurrentMemoryUsage()` (`voyah_common`,
+  `logging/memory_usage.h`) reads the live heap (glibc `mallinfo2`
+  `uordblks + hblkhd`), the RSS (`VmRSS`) and the peak RSS (`VmHWM`), each
+  empty where the platform cannot tell (non-glibc, no `/proc`); `ToString`
+  prints "heap X MB, RSS Y MB, peak Z MB" ('n/a' for an unknown figure). The
+  GlobalBA logs "memory start", "memory setup" and "memory end" for each run;
+  the Mapper logs "Loop work copy memory: before ..., copied ..., verified ..."
+  and "Merge work copy memory: ..." once per attempt (the Phase 2 work copies are
+  one of the components). A call parses a small file: a few marks per run, never
+  per frame.
+- *Apps and run tool:* `--gba_time_budget=S` sets `GlobalBaOptions::time_budget_s`
+  (only when given, so the library's default reaches an app without the flag;
+  the value is `std::optional<double>`, so an explicit `inf` stays distinct from
+  "not given"; a non-number prints the usage, a non-positive one is rejected by
+  the library). `tools/corridor1_runs.sh` writes its runs under
+  `${VOYAHSLAM_RUNS:-$HOME/data/voyahslam-runs/phase3}` and appends the
+  columns `gba_runs gba_interrupted gba_budget gba_max_ms stop_ms`, counted from
+  the app log (the first fifteen are unchanged).
 
 **Tests.**
 - `GlobalBaProblemTest` (6): the problem covers every Frame and observed
