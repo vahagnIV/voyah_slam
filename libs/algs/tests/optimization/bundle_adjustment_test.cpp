@@ -990,5 +990,117 @@ TEST(BundleAdjustTest, BudgetInsideIterationKeepsLastFinishedIteration) {
     ExpectSameEstimates(reference, cut);
 }
 
+// abort_poll_edges = the number of observations: every pass over the edges polls once (at its last
+// edge), so an iteration polls in a fixed order: the residuals, the linearization, the linear
+// solve, the residuals of the trial step. A budget trigger at each of these four positions of the
+// third iteration (index 2) must give the two finished iterations of the reference run.
+TEST(BundleAdjustTest, AbortAtEachPollSiteKeepsLastFinishedIteration) {
+    const BaProblem problem = CutScene(12);
+    const BaResult reference = BundleAdjust(problem, PlainPass(2));
+    ASSERT_TRUE(reference.success);
+
+    const char* const sites[] = {"residuals", "linearization", "linear solve", "trial residuals"};
+    for (int site = 1; site <= 4; ++site) {
+        SCOPED_TRACE(sites[site - 1]);
+        BundleAdjustmentOptions options = PlainPass(6);
+        options.abort_poll_edges = problem.observations.size();
+        size_t finished = 0;
+        options.on_iteration = [&finished](const BaIterationStats&) { ++finished; };
+        int polls_in_iteration_two = 0;
+        options.budget_exhausted = [&] {
+            return finished >= 2 && ++polls_in_iteration_two == site;
+        };
+
+        const BaResult cut = BundleAdjust(problem, options);
+
+        ASSERT_TRUE(cut.success);
+        EXPECT_TRUE(cut.budget_reached);
+        EXPECT_FALSE(cut.interrupted);
+        EXPECT_EQ(cut.iterations, 2);
+        EXPECT_EQ(cut.iteration_stats.size(), 2u);
+        EXPECT_EQ(polls_in_iteration_two, site);
+        ExpectSameEstimates(reference, cut);
+        // chi2 / inlier belong to the restored estimates, not to the cut trial.
+        EXPECT_EQ(cut.chi2, reference.chi2);
+    }
+}
+
+// A stop at the first poll inside the first iteration: nothing finished, the input comes back.
+TEST(BundleAdjustTest, StopInsideFirstIterationReturnsInput) {
+    const BaProblem problem = CutScene(13);
+    BundleAdjustmentOptions options = PlainPass(6);
+    options.abort_poll_edges = 1;
+    int calls = 0;
+    options.should_stop = [&calls] { return ++calls >= 2; };   // call 1: before the start
+    int budget_calls = 0;
+    options.budget_exhausted = [&budget_calls] {
+        ++budget_calls;
+        return true;
+    };
+
+    const BaResult result = BundleAdjust(problem, options);
+
+    ASSERT_TRUE(result.success);
+    EXPECT_TRUE(result.interrupted);
+    EXPECT_FALSE(result.budget_reached);
+    EXPECT_EQ(result.iterations, 0);
+    EXPECT_EQ(result.stage_reached, 1);
+    EXPECT_TRUE(result.iteration_stats.empty());
+    EXPECT_EQ(budget_calls, 0);
+    ASSERT_EQ(result.keyframe_poses.size(), problem.keyframe_poses.size());
+    for (size_t k = 0; k < result.keyframe_poses.size(); ++k) {
+        EXPECT_LT((result.keyframe_poses[k].rotation() - problem.keyframe_poses[k].rotation())
+                      .cwiseAbs().maxCoeff(), 1e-12) << "keyframe " << k;
+        EXPECT_LT((result.keyframe_poses[k].translation() - problem.keyframe_poses[k].translation())
+                      .cwiseAbs().maxCoeff(), 1e-12) << "keyframe " << k;
+    }
+    EXPECT_EQ(result.points, problem.points);
+}
+
+// D-05 inside iterations: the budget is not polled until an iteration has finished, however often
+// the edges poll, so exactly one iteration runs to its end.
+TEST(BundleAdjustTest, BudgetNotPolledBeforeFirstIterationFinishes) {
+    const BaProblem problem = CutScene(14);
+    BundleAdjustmentOptions options = PlainPass(6);
+    options.abort_poll_edges = 1;
+    size_t finished = 0;
+    options.on_iteration = [&finished](const BaIterationStats&) { ++finished; };
+    bool polled_before_first_iteration = false;
+    options.budget_exhausted = [&] {
+        polled_before_first_iteration = polled_before_first_iteration || finished == 0;
+        return true;
+    };
+
+    const BaResult result = BundleAdjust(problem, options);
+    const BaResult one_iteration = BundleAdjust(problem, PlainPass(1));
+
+    ASSERT_TRUE(result.success);
+    EXPECT_FALSE(polled_before_first_iteration);
+    EXPECT_TRUE(result.budget_reached);
+    EXPECT_FALSE(result.interrupted);
+    EXPECT_EQ(result.iterations, 1);
+    ExpectSameEstimates(one_iteration, result);
+}
+
+// abort_poll_edges 0 (the default): should_stop is evaluated before the first iteration and after
+// every iteration, nowhere else (the count of 0.10.0, the Mapper's local BA).
+TEST(BundleAdjustTest, ZeroPollEdgesPollsOnlyBetweenIterations) {
+    const BaProblem problem = CutScene(15);
+    BundleAdjustmentOptions options = PlainPass(4);
+    ASSERT_EQ(options.abort_poll_edges, 0u);
+    int calls = 0;
+    options.should_stop = [&calls] {
+        ++calls;
+        return false;
+    };
+
+    const BaResult result = BundleAdjust(problem, options);
+
+    ASSERT_TRUE(result.success);
+    EXPECT_FALSE(result.interrupted);
+    EXPECT_EQ(result.iterations, 4);
+    EXPECT_EQ(calls, result.iterations + 1);
+}
+
 }  // namespace
 }  // namespace voyahslam::optimization

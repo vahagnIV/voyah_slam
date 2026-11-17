@@ -729,6 +729,10 @@ BA" (smoke table there).
       run publishes its last finished iteration, DESIGN "Time budget"). Still
       open: the default value, chosen from corridor1 data (plan 03-06), and the
       cut inside an iteration (plan 03-02). Keep this item until both land.
+      **Update 2026-11-17 (plan 03-02):** the cut inside an iteration is done
+      (`abort_poll_edges`, DESIGN "Cut inside an iteration (D-04, D-06)"); the
+      remaining `Stop()` wait is measured on corridor1 in plan 03-04. The item
+      stays open until plan 03-06 sets the default budget.
 - [ ] **More maps with global BA on corridor1** (2026-10-10 smoke): both mono
       runs and stereo run 2 with global BA lost map 1 after a false-loop
       correction (2, 2 and 4 maps), while the four essential-graph-only runs

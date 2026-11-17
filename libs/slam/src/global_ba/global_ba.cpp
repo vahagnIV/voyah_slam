@@ -7,6 +7,15 @@
 
 namespace voyahslam::global_ba {
 
+namespace {
+// Edge evaluations between two polls of should_stop and the budget inside an LM
+// iteration (BundleAdjustmentOptions::abort_poll_edges). A poll is the stop
+// atomic, the inbox drain and a clock read: about one poll per millisecond of
+// edge work on corridor1-size maps. Each iteration also polls before every
+// linear solve.
+constexpr size_t kGlobalBaAbortPollEdges = 1024;
+}  // namespace
+
 template <typename TFeatureExtractor>
 std::optional<GlobalBaSolution> RunGlobalBa(const tracking::MapReplica<TFeatureExtractor>& replica,
                                             const GlobalBaOptions& options,
@@ -71,6 +80,7 @@ std::optional<GlobalBaSolution> RunGlobalBa(const tracking::MapReplica<TFeatureE
     ba_options.should_stop = should_stop;
     ba_options.budget_exhausted = callbacks.budget_exhausted;
     ba_options.on_iteration = callbacks.on_iteration;
+    ba_options.abort_poll_edges = kGlobalBaAbortPollEdges;
     // Invalid input (no points or observations) and a non-finite result fail.
     const optimization::BaResult result = optimization::BundleAdjust(problem, ba_options);
     if (!result.success || result.interrupted) {

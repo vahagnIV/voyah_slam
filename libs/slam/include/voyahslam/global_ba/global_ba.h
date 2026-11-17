@@ -69,10 +69,13 @@ struct GlobalBaSolution {
 // removal, residuals in raw pixels. Gauge: the spanning tree's root (the
 // oldest Frame without a parent; after a merge it need not be the oldest
 // Frame), else the oldest surviving Frame, is fixed; mono poses are SE3, with
-// no scale variable. `should_stop` is polled before the first iteration and
-// after every iteration. `callbacks.budget_exhausted` is evaluated after every
-// finished iteration, after should_stop and only if that did not fire: when it
-// ends the run the solution of the last finished iteration is returned with
+// no scale variable. `should_stop` is polled before the first iteration, after
+// every iteration and inside every iteration (every kGlobalBaAbortPollEdges
+// edge evaluations and before each linear solve); a trigger cuts the running
+// iteration off. `callbacks.budget_exhausted` is evaluated after every
+// finished iteration, after should_stop and only if that did not fire, and
+// inside iterations once one has finished (D-04, D-05): when it ends the run
+// the solution of the last finished iteration is returned with
 // budget_reached set. nullopt if interrupted (also when the budget was reached
 // at the same poll), on a map without Frames, points or observations, or on a
 // non-finite result. Reads the replica only,

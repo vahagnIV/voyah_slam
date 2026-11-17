@@ -1961,8 +1961,9 @@ removed.
 
 **Stopping BA (rulings A, D, E).** `BundleAdjustmentOptions::should_stop` is a
 `std::function<bool()>` (null = never), evaluated **once before the first
-iteration and after every iteration**; a stop before iterating leaves the
-poses unchanged. `BaResult` reports `interrupted` and `stage_reached` (0 =
+iteration and after every iteration** (and, with `abort_poll_edges` > 0, inside
+iterations: "Cut inside an iteration" under Global BA); a stop before
+iterating leaves the poses unchanged. `BaResult` reports `interrupted` and `stage_reached` (0 =
 stopped in the robust stage, 1 = in the plain stage, 2 = finished). A stop
 right after the last robust iteration but before outlier deactivation reports
 stage 0, so outliers are kept (conservative). Initialization BA passes no
@@ -3511,7 +3512,46 @@ budget_exhausted` (evaluated after `should_stop`, only if that did not fire) and
 in <y> ms"; chi2 from `computeActiveErrors` + `activeChi2` inside the
 post-iteration action, not g2o's batch statistics, a process-wide static the
 Mapper's concurrent local BA would share): the input to choosing the default.
-The cut inside an iteration (D-04, D-06) follows in plan 03-02.
+
+**Cut inside an iteration (D-04, D-06).** g2o reads its force-stop flag only at
+the top of an LM iteration and between rejected trials of one, so a stop request
+or an expired budget would still wait for the running iteration (6-8 s on a full
+corridor1 stereo map). `BundleAdjustmentOptions::abort_poll_edges` (appended,
+default 0 = polled between iterations only, the 0.10.0 behaviour for the
+Mapper's local BA and every other caller) makes `BundleAdjust` poll
+`should_stop`, and `budget_exhausted` once an iteration has finished (D-05),
+inside every iteration: every `abort_poll_edges` edge evaluations in
+`EdgePixelProjection` / `EdgeStereoProjection` (`computeError` and
+`linearizeOplus` count alike) and once before each linear solve, through
+`AbortableLinearSolver`, a `g2o::LinearSolver` decorator around
+`LinearSolverEigen`. `RunGlobalBa` sets it to `kGlobalBaAbortPollEdges` (1024,
+about one poll per millisecond of edge work on corridor1-size maps). A trigger
+raises g2o's force-stop flag, on the optimizer's own thread (the flag is a plain
+`bool*`, never shared with another thread); from then on the polled edge calls
+return at once (zero error, Jacobians cleared) and the decorator's `solve`
+returns false without factorizing. g2o's Levenberg-Marquardt takes that for a
+failed trial, pops it, reads the force-stop flag in its trial loop and returns,
+and `SparseOptimizer::optimize` ends. No exception crosses g2o frames, g2o's
+batch statistics stay off and `third_party/g2o` is unmodified. The edges are
+polled only while `optimize` runs (the token is armed there), so
+`BundleAdjust`'s own evaluations of them (the cost, the final chi2 loop, the
+post-iteration bookkeeping) are never cut. **Result of a cut:** the poses and
+points are a snapshot taken in the post-iteration action of the last iteration
+that finished without a cut (the input when none did), never the vertices'
+state, because a trial step can be accepted on truncated residuals; `iterations`
+and `iteration_stats` count finished iterations only. A budget cut sets
+`budget_reached` and is published as a normal result (D-02); a stop cut sets
+`interrupted` and publishes nothing. **Still uninterruptible:** building the
+problem and the graph, `buildStructure` in the first iteration, the Schur
+complement `BlockSolver::solve` builds before it calls the linear solver, and
+one pass over the residuals or the linearization up to the next poll. Each
+solve's wall time is recorded in `BaIterationStats::solve_milliseconds`. The
+remaining `Slam::Stop()` wait is measured on corridor1 (plan 03-04); no number
+is promised (D-06). The GlobalBA's `should_stop` now also runs inside g2o
+callbacks on the GlobalBA thread (stop atomic, inbox drain, which applies
+transactions to the replica; `RunGlobalBa` reads the replica only before its
+first poll); ThreadSanitizer is clean on the GlobalBA, Mapper and integration
+tests.
 
 **The merge** (`Mapper::MergeGlobalBa`, ORB-SLAM3's post-GBA block):
 - **Rejected** (counted in `num_global_ba_rejected`, nothing published) unless
@@ -3656,8 +3696,9 @@ How to read the table:
 - **Global BA is long on corridor1:** 3.3–28.2 s completed in mono and up to
   85.2 s in stereo (1654 Frames, 103k points), at 10 iterations; mono run 2
   had 3 of 4 runs interrupted by the next correction after 15–35 s. An
-  interruption lands at the next LM iteration, up to about 6 s later on the
-  largest mono map. TODO: an iteration or size cap.
+  interruption landed at the next LM iteration, up to about 6 s later on the
+  largest mono map (measured before 2026-11-17; the in-iteration cut now
+  shortens it, to be re-measured in plan 03-04). TODO: an iteration or size cap.
 - **Merge** 3.8–31.7 ms, growing with the map; the result event 0.56–3.31 MB
   (about 32 bytes per point; the points dominate).
 - **Memory:** global BA raises the peak RSS from 2.28 / 2.33 to 4.23 GB in
@@ -4164,6 +4205,8 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-11-17 | **A budget-reached run keeps its partial result (D-02).** It publishes the estimates of its last finished iteration as a normal `GlobalBAFinished` (merged unchanged), counted by `num_runs_budget_reached()`; a stopped or superseded run still publishes nothing, whether or not its budget was also reached. | Every LM iteration is a valid, lower-cost estimate; discarding it loses the work for nothing. The precedence stop > superseded > budget keeps an out-of-date map from reaching the Mapper. |
 | 2026-11-17 | **At least one iteration completes under the budget (D-05).** The budget is evaluated after a finished iteration, never before the first. | A result needs one step to improve on the input; a zero-iteration "result" would republish the input as an optimization. |
 | 2026-11-17 | **The budget clock starts at the start of `Run()` (D-19).** Problem and graph construction count against it (user decision 2026-11-07). | A wall-clock promise to the user is one that includes everything the run does, not only the LM iterations. |
+| 2026-11-17 | **The stop request and the budget cut an LM iteration (D-04, D-06).** `BundleAdjustmentOptions::abort_poll_edges` polls them every N edge evaluations and before each linear solve; a trigger raises g2o's force-stop flag on the optimizer's thread and the linear-solver decorator fails the trial, so g2o stops through its own check; the result is the snapshot of the last finished iteration. | `Slam::Stop()` waited 6-8 s for the running iteration and a budget overshot by a whole one. Alternatives not chosen: patching g2o (vendored pristine, no local edits); a `bool*` shared with another thread as g2o's force-stop flag (a data race); throwing out of an edge (an exception through g2o frames). |
+| 2026-11-17 | **The local BA keeps iteration-granular stops.** `abort_poll_edges` defaults to 0 and only `RunGlobalBa` sets it. | The Mapper's local BA iterations are milliseconds; the polls and the snapshot copy would cost more than the wait they save. |
 
 ## 9. Open Questions
 

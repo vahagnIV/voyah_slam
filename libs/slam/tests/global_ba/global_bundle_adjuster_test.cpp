@@ -567,7 +567,7 @@ TEST(GlobalBundleAdjusterTest, RunReleasesTransactionsAtEachPoll) {
 }
 
 // A newer correction that arrives after the BA started iterating (at its
-// second poll) interrupts it too.
+// second poll, inside the first iteration since D-04) interrupts it too.
 TEST(GlobalBundleAdjusterTest, NewerCorrectionInterruptsBetweenIterations) {
     Harness harness;
     harness.SendMap(kMap);
@@ -626,6 +626,43 @@ TEST(GlobalBundleAdjusterTest, ChangesDuringRunDoNotAffectResult) {
     EXPECT_EQ(GlobalBundleAdjusterTestAccess::MapReplica(harness.global_ba()).num_keyframes(), kNumFrames - 1);
 }
 
+// D-04, D-06: the run's should_stop (here the poll hook, the stop atomic and the inbox drain) is
+// also polled inside the LM iterations (before each linear solve and every
+// kGlobalBaAbortPollEdges edge evaluations). With 2 iterations the between-iteration polls
+// alone are 3 (before the start, after each iteration); the run still publishes its full result,
+// equal to RunGlobalBa's on the same replica.
+TEST(GlobalBundleAdjusterTest, PollsInsideIterations) {
+    const GlobalBaOptions options{.iterations = 2};
+    Harness harness(options);
+    harness.SendMap(kMap);
+    harness.SendCorrection(kMap, 1);
+    size_t polls = 0;
+    harness.global_ba().set_poll_hook([&] { ++polls; });
+    const std::vector<Result> results = harness.Run();
+    harness.global_ba().set_poll_hook({});
+
+    EXPECT_GT(polls, 3u);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(harness.global_ba().num_runs_interrupted(), 0u);
+    EXPECT_EQ(harness.global_ba().num_runs_budget_reached(), 0u);
+
+    const std::optional<GlobalBaSolution> reference =
+        RunGlobalBa(GlobalBundleAdjusterTestAccess::MapReplica(harness.global_ba()), options,
+                    [] { return false; });
+    ASSERT_TRUE(reference.has_value());
+    ASSERT_EQ(results[0].frame_poses.size(), reference->frame_poses.size());
+    for (size_t i = 0; i < results[0].frame_poses.size(); ++i) {
+        EXPECT_EQ(results[0].frame_poses[i].first, reference->frame_poses[i].first);
+        EXPECT_EQ(results[0].frame_poses[i].second.rotation(), reference->frame_poses[i].second.rotation());
+        EXPECT_EQ(results[0].frame_poses[i].second.translation(), reference->frame_poses[i].second.translation());
+    }
+    ASSERT_EQ(results[0].point_positions.size(), reference->point_positions.size());
+    for (size_t i = 0; i < results[0].point_positions.size(); ++i) {
+        EXPECT_EQ(results[0].point_positions[i].first, reference->point_positions[i].first);
+        EXPECT_EQ(results[0].point_positions[i].second, reference->point_positions[i].second);
+    }
+}
+
 // GBA-01 tracer (D-01, D-02, D-05): a run whose time budget is reached keeps the
 // poses and points of its last finished LM iteration and publishes them as a
 // normal GlobalBAFinished. A budget of 1e-9 s is reached after the first
@@ -665,8 +702,8 @@ TEST(GlobalBundleAdjusterTest, BudgetReachedPublishesFirstIteration) {
 
 // Precedence stop > superseded > budget (T-03-01): a run whose budget is reached at the poll
 // that also finds its map replaced by a new map in the inbox publishes nothing and is counted
-// as interrupted only, and no run follows. The new map arrives at poll 2, the poll after the
-// first iteration, where the 1e-9 s budget is also reached.
+// as interrupted only, and no run follows. The new map arrives at poll 2 (before the first
+// linear solve, since D-04); the 1e-9 s budget cannot fire before an iteration has finished.
 TEST(GlobalBundleAdjusterTest, SupersededRunWithBudgetPublishesNothing) {
     Harness harness(GlobalBaOptions{.time_budget_s = 1e-9});
     harness.SendMap(kMap);
