@@ -7,6 +7,7 @@
 #include <voyahslam/events/map_transaction.h>
 #include <voyahslam/features/instantiation.h>
 #include <voyahslam/global_ba/global_bundle_adjuster.h>
+#include <voyahslam/logging/memory_usage.h>
 
 namespace voyahslam::global_ba {
 template <typename TFeatureExtractor>
@@ -24,6 +25,9 @@ void GlobalBundleAdjuster<TFeatureExtractor>::Start() {
 template <typename TFeatureExtractor>
 void GlobalBundleAdjuster<TFeatureExtractor>::Stop() {
     StopWith([this] {
+        // D-06 measurement: how long a running BA takes to notice the stop.
+        const auto stop_start = std::chrono::steady_clock::now();
+        const bool run_was_active = run_active_.load(std::memory_order_acquire);
         // Before joining: a running BA polls it and stops.
         stop_requested_.store(true, std::memory_order_release);
         try {
@@ -31,6 +35,10 @@ void GlobalBundleAdjuster<TFeatureExtractor>::Stop() {
         } catch (...) {
             stop_requested_.store(false, std::memory_order_release);  // a Stop() from the worker itself: keep running
             throw;
+        }
+        if (run_was_active) {
+            log_->info("Global BA stopped a running run in {:.1f} ms",
+                       1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_start).count());
         }
         if (num_runs_started() > 0) {  // once: the stop lambda runs for a running component only
             log_->info("Global BA: {} runs, {} interrupted, {} budget reached", num_runs_started(),
@@ -106,6 +114,12 @@ template <typename TFeatureExtractor>
 void GlobalBundleAdjuster<TFeatureExtractor>::Run() {
     // The budget's clock (D-19): building the problem and the graph count against it.
     const auto start = std::chrono::steady_clock::now();
+    run_active_.store(true, std::memory_order_release);
+    // Cleared on every way out of the run (for Stop()'s wait measurement).
+    struct ActiveGuard {
+        std::atomic<bool>& flag;
+        ~ActiveGuard() { flag.store(false, std::memory_order_release); }
+    } active_guard{run_active_};
     if (run_hook_) {
         run_hook_();
     }
@@ -115,8 +129,23 @@ void GlobalBundleAdjuster<TFeatureExtractor>::Run() {
     const map::MapId map_id = run_map.map_id();
     const uint32_t map_epoch = run_map.map_epoch();
     bool interrupted = false;
+    const auto elapsed_s = [&start] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    };
+    // D-07: the process's memory at the start, after the setup and at the end of the run.
+    log_->info("Global BA of map {} at epoch {}: memory start: {}", map_id.value, map_epoch,
+               ToString(CurrentMemoryUsage()));
+    bool setup_logged = false;
     // Sticky: once true, the BA stops at this poll.
     const std::function<bool()> should_stop = [&] {
+        if (!setup_logged) {
+            // The first poll ends the uninterruptible setup (problem and graph construction): D-06.
+            setup_logged = true;
+            log_->info("Global BA of map {} at epoch {}: setup {:.1f} ms", map_id.value, map_epoch,
+                       1e3 * elapsed_s());
+            log_->info("Global BA of map {} at epoch {}: memory setup: {}", map_id.value, map_epoch,
+                       ToString(CurrentMemoryUsage()));
+        }
         if (interrupted) {
             return true;
         }
@@ -126,19 +155,19 @@ void GlobalBundleAdjuster<TFeatureExtractor>::Run() {
         interrupted = stop_requested() || ApplyArrived(map_id, map_epoch);
         return interrupted;
     };
-    const auto elapsed_s = [&start] {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    };
     const GlobalBaCallbacks callbacks{
         // Evaluated by the BA after a finished iteration, once should_stop did not fire.
         .budget_exhausted = [&] { return elapsed_s() >= options_.time_budget_s; },
         .on_iteration =
             [&](const optimization::BaIterationStats& stats) {
-                log_->info("Global BA of map {} at epoch {}: iteration {} chi2 {:.6g} in {:.1f} ms", map_id.value,
-                           map_epoch, stats.iteration, stats.chi2, stats.milliseconds);
+                log_->info("Global BA of map {} at epoch {}: iteration {} chi2 {:.6g} in {:.1f} ms, linear solve {:.1f} ms",
+                           map_id.value, map_epoch, stats.iteration, stats.chi2, stats.milliseconds,
+                           stats.solve_milliseconds);
             }};
     std::optional<GlobalBaSolution> solution = RunGlobalBa(run_map, options_, should_stop, callbacks);
     const double ms = 1e3 * elapsed_s();
+    log_->info("Global BA of map {} at epoch {}: memory end: {}", map_id.value, map_epoch,
+               ToString(CurrentMemoryUsage()));
     if (interrupted) {
         num_runs_interrupted_.fetch_add(1, std::memory_order_acq_rel);
         log_->info("Global BA of map {} at epoch {} interrupted after {:.1f} ms", map_id.value, map_epoch, ms);

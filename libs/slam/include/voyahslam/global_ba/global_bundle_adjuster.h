@@ -148,6 +148,8 @@ private:
     const GlobalBaOptions options_;
     events::Listener inbox_listener_ = inbox_.GetListener();
     std::atomic<bool> stop_requested_{false};
+    // True while Run() executes (D-06: Stop() reports how long it waits for a running BA).
+    std::atomic<bool> run_active_{false};
 
     // GlobalBA-thread state.
     tracking::AtlasReplica<TFeatureExtractor> atlas_;
