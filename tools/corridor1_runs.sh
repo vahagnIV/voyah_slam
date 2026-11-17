@@ -18,7 +18,7 @@
 #   VOYAHSLAM_CORRIDOR1    dataset root [$HOME/Downloads/dataset-corridor1_1024_16]
 #   VOYAHSLAM_ORBVOC_BIN   binary vocabulary [$HOME/data/vocabulary/ORBvoc.bin]
 #   VOYAHSLAM_RELEASE_DIR  Release build tree [build/build/Release, from the repository root]
-#   VOYAHSLAM_RUNS         output root [$HOME/data/voyahslam-runs/phase2]
+#   VOYAHSLAM_RUNS         output root [$HOME/data/voyahslam-runs/phase3]
 #
 # Output, under $VOYAHSLAM_RUNS/<label>/:
 #   run<N>/cmd.txt         command line, git revision, tracked-file status, date
@@ -29,15 +29,21 @@
 #   summary.tsv            one row per run (the header is written once):
 #     label run exit wall_s max_rss_kb ate_rmse_m matched total maps
 #     loops_corrected loops_rejected merges merges_rejected loops_dry_run merges_dry_run
+#     gba_runs gba_interrupted gba_budget gba_max_ms stop_ms
 #   Column meaning (counted from the app's log): loops_corrected = "Loop
 #   corrected:" lines; loops_rejected = "Loop rejected:" lines (loop corrections
 #   only); merges = "merged into map" lines; merges_rejected = "Merge
 #   rejected:" lines; loops_dry_run / merges_dry_run = "Loop dry run:" /
 #   "Merge dry run:" lines (with --loop_dry_run nothing is corrected or
 #   rejected, every verified candidate is a dry-run line). All rejections are
-#   loops_rejected + merges_rejected. The first nine columns are unchanged; a
-#   summary.tsv written by an older version of this tool has 12 columns, so
-#   use a new label rather than appending to it (the tool refuses to).
+#   loops_rejected + merges_rejected. Global BA (Phase 3): gba_runs = "Global BA
+#   of map .. Frames, .. points in" lines (finished runs); gba_interrupted =
+#   "interrupted after" lines; gba_budget = "budget reached after" lines;
+#   gba_max_ms = the largest time of the finished and interrupted lines (n/a
+#   with none); stop_ms = the number on the app's "Slam::Stop() took" line (n/a
+#   when absent). The first fifteen columns are unchanged; a summary.tsv
+#   written by an older version of this tool has fewer columns, so use a new
+#   label rather than appending to it (the tool refuses to).
 #
 # Runs are timing-sensitive: never start a build, a test or another app while
 # this runs. The tool refuses to start while any monocular_full_slam or
@@ -78,7 +84,7 @@ dataset=${VOYAHSLAM_CORRIDOR1:-$HOME/Downloads/dataset-corridor1_1024_16}
 vocabulary=${VOYAHSLAM_ORBVOC_BIN:-$HOME/data/vocabulary/ORBvoc.bin}
 release=${VOYAHSLAM_RELEASE_DIR:-build/build/Release}
 case "$release" in /*) ;; *) release=$repo/$release ;; esac
-runs_root=${VOYAHSLAM_RUNS:-$HOME/data/voyahslam-runs/phase2}
+runs_root=${VOYAHSLAM_RUNS:-$HOME/data/voyahslam-runs/phase3}
 binary=$release/examples/full_slam/$app
 mocap=$dataset/mav0/mocap0/data.csv
 
@@ -90,7 +96,7 @@ mocap=$dataset/mav0/mocap0/data.csv
 out_dir=$runs_root/$label
 summary=$out_dir/summary.tsv
 mkdir -p "$out_dir"
-summary_header="label	run	exit	wall_s	max_rss_kb	ate_rmse_m	matched	total	maps	loops_corrected	loops_rejected	merges	merges_rejected	loops_dry_run	merges_dry_run"
+summary_header="label	run	exit	wall_s	max_rss_kb	ate_rmse_m	matched	total	maps	loops_corrected	loops_rejected	merges	merges_rejected	loops_dry_run	merges_dry_run	gba_runs	gba_interrupted	gba_budget	gba_max_ms	stop_ms"
 if [ ! -s "$summary" ]; then
     printf '%s\n' "$summary_header" >"$summary"
 elif [ "$(head -n 1 "$summary")" != "$summary_header" ]; then
@@ -158,9 +164,19 @@ for ((i = 1; i <= count; i++)); do
     loops_dry_run=$(count_matches 'Loop dry run:' "$run_dir/app.log")
     merges_dry_run=$(count_matches 'Merge dry run:' "$run_dir/app.log")
 
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    gba_runs=$(count_matches 'Global BA of map .* Frames, .* points in' "$run_dir/app.log")
+    gba_interrupted=$(count_matches 'Global BA of map .* interrupted after' "$run_dir/app.log")
+    gba_budget=$(count_matches 'Global BA of map .* budget reached after' "$run_dir/app.log")
+    gba_max_ms=$( (grep -E 'Global BA of map .* (Frames, .* points in|interrupted after) ' "$run_dir/app.log" || true) |
+        sed -E 's/.*(points in|interrupted after) ([0-9.]+) ms.*/\2/' |
+        awk 'BEGIN { m = -1 } $1 + 0 > m { m = $1 + 0 } END { if (m < 0) print "n/a"; else printf "%.1f\n", m }')
+    stop_ms=$( (grep 'Slam::Stop() took' "$run_dir/app.log" || true) | tail -n 1 | sed -E 's/.*took ([0-9.]+) ms.*/\1/')
+    [ -n "$stop_ms" ] || stop_ms=n/a
+
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$label" "$i" "$status" "$wall_s" "$max_rss" "$ate_rmse" "$matched" "$total" "$maps" \
-        "$corrected" "$rejected" "$merged" "$merges_rejected" "$loops_dry_run" "$merges_dry_run" >>"$summary"
+        "$corrected" "$rejected" "$merged" "$merges_rejected" "$loops_dry_run" "$merges_dry_run" \
+        "$gba_runs" "$gba_interrupted" "$gba_budget" "$gba_max_ms" "$stop_ms" >>"$summary"
     [ "$status" -eq 0 ] || any_failed=1
 done
 

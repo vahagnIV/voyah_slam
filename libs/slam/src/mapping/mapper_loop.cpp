@@ -18,6 +18,7 @@
 #include <vector>
 #include <voyahslam/features/instantiation.h>
 #include <voyahslam/geometry/sim3.h>
+#include <voyahslam/logging/memory_usage.h>
 #include <voyahslam/map/point_statistics.h>
 #include <voyahslam/mapping/mapper.h>
 #include <voyahslam/optimization/bundle_adjustment.h>
@@ -84,9 +85,12 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
     // Verify before publish (LOOP-03, D-06): the correction edits the map in
     // place, so it runs on a copy that Active() is redirected to. Accepted, the
     // copy becomes the map; dropped, the live map is exactly as it was.
+    // D-07: the process's memory before the work copy, right after it and after the verdict.
+    const MemoryUsage memory_before = CurrentMemoryUsage();
     std::optional<WorkingCopy> work;
     work.emplace(*this);
     const double copy_ms = work->copy_ms();
+    const MemoryUsage memory_copied = CurrentMemoryUsage();
     auto corrected = CreateTransaction();
     corrected->map_epoch = ++Active().map_epoch;
     const size_t num_points_before = Active().map_points.size();
@@ -120,6 +124,8 @@ void Mapper<TFeatureExtractor>::OnLoopDetected(const events::LoopDetected& event
     };
     const double max_share = options_.loop.max_outlier_share;
     const std::optional<events::LoopRejectionReason> verdict = Verdict(after);
+    log_->info("Loop work copy memory: before {}, copied {}, verified {}", ToString(memory_before),
+               ToString(memory_copied), ToString(CurrentMemoryUsage()));
     const bool dry_run = options_.loop.dry_run;
     if (verdict || dry_run) {
         // Dropped, or only measured (a dry run discards whatever the verdict was).

@@ -63,6 +63,9 @@ struct Options {
     // Global BA after each loop correction (on with loop closing; the flag
     // compares the essential graph alone with it followed by global BA).
     bool global_ba = true;
+    // Time budget of one global BA run in seconds (GlobalBaOptions::time_budget_s); empty: the flag
+    // was not given and the library's default applies (infinity is a value: no budget).
+    std::optional<double> gba_time_budget_s;
     // Frames fed as measurements without features, at their own timestamps
     // (a simulated camera blackout); empty: none.
     std::optional<FrameRange> drop_frames;
@@ -95,12 +98,14 @@ inline std::optional<FrameRange> ParseFrameRange(const std::string& text) {
 
 // Usage: <program> <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]
 //                  [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]
-//                  [--no_global_ba] [--drop_frames a:b] [--loop_csv <file>] [--loop_dry_run]
+//                  [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b] [--loop_csv <file>]
+//                  [--loop_dry_run]
 inline Options ParseOptions(int argc, char** argv) {
     auto usage = [argv]() {
         std::cerr << "Usage: " << argv[0] << " <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]"
                   << " [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]"
-                  << " [--no_global_ba] [--drop_frames a:b] [--loop_csv <file>] [--loop_dry_run]\n"
+                  << " [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b] [--loop_csv <file>]"
+                  << " [--loop_dry_run]\n"
                   << "  --rate=R                  playback speed (1 = real time, 0 = as fast as possible)\n"
                   << "  --max-frames=N            stop after N frames\n"
                   << "  --show                    show frames with keypoints (q / Esc to quit)\n"
@@ -109,6 +114,7 @@ inline Options ParseOptions(int argc, char** argv) {
                   << "  --vocabulary <file.bin>   bag-of-words vocabulary (binary, see convert_vocabulary)\n"
                   << "  --loop_closing            enable loop closing (needs --vocabulary; off by default)\n"
                   << "  --no_global_ba            no global BA after a loop correction (essential graph only)\n"
+                  << "  --gba_time_budget=S       global BA time budget in seconds per run (default: the library's)\n"
                   << "  --drop_frames a:b         feed frames a..b (inclusive, 0-based) without features\n"
                   << "  --loop_csv <file>         write loop candidates, detections and rejections (CSV; needs --loop_closing)\n"
                   << "  --loop_dry_run            measurement mode: attempt every loop and merge correction, measure,"
@@ -138,6 +144,12 @@ inline Options ParseOptions(int argc, char** argv) {
             options.loop_closing = true;
         } else if (arg == "--no_global_ba") {
             options.global_ba = false;
+        } else if (arg.rfind("--gba_time_budget=", 0) == 0) {
+            try {
+                options.gba_time_budget_s = std::stod(arg.substr(18));
+            } catch (const std::exception&) {
+                usage();  // not a number
+            }
         } else if (arg == "--loop_csv" && i + 1 < argc) {
             options.loop_csv = argv[++i];
         } else if (arg.rfind("--loop_csv=", 0) == 0) {
