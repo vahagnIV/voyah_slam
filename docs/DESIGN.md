@@ -3487,6 +3487,32 @@ the ATE is still dominated by the same-heading false loops (step 6).
   before the inbox check; used to inject transactions mid-run). The hooks are
   set while the worker is stopped.
 
+**Time budget (GBA-01, Phase 3).** `GlobalBaOptions::time_budget_s` (seconds,
+last field; default +infinity = unbounded, the 0.10.0 behaviour, until the
+default is picked from corridor1 data, D-03) bounds one run. The clock starts
+at the very start of `GlobalBundleAdjuster::Run()`, so building the `BaProblem`
+and the g2o graph count against it (D-19). It is evaluated only after a finished
+LM iteration, never before the first, so at least one iteration always
+completes (D-05: a run may overshoot by its setup plus one iteration; a budget
+of 1e-9 s yields exactly one iteration). A run that reaches it keeps the poses
+and points after its last finished iteration and publishes them as a normal
+`GlobalBAFinished` (same fields, same priority) that `Mapper::MergeGlobalBa`
+merges unchanged (D-02); it is counted by `num_runs_budget_reached()` and
+logged "budget reached after <k> iterations", never as interrupted. Precedence
+at one evaluation: stop request, then superseded (`ApplyArrived`), then budget:
+a stopped or superseded run publishes nothing and counts as interrupted even if
+its budget was reached too (a half-optimized or out-of-date map would otherwise
+reach the Mapper as a result). The constructor throws `std::invalid_argument`
+for a NaN, zero or negative budget. Layers: `BundleAdjustmentOptions::
+budget_exhausted` (evaluated after `should_stop`, only if that did not fire) and
+`on_iteration`, `BaResult::budget_reached` / `iteration_stats`;
+`GlobalBaCallbacks` and `GlobalBaSolution::budget_reached` / `iterations` in
+`RunGlobalBa`. Each finished iteration is logged at info ("iteration <k> chi2 <x>
+in <y> ms"; chi2 from `computeActiveErrors` + `activeChi2` inside the
+post-iteration action, not g2o's batch statistics, a process-wide static the
+Mapper's concurrent local BA would share): the input to choosing the default.
+The cut inside an iteration (D-04, D-06) follows in plan 03-02.
+
 **The merge** (`Mapper::MergeGlobalBa`, ORB-SLAM3's post-GBA block):
 - **Rejected** (counted in `num_global_ba_rejected`, nothing published) unless
   the Mapper is `Mapping`, the map is the current one and `map_epoch` equals
@@ -3526,8 +3552,19 @@ take `--no_global_ba`.
 **Tests.**
 - `GlobalBaProblemTest` (6): the problem covers every Frame and observed
   point; the spanning tree's root is fixed; a perturbed map is
-  recovered; interrupted and empty runs return nothing.
-- `GlobalBundleAdjusterTest` (11): the loop-edge trigger, interruption by a
+  recovered; interrupted and empty runs return nothing; a budget reached
+  returns the first iteration's solution, a stop request at the same poll
+  returns nothing. `GlobalBaOptionsTest.SpecDefaults` pins the option
+  defaults and field order.
+- `BundleAdjustTest` budget cases (plan 03-01): the budget ends a run after a
+  finished iteration, never before the first (one iteration even when true at
+  once, bitwise the one-iteration run), in the robust stage it skips the plain
+  stage, a stop wins over it, `on_iteration` reports every finished iteration
+  and only observes.
+- `GlobalBundleAdjusterTest` (11 before the budget, 17 now): the budget
+  published at its first iteration (bitwise a one-iteration run), a new map
+  or a newer correction superseding a budget-reached run, a stop at the
+  publish step, an unreached budget, invalid budgets rejected; the loop-edge trigger, interruption by a
   newer correction (also between LM iterations) and not by an ordinary
   transaction, a new map and a removed map (the final-loss transaction)
   dropping the run, removed maps ignored, `Stop()`, a second result
@@ -4123,6 +4160,10 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-11-06 | **Phase 2 acceptance on corridor1 (plan 02-12): defaults unchanged, loop closing stays off.** 10 runs at the plan 02-10 defaults (3 mono + 3 stereo `--loop_closing`; 2 + 2 with `--drop_frames 1500:1700`): no documented look-alike corrected, every run one map, every applied merge class true, mono ATE 0.057–0.127 m (bar 0.5845), stereo 0.108–0.116 m (bar 0.1336); the start-room return is corrected in mono wherever it is detected (4 of 5 runs) and never detected in stereo (RANSAC, place recogniser; not a gate). | The acceptance is the outcome of LOOP-01 on real data; the numbers go to the user, who decides about switching loop closing on (DEC-2026-10-10-1). No default was tuned on these runs; the thin mono margins held (share 2.1x, `\|log s\|` 4.5x, rotation 4.6x above the largest true value). |
 | 2026-11-06 | **User decisions after the Phase 2 acceptance.** (1) The merge integration ratio bar stays 1.5x; the 1.25x target of D-16 is dropped (not fitted to five seeds). (2) `check_all` keeps all five merge seeds and takes about 140 s (CLAUDE.md updated). (3) LOOP-01, LOOP-03, LOOP-04 and MERGE-01 are complete under the reading "the start-room return is corrected wherever it is detected"; the stereo return is not detected (place recogniser, TODO). (4) Loop closing stays off by default (DEC-2026-10-10-1 unchanged). | (1) a bar fitted to the seeds would hide the one-seam drift rather than fix it; (2) the per-seed coverage is the point of D-16 and 140 s is acceptable at the end of a task; (3) every acceptance criterion holds where the gates can act, and detection is outside Phase 2; (4) peak RSS roughly doubles (matters on Android) and stereo cannot close the start-room return yet. |
 | 2026-11-06 | **Package version 0.10.0** (`conanfile.py`, `project()`; SOVERSION 0.10). The minor reserved by user decision (D-19, see 0.9.2); closes Phase 2 (look-alike rejection of loop closing and merging, LOOP-01, LOOP-03, LOOP-04, MERGE-01). API additions for consumers (the voyah_jni binding): `EventType::LoopRejected` and `EventType::LoopCandidates`, both inserted **before `TrackingLost`, so `TrackingLost`'s numeric value changes** (5 to 7 counting from `MapTransaction` = 0; compare against the enumerator, never a stored number); `events::LoopRejected` (plain data), `LoopKind { Loop, Merge }`, `LoopRejectionReason`, `events::LoopCandidates`, `LoopCandidateRecord`, `LoopCandidateSite`, `LoopGate`; `LoopCloserOptions::monocular_drift` / `binocular_drift` (`DriftBounds`, defaults: translation 0.05 of the path, rotation 5 degrees, `|log scale|` 0.5 mono / 0.05 stereo), `publish_candidates` (false), `max_rejected_regions` (256); `LoopCorrectionOptions::max_outlier_share` (0.13, loops and merges), `min_verification_observations` (2000), `dry_run` (false), `max_recent_rejections` (64); `Mapper::num_corrections_rejected()`; `loop_closing::QueryStats` gains `rejections_received` and `suppressed_candidates`; the drift types and functions of `common_region.h` (`DriftBounds`, `PathMeasure`, `DriftResidual`, `DriftRejection`, `MeasurePath`, `MeasureDrift`, `ExceedsDrift`). Behaviour changes: with loop closing on, a loop correction or a merge can now be **rejected**: the LoopCloser drops candidates whose Sim3 disagrees with the odometry path (drift gate), and the Mapper verifies every correction on a copy of the map before it publishes the `MapTransaction` (outlier share above 0.13, or too few or unevaluable observations, drops it and announces `LoopRejected`); rejected places are remembered and suppressed. `BundleAdjust` returns failure instead of aborting when no active edge touches a free pose. Unchanged: loop closing is still **off by default** (`LoopCloserOptions::enabled = false`, DEC-2026-10-10-1); no other default changed; the voyah_jni marshaller's `default: break;` ignores the two new event types until it chooses to marshal them. Known limit, stated plainly: the stereo start-room return is never detected (place recogniser, RANSAC; TODO), so loop closing cannot correct it in stereo; mono detects and corrects it in 4 of 5 acceptance runs. | A new event type, an enumerator inserted before `TrackingLost` and new option fields change the ABI (a binary built against 0.9 reads a shifted `TrackingLost`), so the reserved minor is used and the SOVERSION moves to 0.10: a 0.9 binding cannot load the 0.10 library by soname (T-02-28). The release is built and verified on branch `feat/phase2-loop-rejection`; merged to master as 1fbe99c on the user's "merge and push" (2026-11-06). |
+| 2026-11-17 | **Global BA is bounded by a time budget (D-01).** `GlobalBaOptions::time_budget_s`, default +infinity until the user picks the value from measured corridor1 data (D-03). | The corridor1 stereo global BA takes up to 85 s and mono runs interrupted after 20-40 s lose all their work. Alternative not chosen: an iteration cap by map size (it does not bound wall time, which is what the Mapper's merge latency depends on). |
+| 2026-11-17 | **A budget-reached run keeps its partial result (D-02).** It publishes the estimates of its last finished iteration as a normal `GlobalBAFinished` (merged unchanged), counted by `num_runs_budget_reached()`; a stopped or superseded run still publishes nothing, whether or not its budget was also reached. | Every LM iteration is a valid, lower-cost estimate; discarding it loses the work for nothing. The precedence stop > superseded > budget keeps an out-of-date map from reaching the Mapper. |
+| 2026-11-17 | **At least one iteration completes under the budget (D-05).** The budget is evaluated after a finished iteration, never before the first. | A result needs one step to improve on the input; a zero-iteration "result" would republish the input as an optimization. |
+| 2026-11-17 | **The budget clock starts at the start of `Run()` (D-19).** Problem and graph construction count against it (user decision 2026-11-07). | A wall-clock promise to the user is one that includes everything the run does, not only the LM iterations. |
 
 ## 9. Open Questions
 

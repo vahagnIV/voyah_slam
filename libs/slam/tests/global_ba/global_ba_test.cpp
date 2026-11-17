@@ -319,5 +319,89 @@ TEST(GlobalBaProblemTest, EmptyMapReturnsNothing) {
     EXPECT_FALSE(RunGlobalBa(replica, GlobalBaOptions{}, kNeverStop).has_value());
 }
 
+// A map whose frames and points are off by a few centimetres: the BA iterates.
+void BuildPerturbedMap(TReplica& out_replica, const Scene& scene, bool stereo) {
+    std::vector<RigidTransformation> poses = scene.poses;
+    for (size_t k = 1; k < poses.size(); ++k) {
+        poses[k] = RigidTransformation(geometry::TMatrix33F::Identity(),
+                                       geometry::TVector3DF(0.02 * static_cast<double>(k), -0.01, 0.01)) *
+                   poses[k];
+    }
+    std::vector<TPoint3DF> points = scene.points;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const double offset = 0.05 * (static_cast<double>(i % 5) - 2.0) / 2.0;
+        points[i] += TPoint3DF(offset, -offset, offset);
+    }
+    BuildMap(out_replica, scene, poses, points, stereo);
+}
+
+// A budget that is exhausted from the start still lets the first iteration finish and returns
+// its estimates (D-02, D-05).
+TEST(GlobalBaProblemTest, BudgetReachedReturnsSolution) {
+    const Scene scene = MakeScene();
+    TReplica replica;
+    BuildPerturbedMap(replica, scene, /*stereo=*/true);
+    std::vector<optimization::BaIterationStats> stats;
+    GlobalBaCallbacks callbacks;
+    callbacks.budget_exhausted = [] { return true; };
+    callbacks.on_iteration = [&stats](const optimization::BaIterationStats& s) { stats.push_back(s); };
+
+    const std::optional<GlobalBaSolution> solution = RunGlobalBa(replica, GlobalBaOptions{}, kNeverStop, callbacks);
+
+    ASSERT_TRUE(solution.has_value());
+    EXPECT_TRUE(solution->budget_reached);
+    EXPECT_EQ(solution->iterations, 1);
+    EXPECT_EQ(stats.size(), 1u);
+    EXPECT_EQ(solution->frame_poses.size(), scene.poses.size());
+    EXPECT_EQ(solution->point_positions.size(), scene.points.size());
+
+    // Without a budget the run is full and not reported as reached.
+    const std::optional<GlobalBaSolution> full = RunGlobalBa(replica, GlobalBaOptions{}, kNeverStop);
+    ASSERT_TRUE(full.has_value());
+    EXPECT_FALSE(full->budget_reached);
+    EXPECT_GT(full->iterations, 1);
+}
+
+// The stop request wins over the budget at the same poll (RESEARCH Pitfall 3): nothing is returned.
+TEST(GlobalBaProblemTest, StopRequestWithBudgetReturnsNothing) {
+    const Scene scene = MakeScene();
+    TReplica replica;
+    BuildPerturbedMap(replica, scene, /*stereo=*/true);
+    int polls = 0;
+    int budget_calls = 0;
+    GlobalBaCallbacks callbacks;
+    callbacks.budget_exhausted = [&budget_calls] {
+        ++budget_calls;
+        return true;
+    };
+
+    // Poll 1 is before the first iteration, poll 2 after it.
+    const std::optional<GlobalBaSolution> solution =
+        RunGlobalBa(replica, GlobalBaOptions{}, [&polls] { return ++polls >= 2; }, callbacks);
+
+    EXPECT_FALSE(solution.has_value());
+    EXPECT_EQ(budget_calls, 0);
+}
+
+// The documented defaults and the declaration order of GlobalBaOptions (designated initializers
+// in apps and tests name the fields in this order).
+TEST(GlobalBaOptionsTest, SpecDefaults) {
+    const GlobalBaOptions defaults;
+    EXPECT_TRUE(defaults.enabled);
+    EXPECT_EQ(defaults.iterations, 10);
+    EXPECT_EQ(defaults.sigma_px, 1.0);
+    EXPECT_EQ(defaults.level_scale, 1.2);
+    EXPECT_TRUE(std::isinf(defaults.time_budget_s));
+    EXPECT_GT(defaults.time_budget_s, 0.0);
+
+    const GlobalBaOptions named{.enabled = false, .iterations = 3, .sigma_px = 2.0, .level_scale = 1.5,
+                                .time_budget_s = 4.5};
+    EXPECT_FALSE(named.enabled);
+    EXPECT_EQ(named.iterations, 3);
+    EXPECT_EQ(named.sigma_px, 2.0);
+    EXPECT_EQ(named.level_scale, 1.5);
+    EXPECT_EQ(named.time_budget_s, 4.5);
+}
+
 } // namespace
 } // namespace voyahslam::global_ba

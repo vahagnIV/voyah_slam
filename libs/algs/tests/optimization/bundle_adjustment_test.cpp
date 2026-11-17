@@ -799,5 +799,156 @@ TEST(BundleAdjustTest, NeverStoppingCallbackChangesNothing) {
     }
 }
 
+// --- Time budget (GBA-01, D-05): budget_exhausted is evaluated only after a finished iteration.
+
+/// The noise-free perturbed two-view problem as one plain pass (the global BA's shape): the
+/// estimates keep improving over several iterations, which the budget tests cut.
+BundleAdjustmentOptions PlainPass(int iterations) {
+    BundleAdjustmentOptions options;
+    options.robust = false;
+    options.robust_iterations = 0;
+    options.iterations = iterations;
+    return options;
+}
+
+void ExpectSameEstimates(const BaResult& a, const BaResult& b) {
+    ASSERT_EQ(a.keyframe_poses.size(), b.keyframe_poses.size());
+    for (size_t k = 0; k < a.keyframe_poses.size(); ++k) {
+        EXPECT_EQ(a.keyframe_poses[k].rotation(), b.keyframe_poses[k].rotation()) << "keyframe " << k;
+        EXPECT_EQ(a.keyframe_poses[k].translation(), b.keyframe_poses[k].translation()) << "keyframe " << k;
+    }
+    EXPECT_EQ(a.points, b.points);
+}
+
+// Evaluated after iterations 1, 2, 3: true at its 3rd evaluation ends the run after 3.
+TEST(BundleAdjustTest, BudgetEndsRunAfterFinishedIteration) {
+    const test::TwoViewScene scene = test::MakeGeneralScene(200, 0.0, 0.0, 1, test::DefaultTransform());
+    const BaProblem problem = MakePerturbedProblem(scene, 11);
+    BundleAdjustmentOptions options = PlainPass(8);
+    int calls = 0;
+    options.budget_exhausted = [&calls] { return ++calls >= 3; };
+
+    const BaResult result = BundleAdjust(problem, options);
+
+    ASSERT_TRUE(result.success);
+    EXPECT_EQ(result.iterations, 3);
+    EXPECT_EQ(calls, 3);
+    EXPECT_TRUE(result.budget_reached);
+    EXPECT_FALSE(result.interrupted);
+    EXPECT_EQ(result.stage_reached, 2);
+    ASSERT_EQ(result.iteration_stats.size(), 3u);
+    EXPECT_LT(result.final_cost, result.initial_cost);
+}
+
+// D-05: even a budget that is exhausted from the start lets the first iteration finish, and
+// its estimates are those of a one-iteration run without a budget.
+TEST(BundleAdjustTest, BudgetTrueAtOnceStillRunsOneIteration) {
+    const test::TwoViewScene scene = test::MakeGeneralScene(200, 0.0, 0.0, 1, test::DefaultTransform());
+    const BaProblem problem = MakePerturbedProblem(scene, 11);
+    BundleAdjustmentOptions options = PlainPass(8);
+    options.budget_exhausted = [] { return true; };
+
+    const BaResult result = BundleAdjust(problem, options);
+    const BaResult one_iteration = BundleAdjust(problem, PlainPass(1));
+
+    ASSERT_TRUE(result.success);
+    EXPECT_EQ(result.iterations, 1);
+    EXPECT_TRUE(result.budget_reached);
+    EXPECT_FALSE(result.interrupted);
+    ASSERT_EQ(one_iteration.iterations, 1);
+    EXPECT_FALSE(one_iteration.budget_reached);
+    ExpectSameEstimates(result, one_iteration);
+}
+
+// A budget in the robust stage of a two-stage run ends the whole run: the plain stage does not start.
+TEST(BundleAdjustTest, BudgetInRobustStageSkipsPlainStage) {
+    const StereoScene scene = MakeStereoScene(50, 37);
+    BundleAdjustmentOptions options;
+    int calls = 0;
+    options.budget_exhausted = [&calls] { return ++calls >= 2; };
+
+    const BaResult result = BundleAdjust(scene.problem, options);
+
+    ASSERT_TRUE(result.success);
+    EXPECT_TRUE(result.budget_reached);
+    EXPECT_FALSE(result.interrupted);
+    EXPECT_EQ(result.iterations, 2);
+    EXPECT_EQ(calls, 2);
+}
+
+// should_stop is evaluated first at each post-iteration evaluation and wins: the run is
+// interrupted, the budget is not even asked.
+TEST(BundleAdjustTest, StopWinsOverBudget) {
+    const test::TwoViewScene scene = test::MakeGeneralScene(200, 0.0, 0.0, 1, test::DefaultTransform());
+    const BaProblem problem = MakePerturbedProblem(scene, 11);
+    BundleAdjustmentOptions options = PlainPass(8);
+    int stop_calls = 0;
+    int budget_calls = 0;
+    // Call 1 before the first iteration, call 2 after it.
+    options.should_stop = [&stop_calls] { return ++stop_calls >= 2; };
+    options.budget_exhausted = [&budget_calls] {
+        ++budget_calls;
+        return true;
+    };
+
+    const BaResult result = BundleAdjust(problem, options);
+
+    ASSERT_TRUE(result.success);
+    EXPECT_TRUE(result.interrupted);
+    EXPECT_FALSE(result.budget_reached);
+    EXPECT_EQ(result.iterations, 1);
+    EXPECT_EQ(budget_calls, 0);
+}
+
+// A budget that is never exhausted changes nothing and is not reported as reached.
+TEST(BundleAdjustTest, UnreachedBudgetIsAFullRun) {
+    const test::TwoViewScene scene = test::MakeGeneralScene(200, 0.0, 0.0, 1, test::DefaultTransform());
+    const BaProblem problem = MakePerturbedProblem(scene, 11);
+    BundleAdjustmentOptions with_budget = PlainPass(6);
+    with_budget.budget_exhausted = [] { return false; };
+
+    const BaResult a = BundleAdjust(problem, PlainPass(6));
+    const BaResult b = BundleAdjust(problem, with_budget);
+
+    ASSERT_TRUE(b.success);
+    EXPECT_FALSE(b.budget_reached);
+    EXPECT_FALSE(b.interrupted);
+    EXPECT_EQ(a.iterations, b.iterations);
+    ASSERT_EQ(b.iteration_stats.size(), static_cast<size_t>(b.iterations));
+    EXPECT_TRUE(a.iteration_stats.empty());   // nothing is recorded without a callback
+    ExpectSameEstimates(a, b);
+}
+
+TEST(BundleAdjustTest, OnIterationReportsEveryFinishedIteration) {
+    const test::TwoViewScene scene = test::MakeGeneralScene(200, 0.0, 0.0, 1, test::DefaultTransform());
+    const BaProblem problem = MakePerturbedProblem(scene, 11);
+    BundleAdjustmentOptions options = PlainPass(6);
+    std::vector<BaIterationStats> reported;
+    options.on_iteration = [&reported](const BaIterationStats& stats) { reported.push_back(stats); };
+
+    const BaResult observed = BundleAdjust(problem, options);
+    const BaResult plain = BundleAdjust(problem, PlainPass(6));   // every callback empty
+
+    ASSERT_TRUE(observed.success);
+    ASSERT_EQ(reported.size(), static_cast<size_t>(observed.iterations));
+    ASSERT_EQ(observed.iteration_stats.size(), reported.size());
+    for (size_t i = 0; i < reported.size(); ++i) {
+        EXPECT_EQ(reported[i].iteration, static_cast<int>(i));
+        EXPECT_EQ(observed.iteration_stats[i].iteration, reported[i].iteration);
+        EXPECT_EQ(observed.iteration_stats[i].chi2, reported[i].chi2);
+        EXPECT_EQ(observed.iteration_stats[i].milliseconds, reported[i].milliseconds);
+        EXPECT_GE(reported[i].milliseconds, 0.0);
+        EXPECT_TRUE(std::isfinite(reported[i].chi2));
+        if (i > 0) {
+            EXPECT_LE(reported[i].chi2, reported[i - 1].chi2) << "iteration " << i;
+        }
+    }
+    EXPECT_LT(reported.back().chi2, observed.initial_cost);
+    // The callbacks only observe: the estimates are those of the run without any.
+    EXPECT_TRUE(plain.iteration_stats.empty());
+    EXPECT_EQ(plain.iterations, observed.iterations);
+    ExpectSameEstimates(plain, observed);
+}
+
 }  // namespace
 }  // namespace voyahslam::optimization

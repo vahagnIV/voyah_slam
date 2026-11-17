@@ -724,6 +724,11 @@ BA" (smoke table there).
       full corridor1 stereo map. ORB-SLAM3 has
       no cap either. Options: fewer iterations on large maps, a time budget,
       or polling inside an iteration.
+      **Update 2026-11-17 (Phase 3, plan 03-01):** the time budget is built
+      (`GlobalBaOptions::time_budget_s`, default unbounded; a budget-reached
+      run publishes its last finished iteration, DESIGN "Time budget"). Still
+      open: the default value, chosen from corridor1 data (plan 03-06), and the
+      cut inside an iteration (plan 03-02). Keep this item until both land.
 - [ ] **More maps with global BA on corridor1** (2026-10-10 smoke): both mono
       runs and stereo run 2 with global BA lost map 1 after a false-loop
       correction (2, 2 and 4 maps), while the four essential-graph-only runs
