@@ -3949,6 +3949,13 @@ Reading the candidates:
   overrides with `--gba_time_budget=S`, and plan 03-14's acceptance runs check
   ATE against the Phase 2 bars for whichever value is set (T-03-11).
 
+**Decision (2026-11-18, D-03).** The user picked **30 s** ("Pick 30") as the
+default of `GlobalBaOptions::time_budget_s`, after being told it is only the
+default: a library user sets any positive value or +infinity, and the apps
+override it with `--gba_time_budget=S` (`inf` = unbounded). Plan 03-06 sets it
+in code; this plan changes no behaviour. Rejected: 20 s (+23.7 % chi2 on the
+heavy-iteration-0 stereo run), 45 s (rescues no mono run).
+
 ## 7. Coding Conventions
 
 **Naming (Google C++ style):**
@@ -4447,6 +4454,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-11-17 | **The budget clock starts at the start of `Run()` (D-19).** Problem and graph construction count against it (user decision 2026-11-07). | A wall-clock promise to the user is one that includes everything the run does, not only the LM iterations. |
 | 2026-11-17 | **The stop request and the budget cut an LM iteration (D-04, D-06).** `BundleAdjustmentOptions::abort_poll_edges` polls them every N edge evaluations and before each linear solve; a trigger raises g2o's force-stop flag on the optimizer's thread and the linear-solver decorator fails the trial, so g2o stops through its own check; the result is the snapshot of the last finished iteration. | `Slam::Stop()` waited 6-8 s for the running iteration and a budget overshot by a whole one. Alternatives not chosen: patching g2o (vendored pristine, no local edits); a `bool*` shared with another thread as g2o's force-stop flag (a data race); throwing out of an edge (an exception through g2o frames). |
 | 2026-11-17 | **The local BA keeps iteration-granular stops.** `abort_poll_edges` defaults to 0 and only `RunGlobalBa` sets it. | The Mapper's local BA iterations are milliseconds; the polls and the snapshot copy would cost more than the wait they save. |
+| 2026-11-18 | **The default global BA budget is 30 s (D-03).** `GlobalBaOptions::time_budget_s` default becomes 30 s in plan 03-06 (+infinity stays valid; apps override with `--gba_time_budget=S`). User decision from the measured corridor1 table ("Global BA time-budget measurement (Phase 3, M1/M2)"). | 30 s bounds the largest stereo run at <= 39 s (78.5 s before), rescues 2 of 3 cut mono runs and keeps the published chi2 within about 0.7 % of a full run. 20 s was rejected for +23.7 % chi2 on a heavy first iteration, 45 s rescues no mono run. Measured on corridor1, two runs per mode; plan 03-14 checks ATE against the Phase 2 bars. |
 
 ## 9. Open Questions
 
