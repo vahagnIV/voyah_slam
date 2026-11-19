@@ -713,8 +713,18 @@ BA" (smoke table there).
       per-replica copies, the BA problem) before trimming. Since plan 03-03
       (Phase 3) the processes log heap / RSS / peak marks at the GlobalBA's runs
       (start, setup, end) and at the Mapper's loop and merge work copies
-      (`voyahslam::CurrentMemoryUsage()`); the split itself is measured in plan
-      03-05. Since 2026-10-10
+      (`voyahslam::CurrentMemoryUsage()`).
+      **Split measured 2026-11-19 (plan 03-05, DESIGN "Memory split with loop
+      closing (Phase 3, M3)"):** full over baseline is +1623 MB mono (792 to
+      2415) and +1474 MB stereo (1492 to 2965); the g2o problem of a full BA
+      is 482 / 545 MB, the GlobalBA in all 1095 / 1206, a LoopCloser replica
+      about 270 KB per Frame (401 / 467 MB), the Phase 2 work copy 125 / 180
+      MB, duplicated BoW about 64 / 69 MB. Reductions R1-R3 (FrameDatabase's
+      second BowVector, read-only sharing through `MapTransaction`,
+      `malloc_trim` after a global BA run) are listed with their savings in
+      DESIGN "Reductions worth a decision (D-08)"; the ones the user does not
+      take in Phase 3 go to Phase 5 (Android memory). Not addressed anywhere
+      yet: the g2o problem itself (about 5.5-6 KB per point). Since 2026-10-10
       (map merging Task 1) the measurements are shared, not copied per
       replica and event: the same run (default flags plus `--vocabulary`)
       peaked at **1.21 GB** (1794 Frames, 114k points; 1.7 GB before).

@@ -3956,6 +3956,154 @@ override it with `--gba_time_budget=S` (`inf` = unbounded). Plan 03-06 sets it
 in code; this plan changes no behaviour. Rejected: 20 s (+23.7 % chi2 on the
 heavy-iteration-0 stereo run), 45 s (rescues no mono run).
 
+**Memory split with loop closing (Phase 3, M3).** Plan 03-05 measured where
+the extra peak memory of loop closing goes (D-07). Nothing here changes
+behaviour; the memory budget and the reductions are the user's decision
+(plan 03-05 Task 3), taken from this section.
+
+*Setup.*
+- Code: branch `feat/phase3-gba-atlas` at `d83e95c` (the Release apps of plan
+  03-04; later commits are documentation only). Corridor1 full sequence, one run
+  at a time, `--rate=0`, via `tools/corridor1_runs.sh`; no global BA budget
+  (`time_budget_s` +infinity: the 30 s default of D-03 is not in the code yet).
+- Configurations and run labels (two runs each, under
+  `~/data/voyahslam-runs/phase3/`): no loop closing `mem_base_{mono,stereo}`;
+  `--loop_closing --loop_dry_run` `mem_dry_*`; `--loop_closing --no_global_ba`
+  `mem_nogba_*`; full `--loop_closing` = plan 03-04's `gba_mono`, `gba_stereo`
+  (same code). Per-run table: `03-05-memory.tsv` in that directory (script
+  `extract_mem.py`; the global BA marks `gba_marks.py`, the arithmetic
+  `analyze_split.py`, all next to it, outside the repository).
+- A mark is the whole process's heap or RSS at that moment (decimal MB), not a
+  component's own size. `max_rss_kb` is KiB: MB = `max_rss_kb` x 1.024 / 1000.
+- Wall times of three runs are not usable, the laptop was suspended during them
+  (journalctl `PM: suspend`): `mem_base_stereo` run 1 (14:32:53-14:36:30),
+  `mem_dry_mono` run 2 (15:07:20-15:16:10), `mem_dry_stereo` run 1
+  (15:25:29-15:46:54). Their memory figures stand (peak RSS is not changed by a
+  suspend). Unaffected wall times: base mono 532 / 534 s, base stereo run 2
+  1117 s, dry mono run 1 538 s, dry stereo run 2 1076 s, no-global-BA mono 593 /
+  595 s, no-global-BA stereo 1093 / 1085 s, full mono 671 / 621 s, full stereo
+  1203 / 1166 s (stereo run 1 overlapped a `check_all`, 03-04).
+
+*Table 1. Peak RSS per configuration* (`max_rss_kb` of run 1 / run 2; GB =
+kB / 1e6, the unit of the Phase 2 record; atlas Frames at the end in
+brackets; Phase 2 anchors in the last column).
+
+| Mode | no loop closing | `--loop_dry_run` | `--no_global_ba` | full | Phase 2 anchors (base / dry / full) |
+|---|---|---|---|---|---|
+| mono | 769780 / 777804 kB = 0.77 / 0.78 GB (1277 / 1297) | 1159932 / 1161472 = 1.16 / 1.16 (1186 / 1143) | 1289916 / 1289624 = 1.29 / 1.29 (1463 / 1487) | 2358892 / 2358744 = 2.36 / 2.36 (1454 / 1450) | 0.88-0.99 / 1.52-1.54 / 2.39-2.43 |
+| stereo | 1438536 / 1475140 = 1.44 / 1.48 (1719 / 1779) | 2126588 / 2080032 = 2.13 / 2.08 (1749 / 1710) | 1733036 / 1703036 = 1.73 / 1.70 (1585 / 1582) | 2871568 / 2920176 = 2.87 / 2.92 (1573 / 1576) | 1.46-1.49 / 2.08-2.10 / 2.93-2.97 |
+
+Full over baseline, means in MB: mono 792 to 2415 (3.05x), stereo 1492 to 2965
+(1.99x). The mono baseline is 12 % below the Phase 2 record (not
+investigated); the other anchors agree within 4 %.
+
+*What the peak is made of.* In every configuration the peak RSS is the live
+heap at the largest Mapper work copy plus that copy, because the process holds
+no allocator slack at that moment: no-global-BA stereo, before-copy heap 1576-1582
+MB + copy 178-182 MB = 1759 (peak 1744-1775); dry stereo 2001-2010 + 194-197 =
+2200 (peak 2130-2178); full stereo run 2 at its peak, heap 3022 MB, RSS 2948,
+peak 2958; full mono run 2, heap 2392, RSS 2383. In the full runs the peak is
+reached while a global BA run is in progress (its g2o problem alive) and the
+next loop's work copy is made (`gba_stereo` run 1: epoch 5 setup heap 2315 MB,
+then the copy at 2967 MB heap, peak 2940 MB).
+
+*Table 2. The extra memory over the baseline, by component* (MB, means of the
+two runs of each configuration; "share" is of full minus baseline: mono 1623,
+stereo 1474 MB).
+
+| Component | mono | stereo | How it is derived |
+|---|---|---|---|
+| (a) GlobalBA, total | 1095 (67 %) | 1206 (82 %) | full minus no-global-BA peak RSS (`gba_*` minus `mem_nogba_*`; the two have the same map size, Frames 1450-1454 against 1463-1487 mono, 1573-1576 against 1582-1585 stereo) |
+| (b) of which the g2o problem | 482 (30 %) | 545 (37 %) | 'memory setup' heap minus 'memory start' heap of the largest global BA runs: mono 497 / 467 (1391 Frames, 83k points), stereo 541 / 549 (1482-1491 Frames, 90-92k points); about 5.5-6 KB per point |
+| (a)-(b) the rest of the GlobalBA | 613 (38 %) | 661 (45 %) | subtraction: its replica, the iterations' working memory (Schur / Cholesky), the map's growth during the run, allocator slack; not separable by the marks |
+| (c) Phase 2 verification work copy | 125 (8 %) | 180 (12 %) | largest 'copied' heap minus 'before' heap of the Mapper's 'Loop work copy memory' marks: full mono 128.0 / 122.6, no-global-BA mono 128.7 / 125.7, dry mono 107.4 / 99.3; full stereo 176.1 / 179.0, no-global-BA 182.1 / 178.0, dry 196.5 / 193.9 |
+| (d) LoopCloser replica | 401 (25 %) | 87 raw, 467 from the dry runs | no-global-BA minus baseline minus (c). Stereo: the no-global-BA map has 8 % fewer Frames than the baseline (1584 against 1749), so the raw difference understates it; the dry-run map is the baseline's map (no correction): dry minus baseline minus (c) is 467. Mono: dry-based 293, Frame-normalised 302-358. About 270 KB per Frame per replica in both modes (401 / 1475, 467 / 1730) |
+| (e) duplicated BowVector + FeatureVector | 64 (4 %) | 69 (5 %) | computed, not measured: 2 extra replica copies (LoopCloser, GlobalBA) x about 22 KB per Frame per copy x Frames (1450 / 1575). Part of (a)-(b) and (d), not additional |
+
+Sums: mono (a) 1095 + (c) 125 + (d) 401 = 1621 (1623); stereo 1206 + 180 + 87 =
+1473 (1474), by construction of (d). If the GlobalBA's replica costs what the
+LoopCloser's does (both are an `AtlasReplica`, about 270 KB per Frame), the
+GlobalBA splits into the g2o problem 482 / 545, its replica about 390 / 425 and
+about 220 / 235 of iteration working memory and slack (an inference, not a
+mark).
+
+*Why the stereo dry-run peak (2.08-2.13 GB) is above the no-global-BA peak
+(1.70-1.73 GB).* Not a negative cost of correcting: the two runs hold different
+maps. Without global BA the loop corrections are applied; the map then keeps
+fewer Frames (1582-1585 at the end) and has about 1.0 MB of live heap per Frame
+at the last loop (before-copy heap 1576-1582 MB), the dry run applies no
+correction, so the map keeps drifting and carries more Frames (1710-1749) and
+more live heap per Frame (about 1.1 MB; before-copy heap 1901-2010 MB). At the
+same loop (Frame 1929-1955, the revisit of the start room) the live heap is
+1580 MB corrected against 1905 MB uncorrected, a 325 MB difference, about 140
+MB of it from the 130-160 extra Frames and the rest from the points and
+observations of the uncorrected revisit. The baseline (no correction either) has
+the dry run's Frame count (1719-1779), so dry minus baseline (662 MB = replica
+467 + copy 195) is the clean figure for the LoopCloser's cost in stereo. The
+dry runs also make 36-37 verification copies (the corrected runs 3-5), each
+dropped after its verdict.
+
+*What the marks cannot separate.* A mark is process-wide: replica growth over
+the run, a transient copy and allocator slack all add into one figure; the
+GlobalBA's own replica is not marked at all (it is the 'start' heap, shared with
+everything else); the corrected, drifted and baseline maps differ in size, so a
+difference of configurations carries the Frame-count difference (normalised
+values are given where it matters). Run to run, the same configuration varied
+by 1-3 % (stereo base 2.5 %).
+
+*Retained memory after a global BA run (RESEARCH Pitfall 9).* RSS stays above
+the heap after the g2o problem is freed: at the end of the largest runs RSS
+minus heap is 858 (mono) / 844 (stereo) MB against about 100-110 MB at the first
+start (vocabulary, libraries), so about 750 MB of freed memory stays resident in
+both modes (end marks, `gba_marks.py`: mono 762-858, stereo 830-844 for the
+largest maps). The next run reuses it (RSS barely moves from 'start' to 'setup'
+while the heap rises 450-550 MB), and at the peak RSS is not above the live heap,
+so returning it would lower the RSS between runs, not the peak.
+
+**Reductions worth a decision (D-08).** Each saving is for the full
+configuration on corridor1, from the per-copy sizes: 22 KB per Frame per copy
+for a BowVector plus FeatureVector (the plan's figure; structurally about 1340
+left features give up to 21 KB of BowVector entries (16 bytes each) and about 6
+KB of FeatureVector, so 22 KB may be low by up to 20 %), about 21 KB for the
+FrameDatabase's own BowVector; Frames 1450 (mono) / 1575 (stereo). Replicas
+holding both: Mapper (BoW and FeatureVector in its map state, no database),
+Tracker, LoopCloser, GlobalBA, MapFollower (the last four are `AtlasReplica`s
+with a FrameDatabase); the work copy copies the Mapper's map. All are computed
+estimates, no reduction was built or measured.
+
+| | Saving mono / stereo (MB) | What it changes | Risk |
+|---|---|---|---|
+| R1: FrameDatabase keeps no second BowVector per Frame (it refers to the replica's own keyframe BoW, within current rules) | about 122 / 132 (4 replicas x 21 KB x Frames); loop closing's own part (LoopCloser, GlobalBA) about 61 / 66; the same saving exists without loop closing (Tracker, MapFollower) | `FrameDatabase` and `MapReplica` internals; no event or public API change | Query must look the BoW up by Frame id (a map lookup per hit, in the place recogniser's hot path); the database must never outlive or disagree with the keyframes; its tests and `TrackerTest`/`LoopCloserTest` cover it |
+| R2: BoW and FeatureVector shared read-only between replicas through `MapTransaction`, as measurements already are | about 128 / 139 (5 copies to 1: 4 x 22 KB x Frames) plus the transient work copy's about 32 / 35 at the peak = about 160 / 174 | `NewFrame::bow` / `features` become `shared_ptr<const>` (an event ABI change inside the 0.11.0 bump, binding note for voyah_jni); `ReplicaKeyFrame` fields; every user of `keyframe.bow` | Read-only sharing only (each component still owns its replica, the rule holds); touching a shared object from a second thread is safe because it is immutable; wide mechanical edit, many tests |
+| R3: return freed allocator memory after a global BA run (`malloc_trim`) | about 750 / 745 of RSS between runs; about 0 at the peak (RSS is not above the live heap there) | one call in the GlobalBA thread after a run | glibc-specific (Android's allocator has its own purge call, unchecked); the next run pays page faults for the memory it takes back; does not change the peak that the budget bars |
+
+R1 and R2 are different objects (the database's copy and the replicas' copies):
+together about 282 / 306 MB, 12 % / 10 % of the full peak (2415 / 2965 MB).
+
+Other components of the extra memory above 10 %, not in R1-R3 and with no
+design here (listed with their size, to be planned in a follow-up or Phase 5):
+- The g2o problem of a full BA, 482 / 545 MB (30 % / 37 %), about 5.5-6 KB per
+  point, grows with the map; the largest single item.
+- The GlobalBA's replica, about 390 / 425 MB (inferred), and the LoopCloser's,
+  401 / 467 MB: a full `AtlasReplica` each, about 270 KB per Frame; only their
+  BoW and database parts (R1, R2) are addressed above.
+- The global BA's iteration working memory and allocator slack, about 220 / 235
+  MB (inferred).
+- The Phase 2 verification work copy, 125 / 180 MB (8 % / 12 %): reported as
+  part of the split only (D-09 stands).
+- The FrameDatabase's word index (an `unordered_map` of word to Frame list over
+  a 1M-word vocabulary): not measured, not in the split.
+
+*Proposed memory budget* (peak RSS with loop closing and global BA on
+corridor1, `max_rss_kb` / 1e6 as in table 1): without reductions the measured
+full peak 2.36 GB mono, 2.87-2.92 GB stereo plus about 10 % margin, **mono 2.6
+GB, stereo 3.2 GB**; with R1 and R2 done (estimated 0.28 / 0.31 GB less: 2.08 /
+2.61 GB), **mono 2.3 GB, stereo 2.9 GB**. The 30 s time budget (D-03) is not in
+these runs; it ends global BA runs earlier but not the g2o setup, which sets
+the peak, so the peak is not expected to move, to be confirmed in plan 03-14.
+The bar is measured on desktop corridor1 runs; device memory is Phase 5 (PLAT-01,
+MEM-01).
+
 ## 7. Coding Conventions
 
 **Naming (Google C++ style):**
