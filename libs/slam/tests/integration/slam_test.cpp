@@ -1780,6 +1780,39 @@ TEST(SlamTest, LostMapsDiscardedWithoutLoopClosing) {
     EXPECT_EQ(merged.live_maps, std::vector<uint32_t>{1});
 }
 
+// keep_lost_maps (D-13): the same scene and run without a LoopCloser, but a
+// lost map with at least min_frames_to_keep Frames is kept inactive, so a lost
+// Tracker can relocalize into it (ATLAS-01). Nothing merges it. Measured
+// (2026-11-24, one run): map 1 is lost with 2 Frames (below min_frames_to_keep:
+// discarded, also with the option), map 2 with 67 Frames (kept with the option,
+// discarded without it: LostMapsDiscardedWithoutLoopClosing).
+TEST(SlamTest, LostMapsKeptWithKeepLostMapsOption) {
+    mapping::MapperOptions mapper_options = MergeMapperOptions();
+    mapper_options.initializer.reconstruction.min_parallax_deg = 4.0;  // as MonoClosesLoop
+    mapper_options.atlas.keep_lost_maps = true;
+    test::SyntheticSequenceOptions options = MergeLoopOptions();
+    options.seed = 1;
+    const test::SyntheticSequence sequence = test::MakeSyntheticSequence(options);
+
+    ProtocolRecorder recorder;
+    RunCounts counts;
+    RunSequence(sequence, /*init_frames=*/30, mapper_options, recorder, counts,
+                {.tracker_options = MergeTrackerOptions(), .blackout = kMergeBlackout, .lock_step = true});
+    if (HasFatalFailure()) return;
+    ASSERT_GE(recorder.map_created.size(), 3u);  // two losses started maps 2 and 3
+    const std::vector<map::MapId> live = recorder.atlas.map_ids();
+    const auto is_live = [&live](uint32_t id) {
+        return std::find(live.begin(), live.end(), map::MapId{id}) != live.end();
+    };
+    // The large lost map 2 is kept next to the active map; the 2-Frame map 1
+    // stays discarded (a mutant that discards every lost map leaves only the
+    // active one, a mutant that keeps every lost map also keeps map 1).
+    EXPECT_TRUE(is_live(2));
+    EXPECT_FALSE(is_live(1));
+    EXPECT_GE(live.size(), 2u);
+    EXPECT_EQ(counts.merges, 0u);
+}
+
 // With MergeMapperOptions (D-16). Measured (2026-11-06, three runs, identical
 // to three digits; Frames of map 1 at the loss, whole-run error merged /
 // baseline): seed 1 55 Frames, 1.106x; seed 2 41, 1.054x; seed 3 52, 1.262x;

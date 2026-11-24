@@ -220,22 +220,32 @@ void Mapper<TFeatureExtractor>::OnTrackingLost(const events::TrackingLost& event
     // ORB-SLAM3 Tracking: a small map is discarded (ResetActiveMap), a
     // larger one kept inactive (CreateMapInAtlas). One transaction tells
     // every replica's Atlas, and leaves no map active until the next new map.
-    const map::MapId lost = *active_;
-    const size_t num_frames = num_keyframes_.load(std::memory_order_relaxed);
-    const bool keep = num_frames >= options_.atlas.min_frames_to_keep;
+    // It is built first, so its map_id is the lost map.
     auto transaction = CreateTransaction();
-    if (!keep) {
-        transaction->removed_maps.push_back(lost);
+    for (const map::MapId removed : SetAsideActive()) {
+        transaction->removed_maps.push_back(removed);
     }
     transaction->active_map.reset();
-    log_->info("Map {} lost with {} Frames: {}", lost.value, num_frames, keep ? "kept inactive" : "discarded");
-    Deactivate();
-    if (!keep) {
-        maps_.erase(lost);
-    }
     initializer_.Reset();
     SetState(MapperState::Initializing);
     observable_.Notify(std::move(transaction));
+}
+
+template <typename TFeatureExtractor>
+std::vector<map::MapId> Mapper<TFeatureExtractor>::SetAsideActive() {
+    assert(active_);
+    const map::MapId lost = *active_;
+    const size_t num_frames = num_keyframes_.load(std::memory_order_relaxed);
+    const bool keep = num_frames >= options_.atlas.min_frames_to_keep;
+    log_->info("Map {} set aside with {} Frames: {}", lost.value, num_frames,
+               keep ? "kept inactive" : "discarded");
+    Deactivate();
+    std::vector<map::MapId> removed;
+    if (!keep) {
+        maps_.erase(lost);
+        removed.push_back(lost);
+    }
+    return removed;
 }
 
 template <typename TFeatureExtractor>

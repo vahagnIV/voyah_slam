@@ -110,6 +110,11 @@ struct AtlasOptions {
     size_t min_frames_to_keep = 10;
     // LoopClosing::MergeLocal numTemporalKFs: the merge window (map merging).
     size_t merge_window = 25;
+    // Keep a lost map with at least min_frames_to_keep Frames inactive even
+    // without loop closing, so a lost Tracker can relocalize into it (ATLAS-01).
+    // Off: without loop closing every lost map is discarded, as in 0.10.0.
+    // Memory: every kept map stays in every replica.
+    bool keep_lost_maps = false;
 };
 
 struct MapperOptions {
@@ -525,6 +530,10 @@ private:
     void OnInitializationMeasurement(const events::InitializationMeasurement<TFeatureExtractor>& event);
     void OnFrameTracked(const events::FrameTracked<TFeatureExtractor>& event);
     void OnTrackingLost(const events::TrackingLost& event);
+    // Sets the active map aside: keeps it inactive when it has at least
+    // atlas.min_frames_to_keep Frames, else discards it; leaves no map active.
+    // Returns the ids of every map removed (for the transaction's removed_maps).
+    [[nodiscard]] std::vector<map::MapId> SetAsideActive();
     // A LoopDetected within one map (ApplyEvent sends one across two maps to
     // OnMergeDetected).
     void OnLoopDetected(const events::LoopDetected& event);
