@@ -722,12 +722,50 @@ BA" (smoke table there).
       MB, duplicated BoW about 64 / 69 MB. Reductions R1-R3 (FrameDatabase's
       second BowVector, read-only sharing through `MapTransaction`,
       `malloc_trim` after a global BA run) are listed with their savings in
-      DESIGN "Reductions worth a decision (D-08)"; the ones the user does not
-      take in Phase 3 go to Phase 5 (Android memory). Not addressed anywhere
-      yet: the g2o problem itself (about 5.5-6 KB per point). Since 2026-10-10
+      DESIGN "Reductions worth a decision (D-08)".
+      **Decided 2026-11-24 (plan 03-06, D-07, D-08):** no memory budget in
+      Phase 3; the corridor1 peaks of the full configuration (mono 2.36 GB,
+      stereo 2.87-2.92 GB, labels `gba_mono`, `gba_stereo`) are a regression
+      baseline (plan 03-14's bar: baseline plus about 10 %), not a limit; R1,
+      R2 and R3 are all deferred to Phase 5, see the "Phase 5 (Android
+      memory)" items below. Not addressed anywhere yet: the g2o problem itself
+      (about 5.5-6 KB per point). Since 2026-10-10
       (map merging Task 1) the measurements are shared, not copied per
       replica and event: the same run (default flags plus `--vocabulary`)
       peaked at **1.21 GB** (1794 Frames, 114k points; 1.7 GB before).
+- [ ] **Phase 5 (Android memory), R1: the FrameDatabase keeps no second
+      BowVector per Frame.** `FrameDatabase::frames_` copies the BowVector of
+      every Frame that `ReplicaKeyFrame::bow` already holds; make the database
+      refer to the replica's own (a `shared_ptr<const BowVector>`, within the
+      current rules, no event or public API change). Measured saving (a
+      computed estimate, not built; DESIGN "Reductions worth a decision
+      (D-08)"): about 122 MB mono / 132 MB stereo on corridor1 (4 replicas x
+      21 KB x Frames), of which loop closing's own part (LoopCloser, GlobalBA)
+      is about 61 / 66 MB; the saving also exists without loop closing. Risk:
+      `Query` looks the BoW up per hit in the place recogniser's hot path; the
+      database must never disagree with the keyframes. Decided with the real
+      device targets (user 2026-11-24: not in Phase 3).
+- [ ] **Phase 5 (Android memory), R2: BoW and FeatureVector shared read-only
+      by every replica through `MapTransaction`.** `NewFrame::bow` /
+      `::features` become `shared_ptr<const ...>` like `measurement` already
+      is; the Mapper fills them once per Frame, each replica keeps the
+      pointers. Measured saving (estimate, not built): about 128 / 139 MB (5
+      copies to 1) plus the transient work copy's about 32 / 35 MB at the
+      peak, about 160 / 174 MB in all. An event ABI change (needs its own
+      version bump and a note for voyah_jni); wide mechanical edit (every user
+      of `keyframe.bow` / `.features`: `map_replica.h`, `common_region.cpp`,
+      `mapper.cpp`, `relocalizer.cpp`). Read-only sharing keeps the rule "each
+      component owns its replica"; TSan covers it. R1 and R2 together: about
+      282 / 306 MB, 12 % / 10 % of the full peak. Decided with the real device
+      targets (user 2026-11-24: not in Phase 3).
+- [ ] **Phase 5 (Android memory), R3: return freed allocator memory after a
+      global BA run.** One `malloc_trim(0)` in the GlobalBA thread after a run
+      (glibc only; Android's allocator has its own purge call, unchecked).
+      Measured saving (estimate, not built): about 750 / 745 MB of RSS between
+      runs (the freed g2o problem stays resident), about 0 at the peak, so it
+      does not move the peak bar; the next run pays page faults for the
+      memory it takes back. Worth it only if device RSS between runs matters.
+      Decided with the real device targets (user 2026-11-24: not in Phase 3).
 - [ ] **Global BA iteration or size cap:** on corridor1 (2026-10-10 smoke)
       a run took 3.3–28.2 s in mono and up to 82.5 / 85.2 s in stereo
       (1465 / 1654 Frames, 92k / 103k points), at 10 iterations; in mono
@@ -747,6 +785,11 @@ BA" (smoke table there).
       (`abort_poll_edges`, DESIGN "Cut inside an iteration (D-04, D-06)"); the
       remaining `Stop()` wait is measured on corridor1 in plan 03-04. The item
       stays open until plan 03-06 sets the default budget.
+      **Update 2026-11-24 (plan 03-06):** the default `time_budget_s` is 30 s
+      (the user's choice, D-03; pinned by `GlobalBaOptionsTest.SpecDefaults`)
+      and holds on a full corridor1 stereo run (DESIGN "Global BA time-budget
+      measurement"). What stays open is below (the A10 stop-flag option, the
+      missing starting chi2, the run-to-run spread of the same map size).
       **Update 2026-11-18 (plan 03-04):** measured on corridor1 (DESIGN "Global
       BA time-budget measurement (Phase 3, M1/M2)"). `Slam::Stop()` with a global
       BA running: 1121 and 905 ms on the stereo map of about 1150 Frames (before
