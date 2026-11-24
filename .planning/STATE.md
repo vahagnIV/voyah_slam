@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
 status: executing
-stopped_at: Completed 03-04-PLAN.md
-last_updated: "2026-11-18T09:58:25.331Z"
+stopped_at: Completed 03-05-PLAN.md
+last_updated: "2026-11-24T12:46:59.400Z"
 last_activity: 2026-11-17
 last_activity_desc: Phase 03 execution started
-state_head: f8ef85cf0c0f50657f6576035689baeb1af3e418
+state_head: af698eec52e67ac295fae20785ac3902bcc3f2a1
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 40
+  completed_plans: 41
   percent: 29
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 ## Current Position
 
 Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
-Plan: 5 of 15
+Plan: 6 of 15
 Status: Ready to execute
 Last activity: 2026-11-17 — Phase 03 execution started
 
@@ -97,6 +97,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 03 P02 | 38 min | 2 tasks | 8 files |
 | Phase 03 P03 | 53 min | 3 tasks | 15 files |
 | Phase 03 P04 | 1h 40m active (13h wall incl. decision wait) | 3 tasks | 2 files |
+| Phase 03 P05 | about 4h (+ wait for decision) | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -151,6 +152,8 @@ Recent decisions affecting current work:
 - [Phase 03]: Local BA keeps iteration-granular stops: abort_poll_edges defaults to 0, only RunGlobalBa sets it (1024)
 - [Phase 03]: 03-03: --gba_time_budget is std::optional<double> in the apps (explicit inf stays distinct from 'not given'); memory marks are process-wide readings, attribution by subtraction in plan 03-05
 - [Phase 03]: D-03: default GlobalBaOptions::time_budget_s = 30 s (user: 'Pick 30', 2026-11-18); set in code by plan 03-06
+- [Phase 03]: D-07: no memory budget in Phase 3; corridor1 peaks (mono 2.36 GB, stereo 2.87-2.92 GB) are a regression baseline, plan 03-14 bar = baseline + about 10 % (user, 2026-11-24)
+- [Phase 03]: D-08: R1, R2, R3 (memory reductions) all deferred to Phase 5; max_old_maps derived from memory per kept map in 03-14, never below 1 (user, 2026-11-24)
 
 ### Pending Todos
 
@@ -180,6 +183,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-18T09:58:25.216Z
-Stopped at: Completed 03-04-PLAN.md
+Last session: 2026-11-24T12:46:59.274Z
+Stopped at: Completed 03-05-PLAN.md
 Resume file: None
