@@ -3492,8 +3492,8 @@ the ATE is still dominated by the same-heading false loops (step 6).
   set while the worker is stopped.
 
 **Time budget (GBA-01, Phase 3).** `GlobalBaOptions::time_budget_s` (seconds,
-last field; default +infinity = unbounded, the 0.10.0 behaviour, until the
-default is picked from corridor1 data, D-03) bounds one run. The clock starts
+last field; default 30 s, the user's choice from corridor1 data, D-03;
++infinity = unbounded, the 0.10.0 behaviour) bounds one run. The clock starts
 at the very start of `GlobalBundleAdjuster::Run()`, so building the `BaProblem`
 and the g2o graph count against it (D-19). It is evaluated only after a finished
 LM iteration, never before the first, so at least one iteration always
@@ -3952,9 +3952,29 @@ Reading the candidates:
 **Decision (2026-11-18, D-03).** The user picked **30 s** ("Pick 30") as the
 default of `GlobalBaOptions::time_budget_s`, after being told it is only the
 default: a library user sets any positive value or +infinity, and the apps
-override it with `--gba_time_budget=S` (`inf` = unbounded). Plan 03-06 sets it
-in code; this plan changes no behaviour. Rejected: 20 s (+23.7 % chi2 on the
+override it with `--gba_time_budget=S` (`inf` = unbounded). Plan 03-06 set it
+in code (pinned by `GlobalBaOptionsTest.SpecDefaults`); this plan changed no
+behaviour. Rejected: 20 s (+23.7 % chi2 on the
 heavy-iteration-0 stereo run), 45 s (rescues no mono run).
+
+**Confirmation of the default (plan 03-06, 2026-11-24).** One full corridor1
+stereo run with `--loop_closing` and no budget flag (so the library default of
+30 s; label `budget_stereo`, Release apps from the commit that sets it, one
+run, no suspend overlapped it, the machine held awake by `systemd-inhibit`): exit
+0, one map, 4 loops corrected, 0 rejected, ATE SE3 0.1038 m (1038 of 5956
+poses; the unbounded runs `gba_stereo` gave 0.1057 / 0.1130 m), peak RSS
+2881188 kB (baseline 2.87-2.92 GB), `Slam::Stop()` 1.4 ms. Four global BA
+runs of 4.9, 17.3, 28.4 and 32.7 s (537, 1162, 1477, 1516 Frames), none
+interrupted, one budget reached (the largest, 1516 Frames: nine iterations,
+chi2 538453, the cut landed in the linear solve of iteration 10, 32.1 s after
+the start, published with the last finished iteration and merged). The largest
+total, 32.7 s, is inside the bound budget + setup + one iteration: 30 + 0.36 s
+(its setup) + 3.23 s (its longest iteration) = 33.6 s, and inside the 39 s the
+candidate table gives. This machine's steady stereo iterations of about 1500
+Frames took 2.6-3.2 s here against 5.2-5.6 s in plan 03-04's runs (same code
+path, no explanation measured, run-to-run spread of the machine), so the run
+reached its budget later in the map's life than those runs would have; the
+unbounded 03-04 runs remain the evidence for the choice.
 
 **Memory split with loop closing (Phase 3, M3).** Plan 03-05 measured where
 the extra peak memory of loop closing goes (D-07). Nothing here changes
@@ -4622,7 +4642,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-11-17 | **The budget clock starts at the start of `Run()` (D-19).** Problem and graph construction count against it (user decision 2026-11-07). | A wall-clock promise to the user is one that includes everything the run does, not only the LM iterations. |
 | 2026-11-17 | **The stop request and the budget cut an LM iteration (D-04, D-06).** `BundleAdjustmentOptions::abort_poll_edges` polls them every N edge evaluations and before each linear solve; a trigger raises g2o's force-stop flag on the optimizer's thread and the linear-solver decorator fails the trial, so g2o stops through its own check; the result is the snapshot of the last finished iteration. | `Slam::Stop()` waited 6-8 s for the running iteration and a budget overshot by a whole one. Alternatives not chosen: patching g2o (vendored pristine, no local edits); a `bool*` shared with another thread as g2o's force-stop flag (a data race); throwing out of an edge (an exception through g2o frames). |
 | 2026-11-17 | **The local BA keeps iteration-granular stops.** `abort_poll_edges` defaults to 0 and only `RunGlobalBa` sets it. | The Mapper's local BA iterations are milliseconds; the polls and the snapshot copy would cost more than the wait they save. |
-| 2026-11-18 | **The default global BA budget is 30 s (D-03).** `GlobalBaOptions::time_budget_s` default becomes 30 s in plan 03-06 (+infinity stays valid; apps override with `--gba_time_budget=S`). User decision from the measured corridor1 table ("Global BA time-budget measurement (Phase 3, M1/M2)"). | 30 s bounds the largest stereo run at <= 39 s (78.5 s before), rescues 2 of 3 cut mono runs and keeps the published chi2 within about 0.7 % of a full run. 20 s was rejected for +23.7 % chi2 on a heavy first iteration, 45 s rescues no mono run. Measured on corridor1, two runs per mode; plan 03-14 checks ATE against the Phase 2 bars. |
+| 2026-11-18 | **Default global BA time budget: 30 s (D-03).** [USER DECISION] 2026-11-18 ("Pick 30"). `GlobalBaOptions::time_budget_s` defaults to 30 s since plan 03-06, pinned by `GlobalBaOptionsTest.SpecDefaults` (+infinity stays valid; apps override with `--gba_time_budget=S`). Chosen from the measured corridor1 table ("Global BA time-budget measurement (Phase 3, M1/M2)", "Candidate budgets") over 20 s and 45 s. | 30 s bounds the largest stereo run at <= 39 s (78.5 s before), rescues 2 of 3 cut mono runs and keeps the published chi2 within about 0.7 % of a full run. 20 s was rejected for +23.7 % chi2 on a heavy first iteration, 45 s rescues no mono run. Measured on corridor1, two runs per mode; plan 03-14 checks ATE against the Phase 2 bars. |
 | 2026-11-24 | **[USER DECISION] 2026-11-24: no memory budget in Phase 3; the measured corridor1 peaks are a regression baseline; R1, R2, R3 go to Phase 5 (D-07, D-08).** Baseline (full configuration, `max_rss_kb`): mono 2.36 GB, stereo 2.87-2.92 GB (plan 03-05 split). Plan 03-14's bar is peak RSS no higher than the baseline plus about 10 %; `AtlasOptions::max_old_maps` is derived from the measured memory per kept map so that a corridor1-size atlas stays at or below the baseline peak, never below 1. | The binding limit is device memory, which is Phase 5; a desktop budget now would be replaced then. The user: "I don't think we need budgeting the memory now. Don't you think?" then "go. No budget". R1 (FrameDatabase's second BowVector), R2 (read-only sharing through `MapTransaction`) and R3 (`malloc_trim`) are decided together with the real targets (the g2o problem, two map replicas, about 1.3-1.4 GB). |
 
 ## 9. Open Questions

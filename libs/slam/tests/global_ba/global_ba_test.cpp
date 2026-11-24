@@ -391,8 +391,7 @@ TEST(GlobalBaOptionsTest, SpecDefaults) {
     EXPECT_EQ(defaults.iterations, 10);
     EXPECT_EQ(defaults.sigma_px, 1.0);
     EXPECT_EQ(defaults.level_scale, 1.2);
-    EXPECT_TRUE(std::isinf(defaults.time_budget_s));
-    EXPECT_GT(defaults.time_budget_s, 0.0);
+    EXPECT_EQ(defaults.time_budget_s, 30.0);  // the user's choice (D-03, plan 03-04 checkpoint)
 
     const GlobalBaOptions named{.enabled = false, .iterations = 3, .sigma_px = 2.0, .level_scale = 1.5,
                                 .time_budget_s = 4.5};

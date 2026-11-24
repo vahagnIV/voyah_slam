@@ -34,9 +34,11 @@ struct GlobalBaOptions {
     // its setup plus one iteration. A run that reaches it keeps the estimates
     // of its last finished iteration and publishes them as a normal result
     // (D-02). Must be > 0 (GlobalBundleAdjuster throws std::invalid_argument
-    // otherwise); infinity = unbounded, the default until it is chosen from
-    // corridor1 data (D-03).
-    double time_budget_s = std::numeric_limits<double>::infinity();
+    // otherwise); infinity = unbounded. The default, 30 s, was chosen by the
+    // user on 2026-11-18 from the corridor1 measurement in DESIGN "Global BA
+    // time-budget measurement (Phase 3, M1/M2)" (D-03); the apps override it
+    // with --gba_time_budget.
+    double time_budget_s = 30.0;
 };
 
 // What RunGlobalBa reports back during a run, beyond the stop poll.
