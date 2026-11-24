@@ -63,6 +63,15 @@ TEST(SceneStateTest, CountsLoopRejected) {
     EXPECT_TRUE(scene.map_ids().empty());
 }
 
+TEST(SceneStateTest, CountsRelocalizedInMap) {
+    TOrbScene scene;
+    ApplyOne<events::RelocalizedInMap>(scene);
+
+    EXPECT_EQ(scene.applied_count(EventType::RelocalizedInMap), 1u);
+    EXPECT_EQ(scene.total_applied(), 1u);
+    EXPECT_TRUE(scene.map_ids().empty());
+}
+
 TEST(SceneStateTest, CountsLoopCandidates) {
     TOrbScene scene;
     ApplyOne<events::LoopCandidates>(scene);

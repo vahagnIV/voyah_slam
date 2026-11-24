@@ -12,6 +12,7 @@
 #include <voyahslam/events/loop_kind.h>
 #include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/map_transaction.h>
+#include <voyahslam/events/relocalized_in_map.h>
 #include <voyahslam/events/tracking_lost.h>
 
 #endif // VOYAHSLAM_EVENTS_EVENTS_H
