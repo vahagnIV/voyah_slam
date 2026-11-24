@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
 status: executing
-stopped_at: Completed 03-05-PLAN.md
-last_updated: "2026-11-24T12:46:59.400Z"
+stopped_at: Completed 03-06-PLAN.md
+last_updated: "2026-11-24T14:15:31.735Z"
 last_activity: 2026-11-17
 last_activity_desc: Phase 03 execution started
-state_head: af698eec52e67ac295fae20785ac3902bcc3f2a1
+state_head: 986888addf64c1d47f1c2b45e06812f380352665
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 41
+  completed_plans: 42
   percent: 29
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 ## Current Position
 
 Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
-Plan: 6 of 15
+Plan: 7 of 15
 Status: Ready to execute
 Last activity: 2026-11-17 — Phase 03 execution started
 
@@ -98,6 +98,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 03 P03 | 53 min | 3 tasks | 15 files |
 | Phase 03 P04 | 1h 40m active (13h wall incl. decision wait) | 3 tasks | 2 files |
 | Phase 03 P05 | about 4h (+ wait for decision) | 3 tasks | 2 files |
+| Phase 03 P06 | 87 min | 3 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -154,6 +155,8 @@ Recent decisions affecting current work:
 - [Phase 03]: D-03: default GlobalBaOptions::time_budget_s = 30 s (user: 'Pick 30', 2026-11-18); set in code by plan 03-06
 - [Phase 03]: D-07: no memory budget in Phase 3; corridor1 peaks (mono 2.36 GB, stereo 2.87-2.92 GB) are a regression baseline, plan 03-14 bar = baseline + about 10 % (user, 2026-11-24)
 - [Phase 03]: D-08: R1, R2, R3 (memory reductions) all deferred to Phase 5; max_old_maps derived from memory per kept map in 03-14, never below 1 (user, 2026-11-24)
+- [Phase 03]: D-03 implemented: GlobalBaOptions::time_budget_s default 30 s in code (plan 03-06), pinned by SpecDefaults; corridor1 stereo run with the default: one map, largest global BA 32.7 s
+- [Phase 03]: 03-06: no memory reduction implemented (user D-07/D-08, 2026-11-24); R1, R2, R3 recorded as open Phase 5 (Android memory) TODO items with measured savings
 
 ### Pending Todos
 
@@ -183,6 +186,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-24T12:46:59.274Z
-Stopped at: Completed 03-05-PLAN.md
+Last session: 2026-11-24T14:15:31.676Z
+Stopped at: Completed 03-06-PLAN.md
 Resume file: None

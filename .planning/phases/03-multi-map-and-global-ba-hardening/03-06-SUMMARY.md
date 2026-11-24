@@ -141,7 +141,7 @@ None - no external service configuration required.
 
 ## Next Phase Readiness
 
-- GBA-01 is complete: bounded (30 s default, user-chosen) and its memory side is decided (baseline, not a limit).
+- GBA-01's two decisions are applied: bounded (30 s default, user-chosen) and its memory side decided (baseline, not a limit). GBA-01 is also declared by plans 03-14 and 03-15, so REQUIREMENTS.md keeps it open until they finish (shared-ID gate, #2388); the executor did not mark it complete.
 - Plan 03-14 carries the memory bar (baseline plus about 10 %: mono about 2.59 GB, stereo about 3.21 GB) and derives `AtlasOptions::max_old_maps` from the measured memory per kept map; its acceptance runs check ATE against the Phase 2 bars with the 30 s default (T-03-11, T-03-15).
 - Phase 5 owns R1, R2, R3 (open TODO items).
 
