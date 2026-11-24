@@ -211,6 +211,9 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
     }
     FinishCorrection(*merged);
     work->Commit();  // the target copy is the target map, the absorbed map is gone
+    if (base_map_ == absorbed_id) {
+        base_map_ = target_id;  // the target inherits the protection (D-14)
+    }
     num_keyframes_.store(num_keyframes(target_id), std::memory_order_release);
     num_map_points_.store(Active().map_points.size(), std::memory_order_release);
     num_merges_.fetch_add(1, std::memory_order_acq_rel);

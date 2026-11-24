@@ -115,6 +115,16 @@ struct AtlasOptions {
     // Off: without loop closing every lost map is discarded, as in 0.10.0.
     // Memory: every kept map stays in every replica.
     bool keep_lost_maps = false;
+    // At most this many inactive maps are kept, in both modes (with and without
+    // loop closing); must be at least 1 (std::invalid_argument otherwise). When
+    // a map set aside makes the inactive count exceed it, the inactive map with
+    // the fewest Frames (ties: the lowest MapId, the oldest) other than the base
+    // map is discarded, in the same MapTransaction. The base map is the
+    // session's first map, the place the user returns to: it is never discarded
+    // by the cap, and it passes that protection to a merge target that absorbs
+    // it. The map just set aside is a candidate like any other. 4 is unmeasured
+    // (RESEARCH A5): plan 03-14 re-derives it from the measured memory per Frame.
+    size_t max_old_maps = 4;
 };
 
 struct MapperOptions {
@@ -532,6 +542,8 @@ private:
     void OnTrackingLost(const events::TrackingLost& event);
     // Sets the active map aside: keeps it inactive when it has at least
     // atlas.min_frames_to_keep Frames, else discards it; leaves no map active.
+    // Then, while more than atlas.max_old_maps maps are inactive, discards the
+    // inactive map with the fewest Frames (ties: lowest id) other than base_map_.
     // Returns the ids of every map removed (for the transaction's removed_maps).
     [[nodiscard]] std::vector<map::MapId> SetAsideActive();
     // A LoopDetected within one map (ApplyEvent sends one across two maps to
@@ -959,6 +971,12 @@ private:
     // one, if any, and its state (cached: hot paths reach it per point;
     // std::map nodes are stable).
     std::map<map::MapId, MapState> maps_;
+    // The base map (the session's first map, D-14): protected from the old-map
+    // cap; moves to a merge target that absorbs it; empty once it was discarded
+    // by min_frames_to_keep (then no map is protected, D-18) and before the first
+    // map. base_map_assigned_: a first map was created (it is assigned once).
+    std::optional<map::MapId> base_map_;
+    bool base_map_assigned_ = false;
     std::optional<map::MapId> active_;
     MapState* active_state_ = nullptr;
     // The active map's Frames (culled ones excluded) and points, 0 without

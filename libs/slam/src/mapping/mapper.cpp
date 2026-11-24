@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -45,7 +46,11 @@ Mapper<TFeatureExtractor>::Mapper(MapperOptions options,
     : EventNode("Mapper")
     , options_(options)
     , vocabulary_(std::move(vocabulary))
-    , initializer_(std::move(options.initializer)) {}
+    , initializer_(std::move(options.initializer)) {
+    if (options_.atlas.max_old_maps == 0) {
+        throw std::invalid_argument("MapperOptions::atlas.max_old_maps must be at least 1");
+    }
+}
 
 template <typename TFeatureExtractor>
 Mapper<TFeatureExtractor>::~Mapper() {
@@ -186,6 +191,10 @@ void Mapper<TFeatureExtractor>::OnInitializationMeasurement(
 
     // The next map: ids are never reused.
     ActivateNewMap(next_map_id_);
+    if (!base_map_assigned_) {
+        base_map_ = next_map_id_;  // the session's first map (D-14)
+        base_map_assigned_ = true;
+    }
     for (auto& keyframe : initial->keyframes) {
         // The initial Frames' measurements come from InitializationMeasurement
         // events, not from FrameTracked: they become shared here, once.
@@ -244,6 +253,32 @@ std::vector<map::MapId> Mapper<TFeatureExtractor>::SetAsideActive() {
     if (!keep) {
         maps_.erase(lost);
         removed.push_back(lost);
+        if (base_map_ == lost) {
+            base_map_.reset();  // no map is protected for the rest of the session (D-18)
+        }
+    }
+    // The old-map cap (D-14): the map just set aside is a candidate too (D-18).
+    const size_t num_active = active_ ? 1 : 0;
+    while (maps_.size() - num_active > options_.atlas.max_old_maps) {
+        std::optional<map::MapId> victim;
+        size_t victim_frames = 0;
+        for (const auto& [id, state] : maps_) {  // ascending ids: a tie keeps the lowest
+            if (id == base_map_ || id == active_) {
+                continue;
+            }
+            const size_t frames = num_keyframes(id);
+            if (!victim || frames < victim_frames) {
+                victim = id;
+                victim_frames = frames;
+            }
+        }
+        if (!victim) {
+            break;  // only the base map is over the cap
+        }
+        log_->info("Map {} discarded by the old-map cap ({} Frames, cap {})", victim->value, victim_frames,
+                   options_.atlas.max_old_maps);
+        maps_.erase(*victim);
+        removed.push_back(*victim);
     }
     return removed;
 }

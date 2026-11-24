@@ -206,6 +206,28 @@ struct MapperTestAccess {
     static size_t NumKeyframes(const Mapper<TFeatureExtractor>& mapper, map::MapId id) {
         return mapper.num_keyframes(id);
     }
+    // The base map (the session's first map, protected from the old-map cap).
+    template <typename TFeatureExtractor>
+    static std::optional<map::MapId> BaseMap(const Mapper<TFeatureExtractor>& mapper) {
+        return mapper.base_map_;
+    }
+    // The live maps other than the active one, ascending.
+    template <typename TFeatureExtractor>
+    static std::vector<map::MapId> InactiveMapIds(const Mapper<TFeatureExtractor>& mapper) {
+        std::vector<map::MapId> ids;
+        for (const auto& [id, state] : mapper.maps_) {
+            if (id != mapper.active_) ids.push_back(id);
+        }
+        return ids;
+    }
+    // Replaces the Atlas thresholds of a Mapper built with other options (the
+    // test fixtures fix the options at construction); max_old_maps >= 1.
+    template <typename TFeatureExtractor>
+    static void SetAtlasLimits(Mapper<TFeatureExtractor>& out_mapper, size_t min_frames_to_keep,
+                               size_t max_old_maps) {
+        out_mapper.options_.atlas.min_frames_to_keep = min_frames_to_keep;
+        out_mapper.options_.atlas.max_old_maps = max_old_maps;
+    }
 };
 
 }  // namespace voyahslam::mapping
