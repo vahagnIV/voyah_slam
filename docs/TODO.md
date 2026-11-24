@@ -1011,7 +1011,11 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
 - [ ] **Relocalization into inactive maps** (after map merging, step 5):
       `RecentlyLost` searches only the active map, as in ORB-SLAM3 (spec
       scope A); a lost map is kept inactive and can only come back through a
-      merge.
+      merge. Phase 3 (ATLAS-01): the Mapper side is done (plan 03-07: opt-in
+      `AtlasOptions::keep_lost_maps` without loop closing, the `max_old_maps`
+      cap with a protected base map, `Mapper::SetAsideActive`); reactivation
+      and the Tracker's search of inactive maps follow (plans 03-08 on);
+      `max_old_maps` (4) is unmeasured until plan 03-14.
 - [ ] **MLPnP** (Urban et al. 2016, ORB-SLAM3's PnP) as an alternative to
       Lambda Twist P3P + `OptimizePose`: it uses the bearing covariances and
       needs no minimal-solver disambiguation. Compare recall and time on
