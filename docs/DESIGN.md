@@ -4104,6 +4104,26 @@ the peak, so the peak is not expected to move, to be confirmed in plan 03-14.
 The bar is measured on desktop corridor1 runs; device memory is Phase 5 (PLAT-01,
 MEM-01).
 
+**User decision, 2026-11-24: no memory budget in Phase 3; the measured peaks
+are a regression baseline (D-07, D-08).** The proposed budget above is not
+adopted. The binding memory limit is the device's, and device memory is
+Phase 5 (PLAT-01, MEM-01); a desktop bar set now would be a number nobody
+needs and that the Phase 5 work would replace. The corridor1 peaks of this
+section stay as the reference: full configuration (`--loop_closing`, global BA
+on, no time budget), `max_rss_kb` run 1 / run 2: **mono 2358892 / 2358744 kB
+(2.36 GB), stereo 2871568 / 2920176 kB (2.87 / 2.92 GB)**, labels `gba_mono`,
+`gba_stereo` (commit `d83e95c`). Plan 03-14's acceptance bar becomes "peak RSS
+no higher than this baseline plus about 10 % noise" (mono about 2.59 GB,
+stereo about 3.21 GB, taking the larger run of each mode), instead of a
+budget the user states. None of R1, R2, R3 is done in Phase 3: all three go to
+Phase 5 together with the real targets (the g2o problem and the two map
+replicas, about 1.3-1.4 GB). `AtlasOptions::max_old_maps` (plan 03-07 default
+4, unmeasured) is no longer derived from a budget: plan 03-14 derives it from
+the measured memory per kept map (about 270 KB per Frame per replica, about 1
+MB of live process heap per Frame in total, both from the split above) so that
+an atlas of corridor1 size stays at or below the baseline peak, never below 1;
+the reasoning is recorded in DESIGN with the number.
+
 ## 7. Coding Conventions
 
 **Naming (Google C++ style):**
@@ -4603,6 +4623,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-11-17 | **The stop request and the budget cut an LM iteration (D-04, D-06).** `BundleAdjustmentOptions::abort_poll_edges` polls them every N edge evaluations and before each linear solve; a trigger raises g2o's force-stop flag on the optimizer's thread and the linear-solver decorator fails the trial, so g2o stops through its own check; the result is the snapshot of the last finished iteration. | `Slam::Stop()` waited 6-8 s for the running iteration and a budget overshot by a whole one. Alternatives not chosen: patching g2o (vendored pristine, no local edits); a `bool*` shared with another thread as g2o's force-stop flag (a data race); throwing out of an edge (an exception through g2o frames). |
 | 2026-11-17 | **The local BA keeps iteration-granular stops.** `abort_poll_edges` defaults to 0 and only `RunGlobalBa` sets it. | The Mapper's local BA iterations are milliseconds; the polls and the snapshot copy would cost more than the wait they save. |
 | 2026-11-18 | **The default global BA budget is 30 s (D-03).** `GlobalBaOptions::time_budget_s` default becomes 30 s in plan 03-06 (+infinity stays valid; apps override with `--gba_time_budget=S`). User decision from the measured corridor1 table ("Global BA time-budget measurement (Phase 3, M1/M2)"). | 30 s bounds the largest stereo run at <= 39 s (78.5 s before), rescues 2 of 3 cut mono runs and keeps the published chi2 within about 0.7 % of a full run. 20 s was rejected for +23.7 % chi2 on a heavy first iteration, 45 s rescues no mono run. Measured on corridor1, two runs per mode; plan 03-14 checks ATE against the Phase 2 bars. |
+| 2026-11-24 | **[USER DECISION] 2026-11-24: no memory budget in Phase 3; the measured corridor1 peaks are a regression baseline; R1, R2, R3 go to Phase 5 (D-07, D-08).** Baseline (full configuration, `max_rss_kb`): mono 2.36 GB, stereo 2.87-2.92 GB (plan 03-05 split). Plan 03-14's bar is peak RSS no higher than the baseline plus about 10 %; `AtlasOptions::max_old_maps` is derived from the measured memory per kept map so that a corridor1-size atlas stays at or below the baseline peak, never below 1. | The binding limit is device memory, which is Phase 5; a desktop budget now would be replaced then. The user: "I don't think we need budgeting the memory now. Don't you think?" then "go. No budget". R1 (FrameDatabase's second BowVector), R2 (read-only sharing through `MapTransaction`) and R3 (`malloc_trim`) are decided together with the real targets (the g2o problem, two map replicas, about 1.3-1.4 GB). |
 
 ## 9. Open Questions
 
