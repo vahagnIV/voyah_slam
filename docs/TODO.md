@@ -1095,6 +1095,12 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
   - `LeftOf` is copied a third time (`relocalizer.cpp`); `OptimizeMatchedPose`
     / `PoseRefinement` live in `relocalizer.h`; `Relocalize` is about 135
     lines.
+- `SlamTest.MonoRelocalizesAfterBlackout` failed once in `check_all` under the parallel
+  ctest load (plan 03-08, 2026-12-02: error 0.1555 against the 0.1397 bound, the test took
+  1.7 s against 0.65 s alone); it passed 6 of 6 alone and in the second `check_all`. The
+  Tracker does not yet publish `RelocalizedInMap`, so the failure is not from the
+  reactivation path. Probably a load-dependent timing flake (the Tracker thread falls behind
+  the feed); if it recurs, find out why the error depends on the load.
 
 ## Map quality (sub-project 3, 2026-10-07)
 
