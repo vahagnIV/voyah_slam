@@ -1367,5 +1367,182 @@ TEST_F(TrackerMergeTest, MergeOfAnotherMapLeavesTrackerAlone) {
     EXPECT_EQ(captured[0].map_epoch, active_epoch + 1);
 }
 
+// Relocalization into inactive maps (ATLAS-01, D-10, D-12, D-16).
+
+constexpr map::MapId kLostMap{1};  // the Mapper's map, which the Tracker tracks
+constexpr map::MapId kOldMap{5};   // injected; the Mapper never reaches this id here
+constexpr map::FrameId kOldMapFirstFrame{1000};
+
+// A map made of another scene, as the Mapper would publish its first
+// transaction: stereo-initialized from frame 0 of `scene` by a Mapper and a
+// Tracker of its own.
+std::shared_ptr<events::MapTransaction<Extractor>> FirstTransactionOf(
+    const test::SyntheticStereoSequence& scene) {
+    const std::shared_ptr<const TVocabulary> vocabulary = MakeRootVocabulary();
+    std::vector<events::Subscription> subscriptions;
+    TMapper mapper({}, vocabulary);
+    TTracker tracker({}, vocabulary);
+    events::AsyncObserver capture;
+    events::Listener listener = capture.GetListener();
+    subscriptions.push_back(mapper.AddObserver(tracker.inbox()));
+    subscriptions.push_back(tracker.AddObserver(mapper.inbox()));
+    subscriptions.push_back(mapper.AddObserver(capture));
+    tracker.Track(scene.frames[0].measurement);
+    bool processed = true;
+    while (processed) {
+        processed = false;
+        while (TrackerTestAccess::ProcessPending(tracker)) processed = true;
+        while (mapping::MapperTestAccess::ProcessPending(mapper)) processed = true;
+    }
+    std::shared_ptr<events::MapTransaction<Extractor>> first;
+    while (events::EventPtr event = listener.GetNextEvent()) {
+        if (event->type != events::EventType::MapTransaction || first) continue;
+        first = std::make_shared<events::MapTransaction<Extractor>>(
+            static_cast<const events::MapTransaction<Extractor>&>(*event));
+    }
+    tracker.Stop();
+    return first;
+}
+
+// Another scene than StereoSequence()'s (same size, another seed).
+test::SyntheticStereoSequence OtherScene() {
+    test::SyntheticStereoSequenceOptions options;
+    options.trajectory.num_points = 600;
+    options.trajectory.seed = 2;
+    return test::MakeSyntheticStereoSequence(options);
+}
+
+// The Tracker holds the Mapper's map 1 (A, active) and injected inactive maps.
+// Only the Tracker sees them: the Mapper ignores a request naming a map it does
+// not know. The options are the real defaults (min_map_frames_to_relocalize 10);
+// a map is made searchable by padding it with Frames that have no observations.
+class TrackerAtlasTest : public TrackerTest {
+protected:
+    TrackerAtlasTest() : TrackerTest({}, TrackerOptions{}, MakeRootVocabulary()) {}
+
+    static size_t MinFrames() { return RelocalizationOptions{}.min_map_frames_to_relocalize; }
+
+    [[nodiscard]] const AtlasReplica<Extractor>& atlas() const { return TrackerTestAccess::Atlas(tracker_); }
+
+    // Adds map `id`, stereo-initialized from `scene`'s frame 0, as an inactive
+    // map (its first Frame is kOldMapFirstFrame).
+    void InjectSceneMap(const test::SyntheticStereoSequence& scene, map::MapId id) {
+        const std::shared_ptr<events::MapTransaction<Extractor>> first = FirstTransactionOf(scene);
+        ASSERT_NE(first, nullptr);
+        ASSERT_EQ(first->added_frames.size(), 1u);
+        first->map_id = id;
+        first->start_frame = kOldMapFirstFrame;
+        first->added_frames[0].id = kOldMapFirstFrame;
+        first->active_map = atlas().active_map();  // the new map is not active
+        injector_.Notify(std::shared_ptr<const events::Event>(first));
+        Drain();
+        ASSERT_NE(atlas().map(id), nullptr);
+        ASSERT_EQ(atlas().active_map(), kLostMap);
+        ASSERT_TRUE(atlas().map(id)->CheckConsistency());
+    }
+
+    // Pads map `id` to `num_frames` Frames: copies of its first Frame without
+    // observations (they never match), the first Frame their parent.
+    void PadMap(map::MapId id, size_t num_frames) {
+        ASSERT_NE(atlas().map(id), nullptr);
+        const MapReplica<Extractor>& replica = *atlas().map(id);
+        const size_t before = replica.num_keyframes();
+        const map::FrameId first = replica.keyframe_ids().front();
+        const auto* start = replica.keyframe(first);
+        auto padding = std::make_shared<events::MapTransaction<Extractor>>();
+        padding->map_id = id;
+        padding->active_map = atlas().active_map();
+        padding->map_epoch = replica.map_epoch();
+        for (size_t i = before; i < num_frames; ++i) {
+            events::NewFrame<Extractor> frame;
+            frame.id = map::FrameId{next_padding_frame_++};
+            frame.T_cw = start->T_cw;
+            frame.measurement = start->shared_measurement;
+            frame.parent = first;
+            padding->added_frames.push_back(std::move(frame));
+        }
+        injector_.Notify(std::shared_ptr<const events::Event>(padding));
+        Drain();
+        ASSERT_EQ(atlas().map(id)->num_keyframes(), std::max(num_frames, before));
+    }
+
+    // The Mapper's answer to a request for map `id`: one transaction of `id`
+    // (empty parts, its epoch) that makes it the active map.
+    void InjectReactivation(map::MapId id) {
+        ASSERT_NE(atlas().map(id), nullptr);
+        auto answer = std::make_shared<events::MapTransaction<Extractor>>();
+        answer->map_id = id;
+        answer->map_epoch = atlas().map(id)->map_epoch();
+        answer->active_map = id;
+        injector_.Notify(std::shared_ptr<const events::Event>(answer));
+        Drain();
+    }
+
+    // Tracks scene `sequence`'s frame 0 (a stereo map), then frames 1..last.
+    void TrackUpTo(const test::SyntheticStereoSequence& sequence, size_t last) {
+        ASSERT_EQ(InitializeStereo(sequence, 0), 0u);
+        for (size_t k = 1; k <= last; ++k) {
+            const auto captured = Feed(sequence.frames[k].measurement);
+            ASSERT_EQ(captured.size(), 1u) << "frame " << k;
+            ASSERT_EQ(captured[0].type, events::EventType::FrameTracked) << "frame " << k;
+        }
+    }
+
+    // An empty frame: tracking fails.
+    std::vector<Captured> LoseAt(double timestamp) { return Feed(test::MakeBinocular(0, timestamp)); }
+
+    uint32_t next_padding_frame_ = 2000;
+};
+
+TEST_F(TrackerAtlasTest, RelocalizesIntoInactiveMap) {
+    const auto sequence = StereoSequence();
+    const auto other = OtherScene();
+    TrackUpTo(sequence, 3);
+    ASSERT_FALSE(HasFatalFailure());
+    InjectSceneMap(other, kOldMap);
+    ASSERT_FALSE(HasFatalFailure());
+    // Both maps are above min_map_frames_to_relocalize: the loss enters
+    // RecentlyLost by the ordinary rule, and the old map is searchable.
+    PadMap(kLostMap, MinFrames() + 1);
+    PadMap(kOldMap, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(tracker_.current_map_id(), kLostMap);
+
+    const auto lost = LoseAt(4 * kFrameInterval);
+    ASSERT_EQ(lost.size(), 1u);
+    ASSERT_EQ(lost[0].type, events::EventType::TrackingLost);
+    ASSERT_FALSE(lost[0].final);
+    ASSERT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+
+    // A measurement of the old map's scene: one request, no pose.
+    const auto requested = Feed(other.frames[5].measurement);
+    ASSERT_EQ(requested.size(), 1u);
+    EXPECT_EQ(requested[0].type, events::EventType::RelocalizedInMap);
+    EXPECT_EQ(requested[0].map_id, kLostMap);
+    EXPECT_EQ(requested[0].target_map, kOldMap);
+    EXPECT_EQ(requested[0].frame_id, kOldMapFirstFrame);
+    EXPECT_GE(requested[0].num_inliers, RelocalizationOptions{}.min_inliers);
+    EXPECT_DOUBLE_EQ(requested[0].timestamp, 5 * kFrameInterval);
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    EXPECT_EQ(tracker_.current_map_id(), kLostMap);  // the Tracker switches nothing itself
+    EXPECT_EQ(atlas().active_map(), kLostMap);
+
+    // The Mapper's answer: the old map is active, the Tracker follows and
+    // tracks the next measurement of that scene inside it.
+    InjectReactivation(kOldMap);
+    EXPECT_EQ(tracker_.current_map_id(), kOldMap);
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    EXPECT_TRUE(TakeCaptured().empty());
+    const auto tracked = Feed(other.frames[6].measurement);
+    ASSERT_EQ(tracked.size(), 1u);
+    ASSERT_EQ(tracked[0].type, events::EventType::FrameTracked);
+    EXPECT_EQ(tracked[0].map_id, kOldMap);
+    EXPECT_EQ(tracked[0].stage, events::TrackingStage::Relocalization);
+    EXPECT_EQ(tracker_.state(), TrackerState::Tracking);
+    for (const map::MapPointId point : tracked[0].observed_points) {
+        EXPECT_TRUE(TrackerTestAccess::MapReplica(tracker_).IsAlive(point)) << point.value;
+    }
+}
+
 } // namespace
 } // namespace voyahslam::tracking

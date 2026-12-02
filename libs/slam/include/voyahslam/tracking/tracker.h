@@ -18,6 +18,7 @@
 #include <voyahslam/events/initialization_measurement.h>
 #include <voyahslam/events/listener.h>
 #include <voyahslam/events/map_transaction.h>
+#include <voyahslam/events/relocalized_in_map.h>
 #include <voyahslam/events/tracking_lost.h>
 #include <voyahslam/events/worker_thread.h>
 #include <voyahslam/features/measurement.h>
@@ -128,6 +129,22 @@ struct TrackerTestAccess;
 // Lost at once (final = true). Lost, like WaitingForMap, forwards
 // measurements to the Mapper for a new map.
 //
+// Old maps (ATLAS-01, D-10, D-12, D-16). While RecentlyLost the attempt
+// searches the active map and every inactive map of the Atlas that has more
+// than min_map_frames_to_relocalize Frames, together (the list Relocalize;
+// the active map first, then the others by ascending MapId); a young active
+// map (at most that many Frames) is not searched. A winner in the active map
+// continues as above. A winner in
+// an inactive map B publishes RelocalizedInMap (map_id = the map the Tracker is
+// lost in, target_map = B), keeps the state RecentlyLost and waits: no
+// relocalization attempt while the request is open (only the timeout runs). The
+// wait ends when the Atlas's active map changes (to B: the Tracker adopts it
+// and the next measurement relocalizes inside B by the normal path; to another
+// map: attempts resume), when B leaves the Atlas, or when
+// recently_lost_seconds elapse (a final TrackingLost as before). The Tracker
+// never switches the active map or writes a map object itself. Once Lost, no
+// old map is searched.
+//
 // MapTransactions. They build the Tracker's AtlasReplica (the replica rule:
 // atlas_replica.h); the Tracker tracks and relocalizes only in the active map
 // (Tracker-thread state: apps read the map through mapping::MapFollower,
@@ -212,6 +229,10 @@ public:
     // Measurements processed (tracked, lost or forwarded to the Mapper), in
     // total; each counted after whatever it published.
     [[nodiscard]] size_t num_processed() const { return num_processed_.load(std::memory_order_acquire); }
+    // RelocalizedInMap requests published, in total (ATLAS-01). Any thread.
+    [[nodiscard]] size_t num_reactivation_requests() const {
+        return num_reactivation_requests_.load(std::memory_order_acquire);
+    }
 
 private:
     friend struct TrackerTestAccess;
@@ -295,7 +316,9 @@ private:
     // Tracks `measurement` while Tracking: publishes FrameTracked, or enters
     // RecentlyLost or Lost.
     void TrackMeasurement(TMeasurement& measurement);
-    // While RecentlyLost: relocalizes `measurement`, or times out to Lost.
+    // While RecentlyLost: relocalizes `measurement`, or times out to Lost. While
+    // a reactivation request is open (awaiting_reactivation_) it only checks the
+    // timeout.
     void ProcessRecentlyLost(TMeasurement& measurement);
     // Makes `measurement`, tracked as `pose`, the last frame and publishes it.
     void AcceptPose(TMeasurement& measurement, PoseResult pose);
@@ -309,9 +332,15 @@ private:
     // Bag-of-words matches against the reference Frame, then pose optimization
     // from the last frame's pose (spec section 3, steps 1-3).
     std::optional<PoseResult> TrackReferenceFrame(const TMeasurement& measurement);
-    // Relocalization in the current map (spec section 4, Relocalize), then the
-    // local-map step; the reference is the matched Frame, the stage
-    // Relocalization.
+    // The maps one relocalization attempt searches (D-10): the active map when it
+    // has more than min_map_frames_to_relocalize Frames, then every other map of
+    // the Atlas above that size by ascending MapId.
+    [[nodiscard]] std::vector<RelocalizationMap<TFeatureExtractor>> SearchableMaps() const;
+    // Relocalization over SearchableMaps() (spec section 4, Relocalize). A winner
+    // in the active map: the local-map step; the reference is the matched Frame,
+    // the stage Relocalization. A winner in another map: asks the Mapper to
+    // reactivate it (PublishRelocalizedInMap), starts the wait, and returns no
+    // pose.
     std::optional<PoseResult> TryRelocalize(const TMeasurement& measurement);
     std::optional<PoseResult> TrackLocalMap(const TMeasurement& measurement, PoseResult pose);
     // Optimizes `initial_T_cw` against the matches and drops the outliers from
@@ -328,6 +357,9 @@ private:
     // Publishes last_frame_, just tracked as `pose`.
     void PublishFrameTracked(const PoseResult& pose);
     void PublishTrackingLost(double timestamp, bool final);
+    // The request for the Mapper to reactivate the inactive map `relocalized`
+    // won in; `timestamp` is the relocalized measurement's.
+    void PublishRelocalizedInMap(const RelocalizationResult& relocalized, double timestamp);
 
     const TrackerOptions options_;
     const std::shared_ptr<const bow::Vocabulary<TFeatureExtractor>> vocabulary_;
@@ -337,6 +369,7 @@ private:
     std::atomic<TrackerState> state_{TrackerState::WaitingForMap};
     std::atomic<map::MapId> current_map_id_{map::MapId{0}};
     std::atomic<size_t> num_processed_{0};
+    std::atomic<size_t> num_reactivation_requests_{0};
 
     // Tracker-thread state.
     AtlasReplica<TFeatureExtractor> atlas_;
@@ -349,6 +382,9 @@ private:
     // Timestamp of the last relocalized measurement in the current map.
     std::optional<double> relocalized_at_;
     size_t tracked_frames_ = 0;  // in the current map
+    // The inactive map a RelocalizedInMap asked the Mapper to reactivate, while
+    // the answer is awaited (no relocalization attempt meanwhile).
+    std::optional<map::MapId> awaiting_reactivation_;
     std::chrono::steady_clock::time_point last_info_log_{};
 
     CLASS_LOGGER(Tracker);
