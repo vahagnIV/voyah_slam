@@ -32,8 +32,8 @@
 #     gba_runs gba_interrupted gba_budget gba_max_ms stop_ms reactivations
 #   Column meaning (counted from the app's log): loops_corrected = "Loop
 #   corrected:" lines; loops_rejected = "Loop rejected:" lines (loop corrections
-#   only); merges = "merged into map" lines; merges_rejected = "Merge
-#   rejected:" lines; loops_dry_run / merges_dry_run = "Loop dry run:" /
+#   only); merges = the Mapper's "Map N merged into map M" info lines;
+#   merges_rejected = "Merge rejected:" lines; loops_dry_run / merges_dry_run = "Loop dry run:" /
 #   "Merge dry run:" lines (with --loop_dry_run nothing is corrected or
 #   rejected, every verified candidate is a dry-run line). All rejections are
 #   loops_rejected + merges_rejected. Global BA (Phase 3): gba_runs = "Global BA
@@ -161,7 +161,9 @@ for ((i = 1; i <= count; i++)); do
     maps=$( (grep '^atlas:' "$run_dir/app.log" || true) | tail -n 1 | (grep -o ' map [0-9]* (' || true) | wc -l)
     corrected=$(count_matches 'Loop corrected:' "$run_dir/app.log")
     rejected=$(count_matches 'Loop rejected:' "$run_dir/app.log")
-    merged=$(count_matches 'merged into map' "$run_dir/app.log")
+    # Only the Mapper's own line: the Tracker (info and debug) logs "Map N merged into map M" as well
+    # since Phase 3, which counted every merge three times.
+    merged=$(count_matches '\[Mapper\] \[info\] Map [0-9]* merged into map' "$run_dir/app.log")
     merges_rejected=$(count_matches 'Merge rejected:' "$run_dir/app.log")
     loops_dry_run=$(count_matches 'Loop dry run:' "$run_dir/app.log")
     merges_dry_run=$(count_matches 'Merge dry run:' "$run_dir/app.log")
