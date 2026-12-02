@@ -35,8 +35,12 @@ uint64_t RansacSeed(double timestamp, map::FrameId frame, int round) {
     return Mix(Mix(Mix(std::bit_cast<uint64_t>(timestamp)) ^ frame.value) ^ static_cast<uint64_t>(round));
 }
 
-// One candidate Frame with its SearchByBoW matches and its RANSAC state.
+// One candidate Frame with its map's replica, its SearchByBoW matches and its
+// RANSAC state.
+template <typename TFeatureExtractor>
 struct Candidate {
+    const MapReplica<TFeatureExtractor>* replica = nullptr;
+    map::MapId map_id{};
     map::FrameId frame;
     std::vector<int64_t> matches;  // per current (left) feature: MapPointId value or -1
     // The RANSAC input, per match.
@@ -106,23 +110,18 @@ MatchedPose OptimizeMatchedPose(const MapReplica<TFeatureExtractor>& replica,
     return pose;
 }
 
-std::vector<map::FrameId> RelocalizationCandidates(const std::vector<bow::DatabaseHit>& hits,
-                                                   const map::CovisibilityIndex& covisibility,
-                                                   size_t group_neighbours, double min_group_score_ratio) {
+std::vector<RelocalizationGroup> RelocalizationCandidateGroups(const std::vector<bow::DatabaseHit>& hits,
+                                                               const map::CovisibilityIndex& covisibility,
+                                                               size_t group_neighbours) {
     std::unordered_map<uint32_t, double> score_of;  // by FrameId::value
     for (const bow::DatabaseHit& hit : hits) {
         score_of.emplace(hit.frame.value, hit.score);
     }
 
-    struct Group {
-        double score;
-        map::FrameId best;  // its best-scoring Frame
-    };
-    std::vector<Group> groups;
+    std::vector<RelocalizationGroup> groups;
     groups.reserve(hits.size());
-    double best_group_score = 0.0;
     for (const bow::DatabaseHit& hit : hits) {
-        Group group{hit.score, hit.frame};
+        RelocalizationGroup group{hit.frame, hit.score};
         double best_score = hit.score;
         for (const auto& [neighbour, shared] : covisibility.Covisible(hit.frame, group_neighbours)) {
             const auto it = score_of.find(neighbour.value);
@@ -132,31 +131,83 @@ std::vector<map::FrameId> RelocalizationCandidates(const std::vector<bow::Databa
             group.score += it->second;
             if (it->second > best_score) {
                 best_score = it->second;
-                group.best = neighbour;
+                group.frame = neighbour;
             }
         }
-        best_group_score = std::max(best_group_score, group.score);
         groups.push_back(group);
     }
 
-    // Stable: equal group scores keep the hits' order.
-    std::stable_sort(groups.begin(), groups.end(),
-                     [](const Group& a, const Group& b) { return a.score > b.score; });
+    // Once per Frame: the group of the highest score, the earliest on a tie.
+    std::unordered_map<uint32_t, size_t> winner_of;  // by FrameId::value, an index into groups
+    for (size_t i = 0; i < groups.size(); ++i) {
+        const auto [it, inserted] = winner_of.emplace(groups[i].frame.value, i);
+        if (!inserted && groups[i].score > groups[it->second].score) {
+            it->second = i;
+        }
+    }
+    std::vector<RelocalizationGroup> unique;
+    unique.reserve(winner_of.size());
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (winner_of.at(groups[i].frame.value) == i) {
+            unique.push_back(groups[i]);
+        }
+    }
+    return unique;
+}
+
+RelocalizationSelection SelectRelocalizationCandidates(const std::vector<std::vector<RelocalizationGroup>>& per_map,
+                                                       double min_group_score_ratio) {
+    std::vector<RelocalizationCandidateRef> ranked;
+    double best_group_score = 0.0;
+    for (size_t map_index = 0; map_index < per_map.size(); ++map_index) {
+        for (const RelocalizationGroup& group : per_map[map_index]) {
+            ranked.push_back({map_index, group.frame, group.score});
+            best_group_score = std::max(best_group_score, group.score);
+        }
+    }
+
+    // Stable: equal group scores keep the maps' order, then the groups' order.
+    std::stable_sort(ranked.begin(), ranked.end(), [](const RelocalizationCandidateRef& a,
+                                                      const RelocalizationCandidateRef& b) {
+        return a.score > b.score;
+    });
     const double min_score = min_group_score_ratio * best_group_score;
-    std::vector<map::FrameId> candidates;
-    for (const Group& group : groups) {
-        if (group.score < min_score) {
+    RelocalizationSelection selection;
+    for (const RelocalizationCandidateRef& candidate : ranked) {
+        if (candidate.score < min_score) {
             break;
         }
-        if (std::find(candidates.begin(), candidates.end(), group.best) == candidates.end()) {
-            candidates.push_back(group.best);
-        }
+        selection.candidates.push_back(candidate);
+    }
+    selection.num_before_cap = selection.candidates.size();
+    return selection;
+}
+
+std::vector<map::FrameId> RelocalizationCandidates(const std::vector<bow::DatabaseHit>& hits,
+                                                   const map::CovisibilityIndex& covisibility,
+                                                   size_t group_neighbours, double min_group_score_ratio) {
+    const RelocalizationSelection selection = SelectRelocalizationCandidates(
+        {RelocalizationCandidateGroups(hits, covisibility, group_neighbours)}, min_group_score_ratio);
+    std::vector<map::FrameId> candidates;
+    candidates.reserve(selection.candidates.size());
+    for (const RelocalizationCandidateRef& candidate : selection.candidates) {
+        candidates.push_back(candidate.frame);
     }
     return candidates;
 }
 
 template <typename TFeatureExtractor>
 RelocalizationResult Relocalize(const MapReplica<TFeatureExtractor>& replica,
+                                const features::TMeasurement<TFeatureExtractor>& measurement,
+                                const bow::Vocabulary<TFeatureExtractor>& vocabulary,
+                                const RelocalizationOptions& options, const PoseRefinement& refinement,
+                                const features::ProjectionMatcherOptions& matcher) {
+    return Relocalize(std::vector<RelocalizationMap<TFeatureExtractor>>{{replica.map_id(), &replica}},
+                      measurement, vocabulary, options, refinement, matcher);
+}
+
+template <typename TFeatureExtractor>
+RelocalizationResult Relocalize(const std::vector<RelocalizationMap<TFeatureExtractor>>& maps,
                                 const features::TMeasurement<TFeatureExtractor>& measurement,
                                 const bow::Vocabulary<TFeatureExtractor>& vocabulary,
                                 const RelocalizationOptions& options, const PoseRefinement& refinement,
@@ -168,24 +219,38 @@ RelocalizationResult Relocalize(const MapReplica<TFeatureExtractor>& replica,
         return result;
     }
 
-    // 1. Database query, with the Mapper's FeatureVector levels.
+    // 1. Database query of every map, with the Mapper's FeatureVector levels.
     bow::BowVector current_bow;
     bow::FeatureVector current_features;
     vocabulary.Transform(current.descriptors(), mapping::Mapper<TFeatureExtractor>::kBowLevelsUp,
                          current_bow, current_features);
-    std::vector<bow::DatabaseHit> hits = replica.database().Query(current_bow, options.min_common_words_ratio);
-    // The replica drops a removed Frame from its database too; a hit without
-    // its Frame is skipped all the same.
-    std::erase_if(hits, [&](const bow::DatabaseHit& hit) { return replica.keyframe(hit.frame) == nullptr; });
+    std::vector<const RelocalizationMap<TFeatureExtractor>*> searched;  // the maps with a replica
+    std::vector<std::vector<RelocalizationGroup>> groups;               // per searched map
+    for (const RelocalizationMap<TFeatureExtractor>& entry : maps) {
+        if (entry.replica == nullptr) {
+            continue;
+        }
+        const MapReplica<TFeatureExtractor>& replica = *entry.replica;
+        std::vector<bow::DatabaseHit> hits = replica.database().Query(current_bow, options.min_common_words_ratio);
+        // The replica drops a removed Frame from its database too; a hit
+        // without its Frame is skipped all the same.
+        std::erase_if(hits, [&](const bow::DatabaseHit& hit) { return replica.keyframe(hit.frame) == nullptr; });
+        searched.push_back(&entry);
+        groups.push_back(RelocalizationCandidateGroups(hits, replica.covisibility(), options.group_neighbours));
+    }
 
-    // 2.-3. Candidate groups, then SearchByBoW against each candidate.
+    // 2.-3. Candidate groups over all maps, then SearchByBoW against each
+    // candidate.
     features::BowMatchOptions bow_options;
     bow_options.nn_ratio = options.nn_ratio;
-    std::vector<Candidate> candidates;
-    const std::vector<map::FrameId> grouped = RelocalizationCandidates(
-        hits, replica.covisibility(), options.group_neighbours, options.min_group_score_ratio);
-    result.num_candidates = grouped.size();
-    for (const map::FrameId frame : grouped) {
+    std::vector<Candidate<TFeatureExtractor>> candidates;
+    const RelocalizationSelection selection = SelectRelocalizationCandidates(groups, options.min_group_score_ratio);
+    result.num_candidates = selection.candidates.size();
+    result.num_candidates_before_cap = selection.num_before_cap;
+    for (const RelocalizationCandidateRef& ref : selection.candidates) {
+        const RelocalizationMap<TFeatureExtractor>& entry = *searched[ref.map_index];
+        const MapReplica<TFeatureExtractor>& replica = *entry.replica;
+        const map::FrameId frame = ref.frame;
         const ReplicaKeyFrame<TFeatureExtractor>* keyframe = replica.keyframe(frame);
         if (keyframe == nullptr) {
             continue;
@@ -201,7 +266,8 @@ RelocalizationResult Relocalize(const MapReplica<TFeatureExtractor>& replica,
         const std::vector<std::optional<map::MapPointId>> found = features::SearchByBoW<TFeatureExtractor>(
             frame_measurement, keyframe->features, frame_points, current, current_features, bow_options);
 
-        Candidate candidate{frame, std::vector<int64_t>(num_features, -1)};
+        Candidate<TFeatureExtractor> candidate{&replica, entry.map_id, frame,
+                                               std::vector<int64_t>(num_features, -1)};
         for (size_t i = 0; i < found.size(); ++i) {
             if (!found[i]) {
                 continue;
@@ -223,7 +289,7 @@ RelocalizationResult Relocalize(const MapReplica<TFeatureExtractor>& replica,
     result.num_matched_candidates = candidates.size();
     size_t num_alive = candidates.size();
     for (int round = 0; num_alive > 0; ++round) {
-        for (Candidate& candidate : candidates) {
+        for (Candidate<TFeatureExtractor>& candidate : candidates) {
             if (!candidate.alive) {
                 continue;
             }
@@ -250,6 +316,7 @@ RelocalizationResult Relocalize(const MapReplica<TFeatureExtractor>& replica,
             // Refined over all of the candidate's matches (Ruling F): the
             // robust rounds drop the outliers.
             ++result.num_hypotheses;
+            const MapReplica<TFeatureExtractor>& replica = *candidate.replica;
             MatchedPose pose =
                 OptimizeMatchedPose(replica, measurement, ransac.T_cw, candidate.matches, refinement);
             result.best_verified_inliers = std::max(result.best_verified_inliers, pose.num_inliers);
@@ -279,6 +346,7 @@ RelocalizationResult Relocalize(const MapReplica<TFeatureExtractor>& replica,
             if (pose.num_inliers >= options.min_inliers) {
                 result.success = true;
                 result.T_cw = pose.T_cw;
+                result.map_id = candidate.map_id;
                 result.frame = candidate.frame;
                 result.matches = std::move(pose.matches);
                 result.inliers = pose.num_inliers;
@@ -299,6 +367,10 @@ RelocalizationResult Relocalize(const MapReplica<TFeatureExtractor>& replica,
                                                  const geometry::RigidTransformation&, std::vector<int64_t>, \
                                                  const PoseRefinement&);                                \
     template RelocalizationResult Relocalize<FE>(const MapReplica<FE>&, const features::TMeasurement<FE>&, \
+                                                 const bow::Vocabulary<FE>&, const RelocalizationOptions&, \
+                                                 const PoseRefinement&, const features::ProjectionMatcherOptions&); \
+    template RelocalizationResult Relocalize<FE>(const std::vector<RelocalizationMap<FE>>&,            \
+                                                 const features::TMeasurement<FE>&,                    \
                                                  const bow::Vocabulary<FE>&, const RelocalizationOptions&, \
                                                  const PoseRefinement&, const features::ProjectionMatcherOptions&);
 

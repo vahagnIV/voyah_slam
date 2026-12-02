@@ -11,6 +11,7 @@
 #include <voyahslam/geometry/rigid_transformation.h>
 #include <voyahslam/map/covisibility_index.h>
 #include <voyahslam/map/frame_id.h>
+#include <voyahslam/map/map_id.h>
 #include <voyahslam/optimization/pose_optimization.h>
 #include <voyahslam/tracking/map_replica.h>
 
@@ -98,11 +99,52 @@ template <typename TFeatureExtractor>
                                               std::vector<int64_t> matches,
                                               const PoseRefinement& refinement);
 
+// One candidate group: its best-scoring Frame and the group's score.
+struct RelocalizationGroup {
+    map::FrameId frame{};
+    double score = 0.0;
+};
+
 // Spec section 4.2 (ORB-SLAM3 DetectRelocalizationCandidates, after the
-// database query): a hit's group score is its own score plus the scores of
-// its top `group_neighbours` covisible Frames that are hits too. Each group
-// with a score >= min_group_score_ratio x the best group gives its
-// best-scoring Frame. Returns those Frames, once each, by group score
+// database query), the grouping half: a hit's group score is its own score
+// plus the scores of its top `group_neighbours` covisible Frames that are
+// hits too. Returns every group's best-scoring Frame with the group's score,
+// once per Frame (its highest-scoring group), in the hits' order, neither
+// sorted nor cut.
+[[nodiscard]] std::vector<RelocalizationGroup> RelocalizationCandidateGroups(
+    const std::vector<bow::DatabaseHit>& hits, const map::CovisibilityIndex& covisibility,
+    size_t group_neighbours);
+
+// A candidate chosen by SelectRelocalizationCandidates: the index of its map
+// in the per-map list, its Frame and its group score.
+struct RelocalizationCandidateRef {
+    size_t map_index = 0;
+    map::FrameId frame{};
+    double score = 0.0;
+};
+
+struct RelocalizationSelection {
+    // By group score descending. Equal scores keep the order of the maps, and
+    // within a map the order of its groups.
+    std::vector<RelocalizationCandidateRef> candidates;
+    // How many groups passed the cut.
+    size_t num_before_cap = 0;
+};
+
+// The cross-map half of the candidate selection (D-11): the groups of every
+// map (`per_map`, from RelocalizationCandidateGroups) are cut against the
+// best group score over all maps (groups below min_group_score_ratio x the
+// best are dropped; a group at exactly the ratio is kept) and ranked by
+// score. The scores are comparable across maps: each is a sum of bow::Score
+// of the same query BowVector against Frames' BowVectors, which do not depend
+// on the database holding them.
+[[nodiscard]] RelocalizationSelection SelectRelocalizationCandidates(
+    const std::vector<std::vector<RelocalizationGroup>>& per_map, double min_group_score_ratio);
+
+// Spec section 4.2 (ORB-SLAM3 DetectRelocalizationCandidates, after the
+// database query) over one map: the grouping (RelocalizationCandidateGroups),
+// each group with a score >= min_group_score_ratio x the best group giving
+// its best-scoring Frame. Returns those Frames, once each, by group score
 // descending (ties by the hits' order).
 [[nodiscard]] std::vector<map::FrameId> RelocalizationCandidates(
     const std::vector<bow::DatabaseHit>& hits, const map::CovisibilityIndex& covisibility,
@@ -111,14 +153,26 @@ template <typename TFeatureExtractor>
 struct RelocalizationResult {
     bool success = false;
     geometry::RigidTransformation T_cw;
+    map::MapId map_id{};           // the map of `frame` (the winner's), on success
     map::FrameId frame{};          // the candidate Frame relocalized against
     std::vector<int64_t> matches;  // per (left) feature: inlier MapPointId value or -1
     size_t inliers = 0;
     // How far the attempt got (also on failure).
-    size_t num_candidates = 0;          // after grouping
+    size_t num_candidates = 0;  // after grouping
     size_t num_matched_candidates = 0;  // with >= min_bow_matches SearchByBoW matches
     size_t num_hypotheses = 0;          // RANSAC poses that went to verification
     size_t best_verified_inliers = 0;   // most inliers a verification reached
+    // Candidate groups that passed the cut over all maps (D-11: what the cap
+    // on the verified candidates is derived from).
+    size_t num_candidates_before_cap = 0;
+};
+
+// A map the relocalizer searches: its id (RelocalizationResult::map_id names
+// the winner's) and its replica, which the caller keeps alive for the call.
+template <typename TFeatureExtractor>
+struct RelocalizationMap {
+    map::MapId map_id{};
+    const MapReplica<TFeatureExtractor>* replica = nullptr;
 };
 
 // Relocalizes `measurement` in `replica` (spec sections 4.2-4.5):
@@ -140,8 +194,29 @@ struct RelocalizationResult {
 //      min_second_pass_inliers and min_inliers.
 // The first candidate reaching min_inliers wins. Deterministic. The
 // measurement must be stereo-matched if binocular.
+//
+// This form searches the one `replica` (its map_id() in the result).
 template <typename TFeatureExtractor>
 [[nodiscard]] RelocalizationResult Relocalize(const MapReplica<TFeatureExtractor>& replica,
+                                              const features::TMeasurement<TFeatureExtractor>& measurement,
+                                              const bow::Vocabulary<TFeatureExtractor>& vocabulary,
+                                              const RelocalizationOptions& options,
+                                              const PoseRefinement& refinement,
+                                              const features::ProjectionMatcherOptions& matcher);
+
+// The same attempt over several maps at once (D-11), steps 1-6 above with
+// these differences. Step 1 queries every map's Frame database with the one
+// BowVector, each with its own min_common_words_ratio threshold (relative to
+// that database's best Frame); step 2 groups each map's hits with that map's
+// covisibility, then cuts against the best group score over all maps and
+// ranks all groups together (SelectRelocalizationCandidates); candidates are
+// verified in that order. Each carries its map's replica through SearchByBoW,
+// the optimizations and the projection passes.
+// Equal group scores keep the order of `maps`, so the caller decides which
+// map wins a tie (the Tracker passes the active map first). A null replica
+// is skipped. result.map_id is the winner's.
+template <typename TFeatureExtractor>
+[[nodiscard]] RelocalizationResult Relocalize(const std::vector<RelocalizationMap<TFeatureExtractor>>& maps,
                                               const features::TMeasurement<TFeatureExtractor>& measurement,
                                               const bow::Vocabulary<TFeatureExtractor>& vocabulary,
                                               const RelocalizationOptions& options,

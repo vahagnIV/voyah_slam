@@ -75,12 +75,29 @@ protected:
     // dequeue.
     RelocalizationResult RelocalizeDirectly(features::TMeasurement<Extractor> measurement) const {
         const TrackerOptions options = RelocalizingOptions();
-        if (auto* binocular = std::get_if<features::TBinocularMeasurement<Extractor>>(&measurement)) {
-            binocular->SetStereoMatches(features::MatchStereo<Extractor>(*binocular, options.stereo_matcher));
-        }
+        StereoMatch(measurement, options);
         const PoseRefinement refinement{options.pose_optimization, options.sigma_px, options.level_scale};
         return Relocalize(TrackerTestAccess::MapReplica(tracker_), measurement, *MakeRootVocabulary(), options.relocalization,
                           refinement, options.matcher);
+    }
+
+    // The list form over `maps`, with `relocalization` instead of the
+    // default options.
+    static RelocalizationResult RelocalizeIn(const std::vector<RelocalizationMap<Extractor>>& maps,
+                                             features::TMeasurement<Extractor> measurement,
+                                             const RelocalizationOptions& relocalization) {
+        TrackerOptions options = RelocalizingOptions();
+        options.relocalization = relocalization;
+        StereoMatch(measurement, options);
+        const PoseRefinement refinement{options.pose_optimization, options.sigma_px, options.level_scale};
+        return Relocalize(maps, measurement, *MakeRootVocabulary(), options.relocalization, refinement,
+                          options.matcher);
+    }
+
+    static void StereoMatch(features::TMeasurement<Extractor>& measurement, const TrackerOptions& options) {
+        if (auto* binocular = std::get_if<features::TBinocularMeasurement<Extractor>>(&measurement)) {
+            binocular->SetStereoMatches(features::MatchStereo<Extractor>(*binocular, options.stereo_matcher));
+        }
     }
 
     void ExpectRelocalized(const std::vector<Captured>& captured, const test::SyntheticStereoSequence& sequence,
@@ -95,6 +112,47 @@ protected:
         EXPECT_LT(alignment.RotationErrorDeg(captured[0].pose, sequence.frames[frame].T_cw), 0.5);
         EXPECT_LT(alignment.CentreError(captured[0].pose, sequence.frames[frame].T_cw), 0.01);
     }
+};
+
+// Another map: a Mapper and a Tracker driven synchronously, as in TrackerTest,
+// mapping the first kMappedFrames frames of `sequence`. Its replica is what a
+// list Relocalize searches next to the fixture's.
+class MappedScene {
+public:
+    explicit MappedScene(const test::SyntheticStereoSequence& sequence)
+        : mapper_({}, MakeRootVocabulary()), tracker_(RelocalizingOptions(), MakeRootVocabulary()) {
+        subscriptions_.push_back(mapper_.AddObserver(tracker_.inbox()));
+        subscriptions_.push_back(tracker_.AddObserver(mapper_.inbox()));
+        for (size_t k = 0; k < kMappedFrames; ++k) {
+            tracker_.Track(sequence.frames[k].measurement);
+            Drain();
+        }
+    }
+
+    ~MappedScene() {
+        tracker_.Stop();
+        Drain();
+    }
+
+    MappedScene(const MappedScene&) = delete;
+    MappedScene& operator=(const MappedScene&) = delete;
+
+    [[nodiscard]] const MapReplica<Extractor>& replica() const { return TrackerTestAccess::MapReplica(tracker_); }
+    [[nodiscard]] TrackerState state() const { return tracker_.state(); }
+
+private:
+    void Drain() {
+        bool processed = true;
+        while (processed) {
+            processed = false;
+            while (TrackerTestAccess::ProcessPending(tracker_)) processed = true;
+            while (mapping::MapperTestAccess::ProcessPending(mapper_)) processed = true;
+        }
+    }
+
+    TMapper mapper_;
+    TTracker tracker_;
+    std::vector<events::Subscription> subscriptions_;
 };
 
 TEST(RelocalizationOptionsTest, SpecDefaults) {
@@ -136,6 +194,37 @@ TEST_F(RelocalizationTest, RelocalizesIntoSameMap) {
     ASSERT_EQ(next.size(), 1u);
     EXPECT_EQ(next[0].type, events::EventType::FrameTracked);
     EXPECT_EQ(next[0].map_id, map::MapId{1});
+}
+
+TEST_F(RelocalizationTest, RelocalizesInInactiveMap) {
+    // Map B (id 1) is the fixture's map, from which the measurement comes;
+    // map A (id 2) maps another scene the measurement does not see.
+    const auto sequence = LongStereoSequence();
+    MapThenBlackOut(sequence);
+    const MappedScene scene_a(LongStereoSequence(/*seed=*/2));
+    ASSERT_EQ(scene_a.state(), TrackerState::Tracking);
+    ASSERT_GE(scene_a.replica().num_keyframes(), 2u);
+    const MapReplica<Extractor>& map_a = scene_a.replica();
+    const MapReplica<Extractor>& map_b = TrackerTestAccess::MapReplica(tracker_);
+    const RelocalizationOptions options = RelocalizingOptions().relocalization;
+    const auto& measurement = sequence.frames[kResumeFrame].measurement;
+
+    // Searched together, in either order, the place is found in B.
+    const test::MapAlignment alignment(sequence.frames[0].T_cw);
+    for (const auto& maps : {std::vector<RelocalizationMap<Extractor>>{{map::MapId{2}, &map_a}, {map::MapId{1}, &map_b}},
+                             std::vector<RelocalizationMap<Extractor>>{{map::MapId{1}, &map_b}, {map::MapId{2}, &map_a}}}) {
+        const RelocalizationResult result = RelocalizeIn(maps, measurement, options);
+        ASSERT_TRUE(result.success);
+        EXPECT_EQ(result.map_id, map::MapId{1});
+        EXPECT_NE(map_b.keyframe(result.frame), nullptr);
+        EXPECT_GE(result.inliers, options.min_inliers);
+        EXPECT_LT(alignment.RotationErrorDeg(result.T_cw, sequence.frames[kResumeFrame].T_cw), 0.5);
+        EXPECT_LT(alignment.CentreError(result.T_cw, sequence.frames[kResumeFrame].T_cw), 0.01);
+    }
+
+    // A alone does not hold it.
+    const RelocalizationResult in_a = RelocalizeIn({{map::MapId{2}, &map_a}}, measurement, options);
+    EXPECT_FALSE(in_a.success);
 }
 
 // The left features of `frame` (the mapped appearance) as a monocular
