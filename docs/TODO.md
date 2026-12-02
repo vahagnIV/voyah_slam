@@ -1020,10 +1020,11 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       Slam-level scenario (plan 03-11: `SlamTest.MonoRelocalizesIntoInactiveMap`
       and `SlamTest.StereoRelocalizesIntoInactiveMap`, a real blackout across
       two maps without loop closing; app flags `--keep_lost_maps`,
-      `--max_old_maps=N`, `--reloc_max_candidates=N`). Still open: the values
-      `max_old_maps` (4) and `max_candidates` (10), unmeasured until plan
-      03-14, and a corridor1 run where the first loss leaves an old map of at
-      least 10 Frames (the 03-11 smoke discarded an 8-Frame map 1).
+      `--max_old_maps=N`, `--reloc_max_candidates=N`). The values
+      `max_old_maps` (1) and `max_candidates` (16) are measured defaults since
+      plan 03-14 (DESIGN decisions log, 2026-12-03). Still open: the corridor1
+      runs where the first loss leaves an old map of at least 10 Frames (the
+      03-11 smoke discarded an 8-Frame map 1), plan 03-14 Task 1/3.
 - [ ] **A `RelocalizedInMap` the Mapper no longer honours** (the Tracker's map
       is not active there any more, the target was dropped between the
       request and its reading) leaves the Tracker waiting for an answer that
@@ -1060,12 +1061,20 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       or a later phase (the MLPnP decision is made: P3P stays the default,
       so it does not depend on it; the user asked for no plan for it yet).
 - [x] **Cap the relocalization candidates:** done in plan 03-09 (D-11):
-      `RelocalizationOptions::max_candidates` (10) bounds the verified
-      groups per attempt over all searched maps (DESIGN "Relocalization and
-      Reference-Frame Tracking"). Still open: the value 10 is unmeasured; plan
-      03-14 re-derives it from the corridor1 candidate counts (the Tracker's
-      debug log prints them before and after the cap), and recall on real
-      data is checked there.
+      `RelocalizationOptions::max_candidates` bounds the verified groups per
+      attempt over all searched maps (DESIGN "Relocalization and
+      Reference-Frame Tracking"). Plan 03-14 measured the value: 16, twice the
+      largest count before the cap on corridor1 (8), about 40 ms for a full
+      cap (DESIGN decisions log, 2026-12-03).
+- [ ] **Raise the `max_old_maps` default when memory allows** (plan 03-14,
+      D-14): the default is 1, the largest count whose memory (a kept Frame
+      costs about 1.0-1.1 MB of live heap with loop closing) fits the corridor1
+      baseline peak (DESIGN decisions log, 2026-12-03). By default only the
+      protected base map outlives a later loss; a lost map beyond it is
+      discarded when set aside, so a session of three maps cannot chain-merge
+      unless `AtlasOptions::max_old_maps` (the apps' `--max_old_maps=N`) is
+      raised. Revisit with the Phase 5 memory reductions (R1-R3), which free
+      about 0.28-0.31 GB at the corridor1 peak, and with a device budget.
 - [ ] **`FrameDatabase` duplicates each Frame's `BowVector`**
       (`FrameDatabase::frames_` and `ReplicaKeyFrame::bow`): about 22 KB per
       Frame (1400 words × 16 B). Bounded by the live Frames, not a leak.

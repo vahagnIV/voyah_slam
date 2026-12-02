@@ -2845,6 +2845,19 @@ TEST_F(MapperAtlasTest, BaseMapDiscardedLeavesNoProtection) {
     ExpectReplicaMirrorsAtlas();
 }
 
+// The defaults of AtlasOptions (plan 03-14, D-14): ORB-SLAM3's 10 and 25, lost
+// maps discarded without loop closing, and at most one inactive map, the largest
+// count whose memory (about 1.0-1.1 MB of live heap per kept Frame, so a
+// corridor1-size map is 1.45 / 1.73 GB) stays within the corridor1 baseline peak
+// (DESIGN "Acceptance, multi-map and global BA (Phase 3, 0.11.0)").
+TEST_F(MapperAtlasTest, DefaultOptions) {
+    const MapperOptions options;
+    EXPECT_EQ(options.atlas.min_frames_to_keep, 10u);
+    EXPECT_EQ(options.atlas.merge_window, 25u);
+    EXPECT_FALSE(options.atlas.keep_lost_maps);
+    EXPECT_EQ(options.atlas.max_old_maps, 1u);
+}
+
 TEST_F(MapperAtlasTest, RejectsZeroMaxOldMaps) {
     MapperOptions options;
     options.atlas.max_old_maps = 0;
@@ -5075,6 +5088,9 @@ protected:
     // B, R0..R3 back in region A), active. Frame ids: map 1 0..9, map 2
     // 10..19, map 3 20..27.
     void BuildThreeMapScene() {
+        // Two inactive maps at once: the default cap (1, plan 03-14) would
+        // discard map 2 when it is set aside.
+        MapperTestAccess::SetAtlasLimits(mapper_, AtlasOptions{}.min_frames_to_keep, /*max_old_maps=*/2);
         MakeRegions();
         const geometry::RigidTransformation T_world_b = MiddlePose(0);
         for (size_t j = 0; j < kMapOneFrames; ++j) {

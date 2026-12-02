@@ -176,7 +176,7 @@ TEST(RelocalizationOptionsTest, SpecDefaults) {
     EXPECT_DOUBLE_EQ(options.first_pass_max_distance, 100.0);
     EXPECT_DOUBLE_EQ(options.second_pass_window, 3.0);
     EXPECT_DOUBLE_EQ(options.second_pass_max_distance, 64.0);
-    EXPECT_EQ(options.max_candidates, 10u);
+    EXPECT_EQ(options.max_candidates, 16u);
     EXPECT_EQ(options.pnp_solver, geometry::PnpSolver::LambdaTwistP3P);
     EXPECT_DOUBLE_EQ(options.post_relocalization_seconds, 1.0);
     EXPECT_EQ(options.post_relocalization_min_inliers, 50u);

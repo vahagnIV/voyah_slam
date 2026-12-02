@@ -72,10 +72,14 @@ struct RelocalizationOptions {
     double second_pass_max_distance = 64.0;
     // Per attempt only the best this many candidate groups over all searched
     // maps are verified (D-11; ORB-SLAM3 has no cap). Must be > 0 (the Tracker
-    // throws std::invalid_argument for 0). 10 is the TODO's example and
-    // RESEARCH A5; plan 03-14 re-derives it from the corridor1 candidate
-    // counts.
-    size_t max_candidates = 10;
+    // throws std::invalid_argument for 0). 16 is twice the largest candidate
+    // count before the cap that corridor1 produced (plan 03-14: 8 in 16 runs of
+    // the blackout studies, 7 with the P3P default; the mean is 1.6) so the cap
+    // never binds there, and a full cap stays well inside about 100 ms per
+    // attempt: measured 6-7 ms per attempt with a candidate plus 0.8-1.1 ms per
+    // candidate and 1.0-1.1 ms per candidate that reaches the RANSAC, about 40
+    // ms with 16 (DESIGN "Acceptance, multi-map and global BA (Phase 3, 0.11.0)").
+    size_t max_candidates = 16;
     // The minimal solver inside the RANSAC rounds. LambdaTwistP3P (ORB-SLAM3
     // uses MLPnP) is the default; MLPnP is written from the paper and chosen
     // only by the D-15 comparison (plan 03-13), which decides at a user
