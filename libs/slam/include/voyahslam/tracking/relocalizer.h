@@ -69,6 +69,12 @@ struct RelocalizationOptions {
     size_t min_second_pass_inliers = 30;
     double second_pass_window = 3.0;
     double second_pass_max_distance = 64.0;
+    // Per attempt only the best this many candidate groups over all searched
+    // maps are verified (D-11; ORB-SLAM3 has no cap). Must be > 0 (the Tracker
+    // throws std::invalid_argument for 0). 10 is the TODO's example and
+    // RESEARCH A5; plan 03-14 re-derives it from the corridor1 candidate
+    // counts.
+    size_t max_candidates = 10;
 };
 
 // The residual model of pose optimization against map points: raw pixels,
@@ -124,22 +130,24 @@ struct RelocalizationCandidateRef {
 };
 
 struct RelocalizationSelection {
-    // By group score descending. Equal scores keep the order of the maps, and
-    // within a map the order of its groups.
+    // By group score descending, at most max_candidates of them. Equal scores
+    // keep the order of the maps, and within a map the order of its groups.
     std::vector<RelocalizationCandidateRef> candidates;
-    // How many groups passed the cut.
+    // How many groups passed the cut (candidates.size() without the cap).
     size_t num_before_cap = 0;
 };
 
 // The cross-map half of the candidate selection (D-11): the groups of every
 // map (`per_map`, from RelocalizationCandidateGroups) are cut against the
 // best group score over all maps (groups below min_group_score_ratio x the
-// best are dropped; a group at exactly the ratio is kept) and ranked by
-// score. The scores are comparable across maps: each is a sum of bow::Score
+// best are dropped; a group at exactly the ratio is kept), ranked by score
+// and capped to the best `max_candidates` (a cap of exactly the number of
+// groups keeps them all). The scores are comparable across maps: each is a sum of bow::Score
 // of the same query BowVector against Frames' BowVectors, which do not depend
 // on the database holding them.
 [[nodiscard]] RelocalizationSelection SelectRelocalizationCandidates(
-    const std::vector<std::vector<RelocalizationGroup>>& per_map, double min_group_score_ratio);
+    const std::vector<std::vector<RelocalizationGroup>>& per_map, double min_group_score_ratio,
+    size_t max_candidates);
 
 // Spec section 4.2 (ORB-SLAM3 DetectRelocalizationCandidates, after the
 // database query) over one map: the grouping (RelocalizationCandidateGroups),
@@ -158,12 +166,12 @@ struct RelocalizationResult {
     std::vector<int64_t> matches;  // per (left) feature: inlier MapPointId value or -1
     size_t inliers = 0;
     // How far the attempt got (also on failure).
-    size_t num_candidates = 0;  // after grouping
+    size_t num_candidates = 0;  // after grouping and the max_candidates cap
     size_t num_matched_candidates = 0;  // with >= min_bow_matches SearchByBoW matches
     size_t num_hypotheses = 0;          // RANSAC poses that went to verification
     size_t best_verified_inliers = 0;   // most inliers a verification reached
-    // Candidate groups that passed the cut over all maps (D-11: what the cap
-    // on the verified candidates is derived from).
+    // Candidate groups that passed the cut over all maps, before the
+    // max_candidates cap (D-11: what the cap is derived from).
     size_t num_candidates_before_cap = 0;
 };
 
@@ -209,8 +217,8 @@ template <typename TFeatureExtractor>
 // BowVector, each with its own min_common_words_ratio threshold (relative to
 // that database's best Frame); step 2 groups each map's hits with that map's
 // covisibility, then cuts against the best group score over all maps and
-// ranks all groups together (SelectRelocalizationCandidates); candidates are
-// verified in that order. Each carries its map's replica through SearchByBoW,
+// ranks all groups together, and only the first options.max_candidates are
+// verified, in that order (SelectRelocalizationCandidates). Each carries its map's replica through SearchByBoW,
 // the optimizations and the projection passes.
 // Equal group scores keep the order of `maps`, so the caller decides which
 // map wins a tie (the Tracker passes the active map first). A null replica

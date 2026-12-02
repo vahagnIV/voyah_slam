@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -173,6 +174,7 @@ TEST(RelocalizationOptionsTest, SpecDefaults) {
     EXPECT_DOUBLE_EQ(options.first_pass_max_distance, 100.0);
     EXPECT_DOUBLE_EQ(options.second_pass_window, 3.0);
     EXPECT_DOUBLE_EQ(options.second_pass_max_distance, 64.0);
+    EXPECT_EQ(options.max_candidates, 10u);
     EXPECT_DOUBLE_EQ(options.post_relocalization_seconds, 1.0);
     EXPECT_EQ(options.post_relocalization_min_inliers, 50u);
 }
@@ -225,6 +227,33 @@ TEST_F(RelocalizationTest, RelocalizesInInactiveMap) {
     // A alone does not hold it.
     const RelocalizationResult in_a = RelocalizeIn({{map::MapId{2}, &map_a}}, measurement, options);
     EXPECT_FALSE(in_a.success);
+}
+
+TEST_F(RelocalizationTest, CapVerifiesTopGroupsAcrossMaps) {
+    // The map of the place is listed second, so the cap is not the first
+    // map's candidates; its group scores best over both maps.
+    const auto sequence = LongStereoSequence();
+    MapThenBlackOut(sequence);
+    const MappedScene scene_a(LongStereoSequence(/*seed=*/2));
+    const MapReplica<Extractor>& map_a = scene_a.replica();
+    const MapReplica<Extractor>& map_b = TrackerTestAccess::MapReplica(tracker_);
+    const std::vector<RelocalizationMap<Extractor>> maps = {{map::MapId{2}, &map_a}, {map::MapId{1}, &map_b}};
+    const auto& measurement = sequence.frames[kResumeFrame].measurement;
+    RelocalizationOptions options = RelocalizingOptions().relocalization;
+    options.min_group_score_ratio = 0.0;  // every group passes the cut
+
+    // Uncapped: every group of both maps goes to verification.
+    const RelocalizationResult uncapped = RelocalizeIn(maps, measurement, options);
+    ASSERT_TRUE(uncapped.success);
+    EXPECT_GE(uncapped.num_candidates_before_cap, 2u);
+    EXPECT_EQ(uncapped.num_candidates, uncapped.num_candidates_before_cap);
+
+    options.max_candidates = 1;
+    const RelocalizationResult capped = RelocalizeIn(maps, measurement, options);
+    EXPECT_EQ(capped.num_candidates_before_cap, uncapped.num_candidates_before_cap);
+    EXPECT_EQ(capped.num_candidates, 1u);
+    ASSERT_TRUE(capped.success);
+    EXPECT_EQ(capped.map_id, map::MapId{1});
 }
 
 // The left features of `frame` (the mapped appearance) as a monocular
@@ -448,6 +477,88 @@ TEST(RelocalizationCandidatesTest, NeighboursBeyondTheLimitDoNotCount) {
     // With two neighbours, 1's group (0.4) wins.
     EXPECT_EQ(RelocalizationCandidates(hits, covisibility, 2, 0.9),
               (std::vector<map::FrameId>{map::FrameId{1}}));
+}
+
+TEST(RelocalizationCandidatesTest, GlobalCutDropsWeakMapGroups) {
+    // The weak map's groups lead their own map (0.5 is at least 0.75 x 0.5)
+    // but fall below 0.75 x the strong map's best (1.0); the strong map's
+    // second group, at exactly 0.75, is kept.
+    const std::vector<std::vector<RelocalizationGroup>> per_map = {
+        {{map::FrameId{1}, 1.0}, {map::FrameId{2}, 0.75}},
+        {{map::FrameId{10}, 0.5}, {map::FrameId{11}, 0.25}},
+    };
+
+    const RelocalizationSelection selection = SelectRelocalizationCandidates(per_map, 0.75, 100);
+
+    ASSERT_EQ(selection.candidates.size(), 2u);
+    EXPECT_EQ(selection.candidates[0].map_index, 0u);
+    EXPECT_EQ(selection.candidates[0].frame, map::FrameId{1});
+    EXPECT_EQ(selection.candidates[1].frame, map::FrameId{2});
+    EXPECT_EQ(selection.num_before_cap, 2u);
+    // The same groups alone in their map keep their leader.
+    const RelocalizationSelection weak_alone = SelectRelocalizationCandidates({per_map[1]}, 0.75, 100);
+    ASSERT_EQ(weak_alone.candidates.size(), 1u);
+    EXPECT_EQ(weak_alone.candidates[0].frame, map::FrameId{10});
+}
+
+TEST(RelocalizationCandidatesTest, ExactlyMaxCandidatesAllKept) {
+    // N groups above the cut (scores 1.0 down to 0.75, the last at exactly
+    // 0.75 x the best) over two maps.
+    const auto groups = [](size_t n) {
+        std::vector<std::vector<RelocalizationGroup>> per_map(2);
+        for (size_t i = 0; i < n; ++i) {
+            per_map[i % 2].push_back({map::FrameId{static_cast<uint32_t>(i + 1)},
+                                      1.0 - 0.25 * static_cast<double>(i) / static_cast<double>(n - 1)});
+        }
+        return per_map;
+    };
+    const size_t n = 4;
+
+    // max_candidates == N: all N, by score.
+    RelocalizationSelection selection = SelectRelocalizationCandidates(groups(n), 0.75, n);
+    ASSERT_EQ(selection.candidates.size(), n);
+    EXPECT_EQ(selection.num_before_cap, n);
+    for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(selection.candidates[i].frame, map::FrameId{static_cast<uint32_t>(i + 1)});
+    }
+    EXPECT_DOUBLE_EQ(selection.candidates.back().score, 0.75);  // exactly at the cut: kept
+
+    // N + 1 groups with max_candidates N: the lowest-scoring one is dropped.
+    selection = SelectRelocalizationCandidates(groups(n + 1), 0.75, n);
+    ASSERT_EQ(selection.candidates.size(), n);
+    EXPECT_EQ(selection.num_before_cap, n + 1);
+    EXPECT_EQ(selection.candidates.back().frame, map::FrameId{static_cast<uint32_t>(n)});
+
+    // A cap of 1 keeps the best group only.
+    selection = SelectRelocalizationCandidates(groups(n), 0.75, 1);
+    ASSERT_EQ(selection.candidates.size(), 1u);
+    EXPECT_EQ(selection.candidates[0].frame, map::FrameId{1});
+    EXPECT_EQ(selection.num_before_cap, n);
+}
+
+TEST(RelocalizationCandidatesTest, EqualScoresKeepListOrder) {
+    // Equal scores: the maps in list order, then each map's groups in order.
+    const std::vector<std::vector<RelocalizationGroup>> per_map = {
+        {{map::FrameId{5}, 0.5}, {map::FrameId{6}, 0.5}},
+        {{map::FrameId{1}, 0.5}, {map::FrameId{2}, 0.5}},
+    };
+
+    const RelocalizationSelection selection = SelectRelocalizationCandidates(per_map, 0.75, 3);
+
+    ASSERT_EQ(selection.candidates.size(), 3u);
+    EXPECT_EQ(selection.candidates[0].frame, map::FrameId{5});
+    EXPECT_EQ(selection.candidates[1].frame, map::FrameId{6});
+    EXPECT_EQ(selection.candidates[2].frame, map::FrameId{1});
+    EXPECT_EQ(selection.candidates[2].map_index, 1u);
+    EXPECT_EQ(selection.num_before_cap, 4u);
+}
+
+TEST(TrackerOptionsTest, ZeroMaxCandidatesThrows) {
+    TrackerOptions options;
+    options.relocalization.max_candidates = 0;
+    EXPECT_THROW(TTracker{options}, std::invalid_argument);
+    options.relocalization.max_candidates = 1;
+    EXPECT_NO_THROW(TTracker{options});
 }
 
 } // namespace

@@ -505,13 +505,19 @@ auto Tracker<TFeatureExtractor>::TryRelocalize(const TMeasurement& measurement)
     }
     RelocalizationResult relocalized = Relocalize(map_replica(), measurement, *vocabulary_,
                                                   options_.relocalization, Refinement(), options_.matcher);
+    // The counts before and after the max_candidates cap are what plan 03-14
+    // derives the cap from.
     if (!relocalized.success) {
-        log_->debug("relocalization failed: {} candidates, {} with BoW matches, {} hypotheses, best {} inliers",
-                    relocalized.num_candidates, relocalized.num_matched_candidates,
-                    relocalized.num_hypotheses, relocalized.best_verified_inliers);
+        log_->debug("relocalization failed: {} candidates ({} before the cap), {} with BoW matches, "
+                    "{} hypotheses, best {} inliers",
+                    relocalized.num_candidates, relocalized.num_candidates_before_cap,
+                    relocalized.num_matched_candidates, relocalized.num_hypotheses,
+                    relocalized.best_verified_inliers);
         return std::nullopt;
     }
-    log_->debug("relocalization: Frame {}, {} inliers", relocalized.frame.value, relocalized.inliers);
+    log_->debug("relocalization: Frame {}, {} inliers ({} candidates, {} before the cap)",
+                relocalized.frame.value, relocalized.inliers, relocalized.num_candidates,
+                relocalized.num_candidates_before_cap);
     PoseResult pose;
     pose.T_cw = relocalized.T_cw;
     pose.matches = std::move(relocalized.matches);

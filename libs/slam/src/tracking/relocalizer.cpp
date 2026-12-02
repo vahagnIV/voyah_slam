@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -156,7 +157,7 @@ std::vector<RelocalizationGroup> RelocalizationCandidateGroups(const std::vector
 }
 
 RelocalizationSelection SelectRelocalizationCandidates(const std::vector<std::vector<RelocalizationGroup>>& per_map,
-                                                       double min_group_score_ratio) {
+                                                       double min_group_score_ratio, size_t max_candidates) {
     std::vector<RelocalizationCandidateRef> ranked;
     double best_group_score = 0.0;
     for (size_t map_index = 0; map_index < per_map.size(); ++map_index) {
@@ -180,6 +181,9 @@ RelocalizationSelection SelectRelocalizationCandidates(const std::vector<std::ve
         selection.candidates.push_back(candidate);
     }
     selection.num_before_cap = selection.candidates.size();
+    if (selection.candidates.size() > max_candidates) {
+        selection.candidates.resize(max_candidates);
+    }
     return selection;
 }
 
@@ -187,7 +191,8 @@ std::vector<map::FrameId> RelocalizationCandidates(const std::vector<bow::Databa
                                                    const map::CovisibilityIndex& covisibility,
                                                    size_t group_neighbours, double min_group_score_ratio) {
     const RelocalizationSelection selection = SelectRelocalizationCandidates(
-        {RelocalizationCandidateGroups(hits, covisibility, group_neighbours)}, min_group_score_ratio);
+        {RelocalizationCandidateGroups(hits, covisibility, group_neighbours)}, min_group_score_ratio,
+        std::numeric_limits<size_t>::max());
     std::vector<map::FrameId> candidates;
     candidates.reserve(selection.candidates.size());
     for (const RelocalizationCandidateRef& candidate : selection.candidates) {
@@ -244,7 +249,8 @@ RelocalizationResult Relocalize(const std::vector<RelocalizationMap<TFeatureExtr
     features::BowMatchOptions bow_options;
     bow_options.nn_ratio = options.nn_ratio;
     std::vector<Candidate<TFeatureExtractor>> candidates;
-    const RelocalizationSelection selection = SelectRelocalizationCandidates(groups, options.min_group_score_ratio);
+    const RelocalizationSelection selection = SelectRelocalizationCandidates(
+        groups, options.min_group_score_ratio, options.max_candidates);
     result.num_candidates = selection.candidates.size();
     result.num_candidates_before_cap = selection.num_before_cap;
     for (const RelocalizationCandidateRef& ref : selection.candidates) {

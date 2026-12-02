@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 #include <voyahslam/bow/vocabulary.h>
@@ -169,10 +170,15 @@ public:
     using TSharedMeasurement = features::TSharedMeasurement<TFeatureExtractor>;
 
     // `vocabulary` (may be null) is immutable and shared read-only with the
-    // Mapper.
+    // Mapper. Throws std::invalid_argument when options.relocalization.
+    // max_candidates is 0.
     explicit Tracker(TrackerOptions options = {},
                      std::shared_ptr<const bow::Vocabulary<TFeatureExtractor>> vocabulary = nullptr)
-        : EventNode("Tracker"), options_(options), vocabulary_(std::move(vocabulary)) {}
+        : EventNode("Tracker"), options_(options), vocabulary_(std::move(vocabulary)) {
+        if (options_.relocalization.max_candidates == 0) {
+            throw std::invalid_argument("TrackerOptions::relocalization.max_candidates must be at least 1");
+        }
+    }
     // Stops the worker before any member it uses is destroyed.
     ~Tracker();
 
