@@ -307,6 +307,11 @@ build/build/Release/examples/full_slam/binocular_full_slam <dataset_root> [optio
 - `--reloc_max_candidates=N`: relocalization verifies at most the N best-scoring candidate Frames
   per attempt, across all searched maps (N >= 1). Default: the library's (10); 0 is rejected
   ("Error: ...", exit 1)
+- `--pnp_solver=p3p|mlpnp`: the minimal PnP solver of relocalization's RANSAC: Lambda Twist P3P
+  (the default) or MLPnP (written from the paper; 6 points, bearing covariances). Anything else
+  prints the usage and exits with 1. Without the flag the library's default applies. The Tracker's
+  debug lines for each relocalization attempt end in `in X ms`, so the two solvers can be compared
+  on blackout runs (`--drop_frames`; `docs/DESIGN.md` "MLPnP study (Phase 3, M6)")
 - `--loop_csv <file>`: with `--loop_closing`, write the loop diagnosis as CSV: one row per loop or
   merge candidate the LoopCloser evaluated (`candidate`, with the counts of every gate it reached,
   the drift residual and the gate that rejected it), per published loop (`detected`) and per

@@ -27,6 +27,7 @@
 #include <voyahslam/events/loop_candidates.h>
 #include <voyahslam/events/loop_detected.h>
 #include <voyahslam/events/loop_rejected.h>
+#include <voyahslam/geometry/pnp.h>
 #include <voyahslam/mapping/map_follower.h>
 #include <voyahslam/mapping/map_snapshot.h>
 #include <voyahslam/mapping/mapper.h>
@@ -76,6 +77,8 @@ struct Options {
     bool keep_lost_maps = false;
     std::optional<size_t> max_old_maps;          // AtlasOptions::max_old_maps
     std::optional<size_t> reloc_max_candidates;  // RelocalizationOptions::max_candidates
+    // Minimal PnP solver of relocalization (D-15 comparison); empty: the library's default (P3P).
+    std::optional<geometry::PnpSolver> pnp_solver;  // RelocalizationOptions::pnp_solver
 
     // True if `frame` lies in any of the --drop_frames ranges.
     [[nodiscard]] bool Drops(size_t frame) const {
@@ -125,13 +128,15 @@ inline std::optional<size_t> ParseCount(const std::string& text) {
 // Usage: <program> <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]
 //                  [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]
 //                  [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]
-//                  [--max_old_maps=N] [--reloc_max_candidates=N] [--loop_csv <file>] [--loop_dry_run]
+//                  [--max_old_maps=N] [--reloc_max_candidates=N] [--pnp_solver=p3p|mlpnp]
+//                  [--loop_csv <file>] [--loop_dry_run]
 inline Options ParseOptions(int argc, char** argv) {
     auto usage = [argv]() {
         std::cerr << "Usage: " << argv[0] << " <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]"
                   << " [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]"
                   << " [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]"
-                  << " [--max_old_maps=N] [--reloc_max_candidates=N] [--loop_csv <file>] [--loop_dry_run]\n"
+                  << " [--max_old_maps=N] [--reloc_max_candidates=N] [--pnp_solver=p3p|mlpnp]"
+                  << " [--loop_csv <file>] [--loop_dry_run]\n"
                   << "  --rate=R                  playback speed (1 = real time, 0 = as fast as possible)\n"
                   << "  --max-frames=N            stop after N frames\n"
                   << "  --show                    show frames with keypoints (q / Esc to quit)\n"
@@ -148,6 +153,8 @@ inline Options ParseOptions(int argc, char** argv) {
                   << "  --max_old_maps=N          most inactive maps kept at a time, N >= 1 (default: the library's)\n"
                   << "  --reloc_max_candidates=N  relocalization candidates verified per attempt, N >= 1"
                   << " (default: the library's)\n"
+                  << "  --pnp_solver=p3p|mlpnp    minimal PnP solver of relocalization: Lambda Twist P3P or MLPnP"
+                  << " (default: the library's, p3p)\n"
                   << "  --loop_csv <file>         write loop candidates, detections and rejections (CSV; needs --loop_closing)\n"
                   << "  --loop_dry_run            measurement mode: attempt every loop and merge correction, measure,"
                   << " discard (needs --loop_closing)\n";
@@ -202,6 +209,15 @@ inline Options ParseOptions(int argc, char** argv) {
         } else if (arg.rfind("--reloc_max_candidates=", 0) == 0) {
             options.reloc_max_candidates = ParseCount(arg.substr(23));
             if (!options.reloc_max_candidates) usage();
+        } else if (arg.rfind("--pnp_solver=", 0) == 0) {
+            const std::string name = arg.substr(13);
+            if (name == "p3p") {
+                options.pnp_solver = geometry::PnpSolver::LambdaTwistP3P;
+            } else if (name == "mlpnp") {
+                options.pnp_solver = geometry::PnpSolver::Mlpnp;
+            } else {
+                usage();  // anything else
+            }
         } else if (arg.rfind("--", 0) == 0 || !options.dataset.empty()) {
             usage();
         } else {

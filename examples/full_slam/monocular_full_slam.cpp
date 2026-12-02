@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
         if (options.reloc_max_candidates) {
             tracker_options.relocalization.max_candidates = *options.reloc_max_candidates;
         }
+        if (options.pnp_solver) tracker_options.relocalization.pnp_solver = *options.pnp_solver;
         global_ba::GlobalBaOptions gba_options{.enabled = options.global_ba};
         if (options.gba_time_budget_s) {  // without the flag the library's default applies
             gba_options.time_budget_s = *options.gba_time_budget_s;
