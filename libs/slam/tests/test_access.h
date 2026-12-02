@@ -257,6 +257,23 @@ struct TrackerTestAccess {
     static const std::vector<int64_t>& LastMatches(const Tracker<TFeatureExtractor>& tracker) {
         return tracker.last_matches();
     }
+    // Relocalization attempts that searched at least one map.
+    template <typename TFeatureExtractor>
+    static size_t NumRelocalizationAttempts(const Tracker<TFeatureExtractor>& tracker) {
+        return tracker.num_relocalization_attempts_;
+    }
+    // The inactive map a RelocalizedInMap request is waiting on, if any.
+    template <typename TFeatureExtractor>
+    static std::optional<map::MapId> AwaitingReactivation(const Tracker<TFeatureExtractor>& tracker) {
+        return tracker.awaiting_reactivation_;
+    }
+    // The maps one relocalization attempt would search now, in search order.
+    template <typename TFeatureExtractor>
+    static std::vector<map::MapId> SearchableMapIds(const Tracker<TFeatureExtractor>& tracker) {
+        std::vector<map::MapId> ids;
+        for (const auto& searched : tracker.SearchableMaps()) ids.push_back(searched.map_id);
+        return ids;
+    }
 };
 
 }  // namespace voyahslam::tracking

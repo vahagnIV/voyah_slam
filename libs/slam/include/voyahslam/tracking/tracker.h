@@ -119,7 +119,8 @@ struct TrackerTestAccess;
 // final inliers) and, as its stage, the initial pose's source.
 //
 // Loss (spec section 2). With a vocabulary, RelocalizationOptions::enabled and
-// a map of more than min_map_frames_to_relocalize Frames, a failure enters RecentlyLost
+// an active map of more than min_map_frames_to_relocalize Frames (or, D-16
+// below, an old map worth searching), a failure enters RecentlyLost
 // (TrackingLost, final = false): each measurement tries relocalization
 // (relocalizer.h); a success resumes Tracking in the same map with the
 // velocity reset, and for post_relocalization_seconds from the relocalized
@@ -133,8 +134,9 @@ struct TrackerTestAccess;
 // searches the active map and every inactive map of the Atlas that has more
 // than min_map_frames_to_relocalize Frames, together (the list Relocalize;
 // the active map first, then the others by ascending MapId); a young active
-// map (at most that many Frames) is not searched. A winner in the active map
-// continues as above. A winner in
+// map (at most that many Frames) is not searched. A failure also enters
+// RecentlyLost, not Lost, when the active map is young but some inactive map is
+// searchable (D-16). A winner in the active map continues as above. A winner in
 // an inactive map B publishes RelocalizedInMap (map_id = the map the Tracker is
 // lost in, target_map = B), keeps the state RecentlyLost and waits: no
 // relocalization attempt while the request is open (only the timeout runs). The
@@ -336,6 +338,10 @@ private:
     // has more than min_map_frames_to_relocalize Frames, then every other map of
     // the Atlas above that size by ascending MapId.
     [[nodiscard]] std::vector<RelocalizationMap<TFeatureExtractor>> SearchableMaps() const;
+    // Whether an inactive map of the Atlas has more than
+    // min_map_frames_to_relocalize Frames (D-16: it makes a young active map
+    // worth a RecentlyLost window).
+    [[nodiscard]] bool AnySearchableOldMap() const;
     // Relocalization over SearchableMaps() (spec section 4, Relocalize). A winner
     // in the active map: the local-map step; the reference is the matched Frame,
     // the stage Relocalization. A winner in another map: asks the Mapper to
@@ -385,6 +391,8 @@ private:
     // The inactive map a RelocalizedInMap asked the Mapper to reactivate, while
     // the answer is awaited (no relocalization attempt meanwhile).
     std::optional<map::MapId> awaiting_reactivation_;
+    // Relocalization attempts that searched at least one map, in total.
+    size_t num_relocalization_attempts_ = 0;
     std::chrono::steady_clock::time_point last_info_log_{};
 
     CLASS_LOGGER(Tracker);

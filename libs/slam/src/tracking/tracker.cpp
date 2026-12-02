@@ -331,8 +331,12 @@ void Tracker<TFeatureExtractor>::TrackMeasurement(TMeasurement& measurement) {
     velocity_.reset();
     const double timestamp = TimestampOf(measurement);
     // State first: whoever observes TrackingLost also observes the new state.
+    // RecentlyLost when the active map is worth searching, or (D-16) when it is
+    // young but an old map is: the young map then waits, unsearched, for the
+    // old one to be found.
     if (vocabulary_ && options_.relocalization.enabled &&
-        map_replica().num_keyframes() > options_.relocalization.min_map_frames_to_relocalize) {
+        (map_replica().num_keyframes() > options_.relocalization.min_map_frames_to_relocalize ||
+         AnySearchableOldMap())) {
         recently_lost_since_ = timestamp;
         SetState(TrackerState::RecentlyLost);
         PublishTrackingLost(timestamp, /*final=*/false);
@@ -527,6 +531,17 @@ auto Tracker<TFeatureExtractor>::SearchableMaps() const -> std::vector<Relocaliz
 }
 
 template <typename TFeatureExtractor>
+bool Tracker<TFeatureExtractor>::AnySearchableOldMap() const {
+    const size_t min_frames = options_.relocalization.min_map_frames_to_relocalize;
+    for (const map::MapId id : atlas_.map_ids()) {
+        if (id != atlas_.active_map() && atlas_.map(id)->num_keyframes() > min_frames) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename TFeatureExtractor>
 auto Tracker<TFeatureExtractor>::TryRelocalize(const TMeasurement& measurement)
     -> std::optional<PoseResult> {
     if (!vocabulary_ || !options_.relocalization.enabled) {
@@ -536,6 +551,7 @@ auto Tracker<TFeatureExtractor>::TryRelocalize(const TMeasurement& measurement)
     if (maps.empty()) {
         return std::nullopt;
     }
+    ++num_relocalization_attempts_;
     RelocalizationResult relocalized = Relocalize(maps, measurement, *vocabulary_, options_.relocalization,
                                                   Refinement(), options_.matcher);
     // The counts before and after the max_candidates cap are what plan 03-14
