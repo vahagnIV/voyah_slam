@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
 status: executing
-stopped_at: Completed 03-10-PLAN.md
-last_updated: "2026-12-02T06:00:20.297Z"
+stopped_at: Completed 03-11-PLAN.md
+last_updated: "2026-12-02T06:55:38.125Z"
 last_activity: 2026-11-17
 last_activity_desc: Phase 03 execution started
-state_head: 9b84627db98f61c45b9f2a49a0657eeea5a8df13
+state_head: afd6a9c63f949e09917ee5f53ab9193362d386c2
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 46
+  completed_plans: 47
   percent: 29
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 ## Current Position
 
 Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
-Plan: 11 of 15
+Plan: 12 of 15
 Status: Ready to execute
 Last activity: 2026-11-17 — Phase 03 execution started
 
@@ -103,6 +103,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 03 P08 | 18 min | 3 tasks | 13 files |
 | Phase 03 P09 | 13 min | 3 tasks | 9 files |
 | Phase 03 P10 | 53 min | 3 tasks | 7 files |
+| Phase 03 P11 | 53 min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -169,6 +170,8 @@ Recent decisions affecting current work:
 - [Phase 03]: D-15: SearchFromFrame has ORB-SLAM3's scale-distance gate (scale_slack, inclusive bounds)
 - [Phase 03]: D-16 [USER DECISION 2026-11-07]: a young active map opens the RecentlyLost window when an inactive map is searchable (strictly more than min_map_frames_to_relocalize Frames); the young map is not searched
 - [Phase 03]: Tracker handshake (plan 03-10): after RelocalizedInMap no relocalization attempt until the active map changes, the awaited map leaves the Atlas, or recently_lost_seconds elapse; no local-map check before the request (Open Question 5)
+- [Phase 03]: 03-11: mono second blackout frames 300-307, stereo 242-249; a short blackout starting before about mono frame 276 ends in the active map 2 (designed: higher-scoring recent Frames), so the position is chosen from measurements
+- [Phase 03]: 03-11: app flags --keep_lost_maps, --max_old_maps=N, --reloc_max_candidates=N, repeatable --drop_frames; corridor1_runs.sh column reactivations (21 columns); smoke atlas_smoke_stereo discarded an 8-Frame map 1, no reactivation (plan 03-14 needs a later first blackout)
 
 ### Pending Todos
 
@@ -198,6 +201,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-02T06:00:20.234Z
-Stopped at: Completed 03-10-PLAN.md
+Last session: 2026-12-02T06:55:38.008Z
+Stopped at: Completed 03-11-PLAN.md
 Resume file: None
