@@ -1038,9 +1038,26 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       03-12 (D-15): `geometry::SolveMlpnp` written from the paper (no ported
       code), `PnpOptions::solver` and `RelocalizationOptions::pnp_solver`
       (default Lambda Twist P3P), per-attempt time in the Tracker's
-      relocalization debug lines. Still open: the recall and time comparison
-      on corridor1 blackouts (plan 03-13) and the user's decision on the
-      default.
+      relocalization debug lines. Measured in plan 03-13 (DESIGN "MLPnP study
+      (Phase 3, M6)", 4 labels x 2 runs, 10 blackouts of 1.5 s per run):
+      recoveries P3P 20 of 37, MLPnP 22 of 37 (equal within the run-to-run
+      spread of 7 in 36), ATE equal, MLPnP about 3 ms (30 percent) slower per
+      failing RANSAC attempt; the failures are before the solver (1 or 2
+      candidates, no BoW match). Proposal: P3P stays the default, MLPnP an
+      option. Decision pending (plan 03-13 checkpoint); plan 03-14 applies it
+      and closes this item either way.
+- [ ] **Relocalization after a short blackout fails about half the time on
+      corridor1** (plan 03-13 study, no loop closing, no `--keep_lost_maps`):
+      17 of 37 blackouts of 1.5 s with P3P and 15 of 37 with MLPnP were not
+      recovered inside the 5 s window, the first three (frames 500, 1000,
+      1500) in nearly every run, both modes. In the failed attempts the
+      Tracker had 1 or 2 candidate Frames (young map) and 75 to 85 percent
+      found no candidate with 15 BoW matches (`min_bow_matches`), so the
+      solver never ran. Not the PnP solver; look at the candidate rules, the
+      BoW threshold and what the camera sees when it returns. Unmeasured:
+      whether the same blackouts are recovered with the Atlas options
+      (`--keep_lost_maps`) or on a longer-lived map. Candidate for plan 03-14
+      or a later phase; decide after the MLPnP decision.
 - [x] **Cap the relocalization candidates:** done in plan 03-09 (D-11):
       `RelocalizationOptions::max_candidates` (10) bounds the verified
       groups per attempt over all searched maps (DESIGN "Relocalization and

@@ -2552,8 +2552,8 @@ minimal solver inside `SolvePnPRansac`: MLPnP samples 6 points and the adaptive
 iteration count uses w^6; scoring, the inlier test and determinism per seed are
 unchanged, and with the default every PnP, relocalization and Slam result is
 bit for bit as before. `RelocalizationOptions::pnp_solver` passes it from the
-relocalizer. **P3P stays the default until the corridor1 comparison (plan
-03-13) and the user decide.** Every attempt's wall time is in the Tracker's
+relocalizer. **P3P stays the default until the user decides on the corridor1
+comparison (plan 03-13; the result is the next subsection).** Every attempt's wall time is in the Tracker's
 debug lines (`relocalization failed: ... best N inliers in X ms`,
 `relocalization: map M Frame F, N inliers (...) in X ms`), the time-per-attempt
 input of the study. Measured on synthetic data (`MlpnpTest.*`, fisheye, 100
@@ -2564,6 +2564,106 @@ weights cut the mean rotation error from 0.371 to 0.028 deg. Tests:
 `MlpnpTest.{RansacWithMlpnpRecoversPose, ExactDataRecoversPose,
 PlanarSceneRecoversPose, NoisyAccuracyComparableToP3P, CovarianceWeightsMatter,
 DegenerateInputFails}`, `RelocalizationMlpnpTest.RelocalizesIntoSameMapWithMlpnp`.
+
+**MLPnP study (Phase 3, M6).** The D-15 comparison of MLPnP with Lambda Twist
+P3P on real corridor1 blackouts (plan 03-13). Result in plain words: **on
+corridor1 MLPnP is equal to P3P in how often a lost Tracker finds its place
+again, and slower when the solver runs.** The solver is rarely the step that
+decides.
+- **Setup.** Code at commit `b05f539` (`--pnp_solver=p3p|mlpnp`, the apps'
+  flag; everything else the library's defaults, no loop closing, no
+  `--keep_lost_maps`, Release, ORB 1500, `ORBvoc.bin`, `--rate=0`). Ten
+  blackouts of 30 frames (1.5 s, inside the 5 s window) per run:
+  `--drop_frames s:s+29` for s = 500, 1000, ..., 5000. Labels
+  `m6_{mono,stereo}_{p3p,mlpnp}` under `$VOYAHSLAM_RUNS`
+  (`~/data/voyahslam-runs/phase3`), 2 runs each, one at a time with nothing
+  else on the machine, in the order mono P3P, mono MLPnP, stereo P3P, stereo
+  MLPnP (2026-12-02 20:38 to 22:22, AC power, lid open; the journal has no
+  suspend between the 20:28 resume and the end of the runs). Smoke
+  `pnp_smoke_{p3p,mlpnp}` (stereo, 700 frames, blackout 400:430): both recover
+  at the first attempt after the blackout, 8.58 ms (P3P) and 9.22 ms (MLPnP).
+  Per-blackout data extracted from the app logs by a script kept with the plan
+  logs (a loss episode is `Tracking -> RecentlyLost` up to the next transition
+  out of it; it belongs to blackout i when the last tracked frame before it is
+  frame s-1; its first 29 attempts are on frames without features and cost 0
+  ms, every later attempt is a "real" one).
+- **Blackouts that count.** Of the 20 blackouts per mode and solver, 1 or 2
+  (always blackout 9, frame 4500) began while the Tracker was already
+  `RecentlyLost` (a natural loss after frame 4428 was still inside its 5 s
+  window, so that blackout started no loss of its own): n/a. The rest:
+
+| mode, solver | blackouts counted | recovered | at the first attempt | later (3 to 66 attempts) | attempts per recovery, mean (median) | real attempts | ms per attempt, mean / 95th pct |
+|---|---|---|---|---|---|---|---|
+| mono, P3P | 18 | 10 | 5 | 5 | 20.2 (7.5) | 774 | 9.08 / 11.42 |
+| mono, MLPnP | 19 | 11 | 4 | 7 | 27.3 (30) | 872 | 9.74 / 13.90 |
+| stereo, P3P | 19 | 10 | 4 | 6 (one after 3, five after 33 to 47) | 19.6 (18) | 840 | 8.09 / 10.73 |
+| stereo, MLPnP | 18 | 11 | 7 | 4 | 14.6 (1) | 661 | 9.16 / 13.06 |
+
+  Together: P3P recovers 20 of 37, MLPnP 22 of 37 (one more per mode).
+  Attempts until recovery count the successful one; a blackout that is not
+  recovered used the whole window (71 or 72 real attempts, then the Tracker is
+  `Lost` and the map is discarded). Per blackout (run 1 | run 2, R = recovered
+  after that many real attempts, L = not recovered, - = n/a):
+
+| blackout (frame) | 1 (500) | 2 (1000) | 3 (1500) | 4 (2000) | 5 (2500) | 6 (3000) | 7 (3500) | 8 (4000) | 9 (4500) | 10 (5000) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| mono P3P | L \| L | L \| L | L \| L | R1 \| R1 | R32 \| L | R1 \| R1 | L \| R50 | R1 \| R14 | - \| - | R36 \| R65 |
+| mono MLPnP | L \| L | L \| L | L \| L | R1 \| R1 | L \| R30 | R1 \| R1 | R52 \| R41 | R43 \| R8 | L \| - | R56 \| R66 |
+| stereo P3P | L \| L | L \| L | L \| L | R1 \| R1 | L \| L | R3 \| R1 | R47 \| L | R1 \| R33 | R38 \| - | R35 \| R36 |
+| stereo MLPnP | R1 \| L | L \| L | L \| L | R1 \| R1 | R32 \| L | R1 \| R1 | R50 \| L | R1 \| R1 | - \| - | R35 \| R36 |
+
+- **Recall: equal.** Between the two runs of the same solver the recovered /
+  not-recovered outcome of a blackout differs in 7 of 36 comparisons (the
+  runs are threaded and not bit-reproducible); between P3P and MLPnP it differs
+  in 10 of 72 (4 of 36 mono, 6 of 36 stereo). One more recovery per mode for
+  MLPnP is inside that run-to-run spread. After an unrecovered blackout the
+  map is discarded and the later blackouts meet a different map, so the
+  blackouts are not independent samples; with two runs per cell this study
+  can show a large gain, not a small one, and it shows none.
+- **Why the solver does not decide.** Of the failed relocalization attempts
+  that had at least one candidate (all losses of the eight runs, 5653 attempts)
+  only 15 to 24 percent had a candidate with 15 or more BoW matches, so the
+  RANSAC ran; only 1 to 2 percent produced a pose hypothesis; the best inlier
+  count of any failed attempt was 49. The failures are earlier: the young map
+  offers 1 or 2 candidate Frames (mean 1.6 per attempt) and BoW finds no
+  match among them. In 75 to 85 percent of the attempts with candidates the
+  solver does not run at all, and both solvers fail the same blackouts (the
+  first three in nearly every run).
+- **Time per attempt.** Attempts in which the solver did not run (no
+  BoW-matched candidate) cost the same with both solvers: mono 8.62 ms (P3P) and
+  8.67 ms (MLPnP), stereo 7.32 and 7.52 ms (all losses, 2 runs each), so the
+  runs are comparable (MLPnP always ran after P3P in its mode). Attempts in
+  which the RANSAC ran and failed: mono 9.70 ms (P3P, 277 attempts) against 12.46 ms (MLPnP, 451), stereo 9.21 ms (237)
+  against 12.44 ms (184): MLPnP costs about 3 ms (30 percent) more per
+  failing RANSAC attempt, 95th percentile 12.6 to 15.6 ms mono and 12.4 to
+  17.6 ms stereo. Successful attempts: mono 10.76 (13) against 10.32 ms (16),
+  stereo 9.21 (11) against 12.78 ms (11, one of 35.7 ms): too few to separate.
+  In the table above the pooled mean per real attempt is 7 to 13 percent higher
+  and the 95th percentile about 22 percent higher with MLPnP.
+- **Accuracy (ATE).** No difference. Mocap exists at the start and end of
+  corridor1 only. First map (the start room, the same until the first
+  blackout): mono P3P 0.0313 / 0.0319 m, MLPnP 0.0318 / 0.0315 m; stereo P3P
+  0.0345 / 0.0346 m, MLPnP 0.0348 / 0.0346 m (run 1 | run 2). The map that holds
+  the end room: mono P3P 0.0320 / 0.0320 m, MLPnP 0.0319 / 0.0318 m; stereo P3P
+  0.0419 / 0.0443 m, MLPnP 0.0456 / 0.0443 m. `summary.tsv` scores the largest
+  map only, which holds no mocap pose in 3 of the 4 mono runs (n/a there);
+  the figures above are `tools/ate.py --map` on the maps that do. Maps created
+  per run (a lost map is discarded): mono P3P 8 / 8, MLPnP 9 / 9; stereo P3P 6
+  / 8, MLPnP 7 / 8.
+- **Natural losses.** Losses that no blackout caused came on top: 2 to 8 per
+  run (mono more than stereo), often at the same frames for both solvers (the
+  last tracked frame 4428 or 4429 in all eight runs, 4222 in six).
+- **Proposal: P3P stays the default, MLPnP stays as an option.** Measured on
+  corridor1, MLPnP does not find a lost camera more often (22 against 20 of 37
+  blackouts, inside the run-to-run spread), and it costs about 3 ms more per
+  RANSAC attempt; the ATE is the same. Removing it would also be defensible (no
+  gain here, code to maintain), but the option costs nothing when unused and
+  corridor1's failures are earlier than the solver; keeping it leaves the
+  question open for later datasets (EuRoC, Phase 7). A larger finding, not
+  about the solver: just under half of all 1.5 s blackouts (17 of 37 with P3P,
+  15 of 37 with MLPnP) are not recovered inside the 5 s window with either solver; in the
+  failed attempts the Tracker had 1 or 2 candidate Frames and BoW found no
+  match. The decision is the user's (plan 03-13 checkpoint).
 
 **Deviations from ORB-SLAM3** (all in TODO): RANSAC is more permissive than
 ORB's effective settings (ORB: minimum inliers max(10, 0.5 · N), about 35
@@ -2577,6 +2677,9 @@ PnP sample can pass RANSAC (only exact collinearity is rejected; the
 **Apps.** `--drop_frames a:b` feeds frames a..b (inclusive, 0-based) as
 measurements without features at their own timestamps, to simulate a
 blackout; since plan 03-11 it may be given more than once (two blackouts).
+`--pnp_solver=p3p|mlpnp` (plan 03-13) sets
+`RelocalizationOptions::pnp_solver`; without it the library's default (P3P)
+applies.
 
 **Tests.** `voyah_algs`: `FrameDatabase`, `SearchByBoW`, `SolvePnPRansac`
 (above). `voyah_slam`: the motion-model gate, reference-Frame tracking of a
