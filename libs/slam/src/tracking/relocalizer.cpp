@@ -305,6 +305,7 @@ RelocalizationResult Relocalize(const std::vector<RelocalizationMap<TFeatureExtr
             pnp.confidence = options.ransac_confidence;
             pnp.min_inliers = options.ransac_min_inliers;
             pnp.seed = RansacSeed(timestamp, candidate.frame, round);
+            pnp.solver = options.pnp_solver;
             const geometry::PnpResult ransac =
                 geometry::SolvePnPRansac(current.camera(), candidate.world, candidate.pixels, candidate.sigmas, pnp);
             candidate.iterations += std::max(pnp.max_iterations, 1);

@@ -8,6 +8,7 @@
 #include <voyahslam/bow/vocabulary.h>
 #include <voyahslam/features/measurement.h>
 #include <voyahslam/features/projection_matcher.h>
+#include <voyahslam/geometry/pnp.h>
 #include <voyahslam/geometry/rigid_transformation.h>
 #include <voyahslam/map/covisibility_index.h>
 #include <voyahslam/map/frame_id.h>
@@ -75,6 +76,11 @@ struct RelocalizationOptions {
     // RESEARCH A5; plan 03-14 re-derives it from the corridor1 candidate
     // counts.
     size_t max_candidates = 10;
+    // The minimal solver inside the RANSAC rounds. LambdaTwistP3P (ORB-SLAM3
+    // uses MLPnP) is the default; MLPnP is written from the paper and chosen
+    // only by the D-15 comparison (plan 03-13), which decides at a user
+    // checkpoint whether the default changes.
+    geometry::PnpSolver pnp_solver = geometry::PnpSolver::LambdaTwistP3P;
 };
 
 // The residual model of pose optimization against map points: raw pixels,

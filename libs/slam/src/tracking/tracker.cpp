@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -552,21 +553,26 @@ auto Tracker<TFeatureExtractor>::TryRelocalize(const TMeasurement& measurement)
         return std::nullopt;
     }
     ++num_relocalization_attempts_;
+    const auto attempt_start = std::chrono::steady_clock::now();
     RelocalizationResult relocalized = Relocalize(maps, measurement, *vocabulary_, options_.relocalization,
                                                   Refinement(), options_.matcher);
+    // Wall time of the whole attempt (candidates, matching, RANSAC, verification), the
+    // time-per-attempt input of the PnP solver comparison (D-15, plan 03-13).
+    const double attempt_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attempt_start).count();
     // The counts before and after the max_candidates cap are what plan 03-14
     // derives the cap from.
     if (!relocalized.success) {
         log_->debug("relocalization failed: {} candidates ({} before the cap), {} with BoW matches, "
-                    "{} hypotheses, best {} inliers",
+                    "{} hypotheses, best {} inliers in {:.2f} ms",
                     relocalized.num_candidates, relocalized.num_candidates_before_cap,
                     relocalized.num_matched_candidates, relocalized.num_hypotheses,
-                    relocalized.best_verified_inliers);
+                    relocalized.best_verified_inliers, attempt_ms);
         return std::nullopt;
     }
-    log_->debug("relocalization: map {} Frame {}, {} inliers ({} candidates, {} before the cap)",
+    log_->debug("relocalization: map {} Frame {}, {} inliers ({} candidates, {} before the cap) in {:.2f} ms",
                 relocalized.map_id.value, relocalized.frame.value, relocalized.inliers,
-                relocalized.num_candidates, relocalized.num_candidates_before_cap);
+                relocalized.num_candidates, relocalized.num_candidates_before_cap, attempt_ms);
     if (relocalized.map_id != atlas_.active_map()) {
         // The place is in an old map: only the Mapper makes it active again. The
         // local-map check runs after the reactivation, inside that map.

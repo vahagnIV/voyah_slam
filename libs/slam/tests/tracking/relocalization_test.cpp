@@ -33,9 +33,10 @@ test::SyntheticStereoSequence LongStereoSequence(uint32_t seed = 1) {
 
 // The synthetic stereo sequence makes few Frames (3 by frame 20), so any map
 // may relocalize; otherwise the default relocalization options.
-TrackerOptions RelocalizingOptions() {
+TrackerOptions RelocalizingOptions(geometry::PnpSolver pnp_solver = geometry::PnpSolver::LambdaTwistP3P) {
     TrackerOptions options;
     options.relocalization.min_map_frames_to_relocalize = 0;
+    options.relocalization.pnp_solver = pnp_solver;
     return options;
 }
 
@@ -43,8 +44,9 @@ TrackerOptions RelocalizingOptions() {
 // feature pair.
 class RelocalizationTest : public TrackerTest {
 protected:
-    explicit RelocalizationTest(mapping::MapperOptions mapper_options = {})
-        : TrackerTest(std::move(mapper_options), RelocalizingOptions(), MakeRootVocabulary()) {}
+    explicit RelocalizationTest(mapping::MapperOptions mapper_options = {},
+                                geometry::PnpSolver pnp_solver = geometry::PnpSolver::LambdaTwistP3P)
+        : TrackerTest(std::move(mapper_options), RelocalizingOptions(pnp_solver), MakeRootVocabulary()) {}
 
     // Tracks frames 0..kMappedFrames-1 of `sequence`, then loses tracking
     // with kBlackout empty measurements at the next frames' timestamps.
@@ -175,6 +177,7 @@ TEST(RelocalizationOptionsTest, SpecDefaults) {
     EXPECT_DOUBLE_EQ(options.second_pass_window, 3.0);
     EXPECT_DOUBLE_EQ(options.second_pass_max_distance, 64.0);
     EXPECT_EQ(options.max_candidates, 10u);
+    EXPECT_EQ(options.pnp_solver, geometry::PnpSolver::LambdaTwistP3P);
     EXPECT_DOUBLE_EQ(options.post_relocalization_seconds, 1.0);
     EXPECT_EQ(options.post_relocalization_min_inliers, 50u);
 }
@@ -188,6 +191,30 @@ TEST_F(RelocalizationTest, RelocalizesIntoSameMap) {
 
     ExpectRelocalized(captured, sequence, kResumeFrame);
     // The Mapper kept its map throughout.
+    EXPECT_EQ(mapper_.current_map_id(), map::MapId{1});
+    EXPECT_GE(mapper_.num_keyframes(), num_frames);
+
+    // Tracking goes on from the relocalized pose.
+    const auto next = Feed(sequence.frames[kResumeFrame + 1].measurement);
+    ASSERT_EQ(next.size(), 1u);
+    EXPECT_EQ(next[0].type, events::EventType::FrameTracked);
+    EXPECT_EQ(next[0].map_id, map::MapId{1});
+}
+
+// The same scenario with MLPnP as the RANSAC's minimal solver (D-15).
+class RelocalizationMlpnpTest : public RelocalizationTest {
+protected:
+    RelocalizationMlpnpTest() : RelocalizationTest({}, geometry::PnpSolver::Mlpnp) {}
+};
+
+TEST_F(RelocalizationMlpnpTest, RelocalizesIntoSameMapWithMlpnp) {
+    const auto sequence = LongStereoSequence();
+    MapThenBlackOut(sequence);
+    const size_t num_frames = mapper_.num_keyframes();
+
+    const auto captured = Feed(sequence.frames[kResumeFrame].measurement);
+
+    ExpectRelocalized(captured, sequence, kResumeFrame);
     EXPECT_EQ(mapper_.current_map_id(), map::MapId{1});
     EXPECT_GE(mapper_.num_keyframes(), num_frames);
 

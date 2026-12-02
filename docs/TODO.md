@@ -1034,8 +1034,13 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       measurements.
 - [ ] **MLPnP** (Urban et al. 2016, ORB-SLAM3's PnP) as an alternative to
       Lambda Twist P3P + `OptimizePose`: it uses the bearing covariances and
-      needs no minimal-solver disambiguation. Compare recall and time on
-      blackout runs.
+      needs no minimal-solver disambiguation. Implementation done in plan
+      03-12 (D-15): `geometry::SolveMlpnp` written from the paper (no ported
+      code), `PnpOptions::solver` and `RelocalizationOptions::pnp_solver`
+      (default Lambda Twist P3P), per-attempt time in the Tracker's
+      relocalization debug lines. Still open: the recall and time comparison
+      on corridor1 blackouts (plan 03-13) and the user's decision on the
+      default.
 - [x] **Cap the relocalization candidates:** done in plan 03-09 (D-11):
       `RelocalizationOptions::max_candidates` (10) bounds the verified
       groups per attempt over all searched maps (DESIGN "Relocalization and

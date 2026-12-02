@@ -2534,6 +2534,37 @@ With the gate, stereo 1000 with the vocabulary measured 0.0361 / 0.0363 /
 0.0369 m in the spike and 0.0361 / 0.0358 m at Task 1 (was 0.056 / 0.189 m
 and losses), one map each; mono 400 unchanged (0.0315 m).
 
+**MLPnP (D-15 study).** `geometry::SolveMlpnp` (`mlpnp.h`) implements MLPnP
+(Urban, Leitloff, Hinz, ISPRS Annals III-3, 2016) **written from the paper
+only**: no code of ORB-SLAM3 (GPLv3) or of any other implementation is in the
+library, so the package's licence position does not change (RESEARCH A4). Each
+bearing, with the covariance `geometry::BearingCovariance` propagates from the
+pixel sigma through `Camera::Unproject` (numeric Jacobian), gives two
+null-space equations weighted by the inverse of the projected covariance; they
+are solved linearly (12 unknowns, 9 for a planar scene, found from the
+eigenvalues of the centred points), R is recovered on SO(3) from the SVD, and
+Gauss-Newton on the weighted null-space residuals (angular, Rodrigues update,
+steps kept only when the cost falls) polishes the pose. At least 6 points (4
+when planar); none for collinear points, a rank-deficient system, mismatched
+sizes, a non-finite value or a covariance that is not positive definite.
+`PnpOptions::solver` (`PnpSolver::LambdaTwistP3P` default, `Mlpnp`) picks the
+minimal solver inside `SolvePnPRansac`: MLPnP samples 6 points and the adaptive
+iteration count uses w^6; scoring, the inlier test and determinism per seed are
+unchanged, and with the default every PnP, relocalization and Slam result is
+bit for bit as before. `RelocalizationOptions::pnp_solver` passes it from the
+relocalizer. **P3P stays the default until the corridor1 comparison (plan
+03-13) and the user decide.** Every attempt's wall time is in the Tracker's
+debug lines (`relocalization failed: ... best N inliers in X ms`,
+`relocalization: map M Frame F, N inliers (...) in X ms`), the time-per-attempt
+input of the study. Measured on synthetic data (`MlpnpTest.*`, fisheye, 100
+points, 1 px, 20 seeds): MLPnP on all points has a median rotation error of
+0.044 deg and centre error of 1.74 mm against 0.055 deg and 1.89 mm for P3P
+RANSAC followed by `OptimizePose`; with sigmas of 0.3 and 8 px the covariance
+weights cut the mean rotation error from 0.371 to 0.028 deg. Tests:
+`MlpnpTest.{RansacWithMlpnpRecoversPose, ExactDataRecoversPose,
+PlanarSceneRecoversPose, NoisyAccuracyComparableToP3P, CovarianceWeightsMatter,
+DegenerateInputFails}`, `RelocalizationMlpnpTest.RelocalizesIntoSameMapWithMlpnp`.
+
 **Deviations from ORB-SLAM3** (all in TODO): RANSAC is more permissive than
 ORB's effective settings (ORB: minimum inliers max(10, 0.5 · N), about 35
 iterations from ε 0.5; ours 10 and 300); the post-relocalization guard
@@ -4823,6 +4854,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-02 | **The Tracker waits for the Mapper's answer before relocalizing again (handshake).** After a `RelocalizedInMap` the Tracker is `RecentlyLost` with `awaiting_reactivation_` set and makes no relocalization attempt, only the timeout check; the flag clears when the replica's active map changes (to the awaited map: adopted, the next measurement relocalizes inside it; to another map: attempts resume), when the awaited map leaves the Atlas, or at the timeout (final `TrackingLost`, flag cleared). `TrackerAtlasTest.NoAttemptsWhileAwaitingReactivation`, `.TimeoutWhileAwaitingGoesLost`, `.OtherActiveMapChangeResumesAttempts`, `.AwaitedMapRemovedResumesAttempts`. | A stale or in-flight request must not race a recovery elsewhere (RESEARCH Pitfall 5, T-03-24); the existing timeout bounds the wait (T-03-25); events only, so no data race (T-03-26). |
 | 2026-12-02 | **No local-map check before the reactivation request (Open Question 5).** The Tracker sends the request on the relocalizer's own verification (at least `min_inliers` inliers in the old map); the local-map step with its post-relocalization gate runs after the reactivation, inside the reactivated map, before `Tracking`. A weak match costs at most one set-aside of the lost map, kept if it has at least `min_frames_to_keep` Frames. Alternative rejected: a local-map check in the old map's replica before asking (would need `BuildLocalMap` and `OptimizeAndDropOutliers` over a non-active replica). | The 50-inlier verification already makes a wrong request rare, and the normal path inside the reactivated map needs no new code; the cost of a wrong request is bounded and visible in the log. |
 | 2026-12-02 | **The Slam-level ATLAS-01 scenario needs the second blackout to end where the old map is densely covered (plan 03-11).** `SlamTest.{Mono,Stereo}RelocalizesIntoInactiveMap` (merge scene, `keep_lost_maps`, no loop closer, default `min_map_frames_to_relocalize`, `MergeTrackerOptions`' 1 s window): mono second blackout frames 300-307, stereo 242-249, bounds 1.5x the largest of three runs (0.1454 m / 0.0148 m). In mono a short blackout starting before about frame 276 ends in map 2 (the active map has the higher-scoring recent Frames; map 1 holds only its two initial Frames for the first 30 frames of the first lap), which is the designed behaviour, not a defect; the Tracker then reaches map 1 after a natural second loss. Apps gain `--keep_lost_maps`, `--max_old_maps=N`, `--reloc_max_candidates=N` and a repeatable `--drop_frames`; `tools/corridor1_runs.sh` a `reactivations` column. | A test whose premise (the active map knows nothing of the post-blackout view) does not hold at 1.5 deg/frame and a 20-frame window would pass only by luck; choosing the position from measured outcomes (every start tried is recorded in the test comment) keeps it meaningful. The flags give the corridor1 gates of plans 03-13 and 03-14 their knobs without code changes. |
+| 2026-12-02 | **MLPnP is implemented from the paper as an option; P3P stays the default pending the corridor1 study (D-15).** `geometry::SolveMlpnp` and `BearingCovariance` (`mlpnp.h`), `PnpSolver { LambdaTwistP3P, Mlpnp }`, `PnpOptions::solver` and `RelocalizationOptions::pnp_solver` (both appended, default P3P: every existing result is unchanged); the Tracker's two relocalization debug lines end with `in X ms`. Written from Urban et al. 2016 only, no ORB-SLAM3 code (GPLv3), so the licence position is unchanged (RESEARCH A4, T-03-29). Alternative rejected: porting ORB-SLAM3's `MLPnPsolver` (licence, and the package licence is still undecided, PLAT-01). Reversibility: reversible (an appended option). `MlpnpTest.*`, `RelocalizationMlpnpTest.*`. | The study asks whether MLPnP relocalizes more often or faster than Lambda Twist P3P plus `OptimizePose`; it needs a working solver to measure, and a user decision on real corridor1 blackouts (plan 03-13) before anything changes by default. |
 
 ## 9. Open Questions
 
