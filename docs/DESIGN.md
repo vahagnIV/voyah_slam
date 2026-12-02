@@ -841,7 +841,9 @@ Usage: `<app> <dataset_root> [--rate=R] [--max-frames=N]` (rate 1 = real
 time, 0 = as fast as possible). Both apps print lateness and load/extract
 timings. Further options: `--show`, `--viewer`, `--trajectory_out <file>`,
 `--vocabulary <file.bin>`, `--loop_closing` (opt-in, needs the vocabulary;
-off by default, see "Loop Closing"), `--drop_frames a:b`.
+off by default, see "Loop Closing"), `--drop_frames a:b` (may repeat),
+`--keep_lost_maps`, `--max_old_maps=N`, `--reloc_max_candidates=N` (see
+"Relocalization into inactive maps").
 
 **`EurocDatasetReader`** reads the EuRoC layout (`mav0/cam{0,1}/data.csv`,
 `data/<ns>.png`) used by EuRoC MAV and TUM-VI. Calibration: Kalibr
@@ -2436,8 +2438,69 @@ holds (plan 03-10; the Mapper's side is plan 03-08, the relocalizer's plan
   maps injected through transactions): the whole path, the young-map entry rule
   with and without an old map, the boundary, no attempts while waiting, the
   timeout, the two other exits, a winner in the active map with an old map
-  present. The Slam-level scenario (a real blackout across two maps) follows in
-  plan 03-11.
+  present.
+- **The Slam-level scenario (plan 03-11, ROADMAP criterion 4).**
+  `SlamTest.{Mono,Stereo}RelocalizesIntoInactiveMap` run the merge scene
+  (`MergeLoopOptions`, `MergeMapperOptions`, `MergeTrackerOptions`: the 600 deg
+  loop of 401 frames, recently lost window 1 s, the default
+  `min_map_frames_to_relocalize` of 10, seed 1, the vocabulary `PlaceVocabulary`)
+  with `keep_lost_maps` and **no loop closer**, through the real threaded `Slam`
+  in lock step. The first blackout `kMergeBlackout` (frames 140-165) loses map 1
+  for good (kept inactive, 55 Frames in mono); map 2 starts beyond it and grows
+  past `min_frames_to_keep`; a second, short blackout (`RunSetup::second_blackout`, mono
+  frames 300-307, stereo 242-249, 8 frames = 0.4 s of the 1 s window) while the
+  camera is back in map 1's area leaves the Tracker `RecentlyLost` in map 2.
+  Asserted: maps created {1, 2}; `TrackingLost` map 1 (non-final, then final) and
+  map 2 (non-final only); one `RelocalizedInMap` (from map 2 for map 1) and
+  `num_reactivations()` 1; no merge; the Mapper's active map 1 at the end with
+  map 2 live and inactive (two maps); the first `FrameTracked` after the
+  blackout (the one after the request's frame) in map 1 at stage
+  `Relocalization`; every later one in map 1 to the last frame; the centre
+  error of map 1 from the recovery on within 1.5x the largest of three runs
+  (mono 0.1454 m, recovery at frame 309; stereo 0.0148 m, recovery at frame
+  251; both runs agree to the digits shown). The lock step also waits for the
+  Mapper's answer to a request before feeding the next frame (a Mapper that
+  keeps up). Loop closing is not needed (D-13): `keep_lost_maps` alone keeps
+  map 1, and the Tracker's request is the only thing that brings it back.
+  **Position of the second blackout.** The Tracker searches the active map
+  first and ranks all maps by group score, so a short blackout ends in map 2
+  whenever map 2 holds recent Frames with a higher score. In mono that is the
+  case for every start from 226 to about 268 (and for seeds 2-5 at 244): map 1's
+  Frames for the first lap's first 30 frames are the two initial ones (30
+  frames apart), which score below map 2's own (BoW group score 1.9 against 3.2
+  at start 244). The Tracker then relocalizes in map 2 (correctly: it is the
+  better match), the Mapper creates no Frame for 1 s after a relocalization, the
+  camera outruns map 2 and 20-30 frames later a second loss relocalizes into
+  map 1 (one reactivation as well, but two non-final losses of map 2 and the
+  first frame after the blackout in map 2). From a mono start of 284 on the
+  views have dense map 1 Frames and the blackout ends in map 1 (every start
+  and length tried: 14, 16 and 19 frames at 284-296, 8, 10 and 12 at 288, 300
+  and 312; at 276 and 280 only the longer ones); a stereo map has metric Frames
+  from its first one, and every start tried works (242-340, 8 frames). The D-16 young-map case is
+  not staged at Slam level: in this scene map 2 starts beyond map 1's area, so
+  a young map 2 never sees map 1's place; it is covered at the real default by
+  `TrackerAtlasTest.YoungActiveMapOpensWindowWhenOldMapSearchable`.
+- **Apps.** `--keep_lost_maps`, `--max_old_maps=N` and `--reloc_max_candidates=N`
+  set `AtlasOptions::keep_lost_maps`, `AtlasOptions::max_old_maps` and
+  `RelocalizationOptions::max_candidates` (only when given: the library's
+  defaults otherwise; 0 is rejected by the library with `std::invalid_argument`,
+  which the app reports and exits 1; a non-number or a sign is a usage error).
+  `--drop_frames a:b` may be given more than once. After `Stop()` the apps print
+  "Map reactivations: N" (`Mapper::num_reactivations()`) and "Reactivation
+  requests: N" (`Tracker::num_reactivation_requests()`);
+  `tools/corridor1_runs.sh` has a 21st column `reactivations` (the app log's
+  "reactivated:" lines).
+- **corridor1 smoke (plan 03-11, one run, not a gate).** Stereo, Release,
+  `--keep_lost_maps --max-frames=600 --drop_frames 200:330 --drop_frames
+  420:425`: the first blackout (131 frames, longer than the 5 s window) came when
+  map 1 held 8 Frames, below `min_frames_to_keep` (10), so it was discarded with
+  the loss ("Map 1 set aside with 8 Frames: discarded"), map 2 started at about
+  frame 331 and held 51 Frames at frame 600; the second blackout (6 frames) put
+  the Tracker `RecentlyLost` in map 2 and it relocalized in map 2 (Frame 22, 113
+  inliers). Reactivations 0, requests 0, one map at the end, ATE 0.2041 m on 199
+  of 262 poses (a run with two blackouts, not comparable with the full-run
+  bars). The scenario of the synthetic test needs a first loss with an old map
+  of at least 10 Frames; corridor1 gates for it are in plan 03-14.
 
 **Post-relocalization guard (ruling J, ORB-SLAM3's `mnLastRelocFrameId +
 mMaxFrames`; final review Important 1).** A relocalized pose is the least
@@ -2482,7 +2545,7 @@ PnP sample can pass RANSAC (only exact collinearity is rejected; the
 
 **Apps.** `--drop_frames a:b` feeds frames a..b (inclusive, 0-based) as
 measurements without features at their own timestamps, to simulate a
-blackout.
+blackout; since plan 03-11 it may be given more than once (two blackouts).
 
 **Tests.** `voyah_algs`: `FrameDatabase`, `SearchByBoW`, `SolvePnPRansac`
 (above). `voyah_slam`: the motion-model gate, reference-Frame tracking of a
@@ -4759,6 +4822,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-02 | **A young active map opens the window when an old map is searchable (D-16).** [USER DECISION] 2026-11-07. `TrackMeasurement` enters `RecentlyLost` when relocalization is possible and the active map has more than `min_map_frames_to_relocalize` Frames **or** `AnySearchableOldMap()` is true; the young active map is not in `SearchableMaps()`. Without such an old map a young map goes straight to `Lost` (unchanged). Reversibility: costly for behaviour (when `TrackingLost(final = false)` is published changes with several maps). `TrackerAtlasTest.YoungActiveMapOpensWindowWhenOldMapSearchable` (real default of 10, RESEARCH Pitfall 6), `.YoungActiveMapWithoutOldMapGoesLost`. | The commonest loss after a blackout is a young map 2; without this it went straight to `Lost`, old maps were never searched and D-10 would have helped only a Tracker lost in a map of more than 10 Frames. |
 | 2026-12-02 | **The Tracker waits for the Mapper's answer before relocalizing again (handshake).** After a `RelocalizedInMap` the Tracker is `RecentlyLost` with `awaiting_reactivation_` set and makes no relocalization attempt, only the timeout check; the flag clears when the replica's active map changes (to the awaited map: adopted, the next measurement relocalizes inside it; to another map: attempts resume), when the awaited map leaves the Atlas, or at the timeout (final `TrackingLost`, flag cleared). `TrackerAtlasTest.NoAttemptsWhileAwaitingReactivation`, `.TimeoutWhileAwaitingGoesLost`, `.OtherActiveMapChangeResumesAttempts`, `.AwaitedMapRemovedResumesAttempts`. | A stale or in-flight request must not race a recovery elsewhere (RESEARCH Pitfall 5, T-03-24); the existing timeout bounds the wait (T-03-25); events only, so no data race (T-03-26). |
 | 2026-12-02 | **No local-map check before the reactivation request (Open Question 5).** The Tracker sends the request on the relocalizer's own verification (at least `min_inliers` inliers in the old map); the local-map step with its post-relocalization gate runs after the reactivation, inside the reactivated map, before `Tracking`. A weak match costs at most one set-aside of the lost map, kept if it has at least `min_frames_to_keep` Frames. Alternative rejected: a local-map check in the old map's replica before asking (would need `BuildLocalMap` and `OptimizeAndDropOutliers` over a non-active replica). | The 50-inlier verification already makes a wrong request rare, and the normal path inside the reactivated map needs no new code; the cost of a wrong request is bounded and visible in the log. |
+| 2026-12-02 | **The Slam-level ATLAS-01 scenario needs the second blackout to end where the old map is densely covered (plan 03-11).** `SlamTest.{Mono,Stereo}RelocalizesIntoInactiveMap` (merge scene, `keep_lost_maps`, no loop closer, default `min_map_frames_to_relocalize`, `MergeTrackerOptions`' 1 s window): mono second blackout frames 300-307, stereo 242-249, bounds 1.5x the largest of three runs (0.1454 m / 0.0148 m). In mono a short blackout starting before about frame 276 ends in map 2 (the active map has the higher-scoring recent Frames; map 1 holds only its two initial Frames for the first 30 frames of the first lap), which is the designed behaviour, not a defect; the Tracker then reaches map 1 after a natural second loss. Apps gain `--keep_lost_maps`, `--max_old_maps=N`, `--reloc_max_candidates=N` and a repeatable `--drop_frames`; `tools/corridor1_runs.sh` a `reactivations` column. | A test whose premise (the active map knows nothing of the post-blackout view) does not hold at 1.5 deg/frame and a 20-frame window would pass only by luck; choosing the position from measured outcomes (every start tried is recorded in the test comment) keeps it meaningful. The flags give the corridor1 gates of plans 03-13 and 03-14 their knobs without code changes. |
 
 ## 9. Open Questions
 

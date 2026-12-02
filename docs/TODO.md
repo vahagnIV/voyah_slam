@@ -1016,10 +1016,14 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       over several maps, global cut, `max_candidates`) and the Tracker's side
       (plan 03-10: the search over the active and the inactive maps while
       `RecentlyLost`, the young-map entry rule, the request and the wait; see
-      DESIGN "Relocalization into inactive maps (ATLAS-01, Phase 3)"). Still
-      open: the Slam-level scenario with a real blackout across two maps
-      (plan 03-11), and the values `max_old_maps` (4) and `max_candidates`
-      (10), unmeasured until plan 03-14.
+      DESIGN "Relocalization into inactive maps (ATLAS-01, Phase 3)") and the
+      Slam-level scenario (plan 03-11: `SlamTest.MonoRelocalizesIntoInactiveMap`
+      and `SlamTest.StereoRelocalizesIntoInactiveMap`, a real blackout across
+      two maps without loop closing; app flags `--keep_lost_maps`,
+      `--max_old_maps=N`, `--reloc_max_candidates=N`). Still open: the values
+      `max_old_maps` (4) and `max_candidates` (10), unmeasured until plan
+      03-14, and a corridor1 run where the first loss leaves an old map of at
+      least 10 Frames (the 03-11 smoke discarded an 8-Frame map 1).
 - [ ] **A `RelocalizedInMap` the Mapper no longer honours** (the Tracker's map
       is not active there any more, the target was dropped between the
       request and its reading) leaves the Tracker waiting for an answer that
