@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
 status: executing
-stopped_at: Completed 03-08-PLAN.md
-last_updated: "2026-12-02T04:48:57.920Z"
+stopped_at: Completed 03-09-PLAN.md
+last_updated: "2026-12-02T05:04:27.566Z"
 last_activity: 2026-11-17
 last_activity_desc: Phase 03 execution started
-state_head: 03516dde9743439f1e8002ec9a02b7a2b9b831d8
+state_head: 90713d0d241f3c2b33690086ba55c47d1053cbef
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 44
+  completed_plans: 45
   percent: 29
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 ## Current Position
 
 Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
-Plan: 9 of 15
+Plan: 10 of 15
 Status: Ready to execute
 Last activity: 2026-11-17 — Phase 03 execution started
 
@@ -101,6 +101,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 03 P06 | 87 min | 3 tasks | 4 files |
 | Phase 03 P07 | 20 min | 3 tasks | 10 files |
 | Phase 03 P08 | 18 min | 3 tasks | 13 files |
+| Phase 03 P09 | 13 min | 3 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -163,6 +164,8 @@ Recent decisions affecting current work:
 - [Phase 03]: D-17 (user, 2026-11-07): dedicated plain-data RelocalizedInMap event before TrackingLost; ABI change released as 0.11.0 with SOVERSION bump
 - [Phase 03]: D-12 (Mapper side): lost map set aside by today's rule via SetAsideActive(incoming); the target counts as active for the cap and is never evicted
 - [Phase 03]: Slot padding in AddKeyFrame: a Frame of a reactivated map gets its slot, ids in between stay empty (Pitfall 4)
+- [Phase 03]: D-11: relocalization groups of all maps are cut and ranked globally; only the first max_candidates (10, unmeasured until 03-14) are verified; equal scores keep the list order
+- [Phase 03]: D-15: SearchFromFrame has ORB-SLAM3's scale-distance gate (scale_slack, inclusive bounds)
 
 ### Pending Todos
 
@@ -192,6 +195,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-02T04:48:57.855Z
-Stopped at: Completed 03-08-PLAN.md
+Last session: 2026-12-02T05:04:27.504Z
+Stopped at: Completed 03-09-PLAN.md
 Resume file: None
