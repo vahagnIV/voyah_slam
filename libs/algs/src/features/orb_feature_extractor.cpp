@@ -1,3 +1,25 @@
+// Derived from ORB-SLAM3 (src/ORBextractor.cc: ExtractorNode, DistributeOctTree,
+// ComputeKeyPointsOctTree and the per-level feature budget), ported via slamlab2.
+// Original notice:
+//
+// This file is part of ORB-SLAM3
+//
+// Copyright (C) 2017-2021 Carlos Campos, Richard Elvira, Juan J. Gómez Rodríguez,
+// José M.M. Montiel and Juan D. Tardós, University of Zaragoza.
+// Copyright (C) 2014-2016 Raúl Mur-Artal, José M.M. Montiel and Juan D. Tardós,
+// University of Zaragoza.
+//
+// ORB-SLAM3 is free software: you can redistribute it and/or modify it under the
+// terms of the GNU General Public License as published by the Free Software
+// Foundation, either version 3 of the License, or (at your option) any later
+// version.
+//
+// ORB-SLAM3 is distributed in the hope that it will be useful, but WITHOUT ANY
+// WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+// A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+//
+// voyahslam is distributed under the same licence (GPL-3.0-or-later, see LICENSE).
+
 #include "voyahslam/features/orb_feature_extractor.h"
 #include "voyahslam/features/fast.h"
 #include "voyahslam/images/filter.h"
@@ -27,6 +49,41 @@ static_assert(PATCH_SIZE + FAST_CELL_SIZE == OrbFeatureExtractor::MinLevelSize()
 static const int UMax[HALF_PATCH_SIZE + 1] = {15, 15, 15, 15, 14, 14, 14, 13,
                                               13, 12, 11, 10, 9,  8,  6,  3};
 
+// The ORB sampling pattern (UMax above and PATTERN below) is OpenCV's
+// bit_pattern_31 and umax from modules/features2d/src/orb.cpp, under this
+// notice:
+//
+// Software License Agreement (BSD License)
+//
+//  Copyright (c) 2009, Willow Garage, Inc.
+//  All rights reserved.
+//
+//  Redistribution and use in source and binary forms, with or without
+//  modification, are permitted provided that the following conditions
+//  are met:
+//
+//   * Redistributions of source code must retain the above copyright
+//     notice, this list of conditions and the following disclaimer.
+//   * Redistributions in binary form must reproduce the above
+//     copyright notice, this list of conditions and the following
+//     disclaimer in the documentation and/or other materials provided
+//     with the distribution.
+//   * Neither the name of the Willow Garage nor the names of its
+//     contributors may be used to endorse or promote products derived
+//     from this software without specific prior written permission.
+//
+//  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+//  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+//  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+//  FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+//  COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+//  INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+//  BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+//  LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+//  CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+//  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+//  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+//  POSSIBILITY OF SUCH DAMAGE.
 static const geometry::TPoint2DI PATTERN[512] = {
     geometry::TPoint2DI(8, -3),    geometry::TPoint2DI(9, 5),
     geometry::TPoint2DI(4, 2),     geometry::TPoint2DI(7, -12),

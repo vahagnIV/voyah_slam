@@ -391,8 +391,27 @@ Spec `docs/superpowers/specs/2026-10-07-bow-design.md`; DESIGN "Bag of Words"
       tree builder, so we do not depend on ORB-SLAM3's `ORBvoc.txt`, and a
       vocabulary for other extractors.
 - [ ] **`ORBvoc.txt` licence** (deferred, user decision): the file is used
-      as is on the user's PC and never committed. Settle its terms before any
-      distribution; DBoW2's own code is BSD (keep its notice with the port).
+      as is on the user's PC and never committed. It comes from the ORB-SLAM3
+      repository (GPLv3), which matches the package licence (GPL-3.0-or-later,
+      2026-12-03), but its own terms are not stated; settle them before
+      shipping it, or train our own (item above). DBoW2's notice is now kept
+      in the port (`bow/vocabulary.h`, `vocabulary_io.cpp`).
+- [ ] **Licence follow-ups (GPL-3.0-or-later chosen 2026-12-03, DESIGN
+      decisions log):**
+      - DBoW2's clause 3 ("the original author must be notified of any
+        redistribution") is an extra condition on top of the GPL: notify
+        Dorian Gálvez-López before the first distribution, or replace the
+        port with our own vocabulary code.
+      - Audit the SLAM pipeline (tracker, mapper, matchers, loop closing,
+        estimators) and the code ported from slamlab2 for code translated from
+        ORB-SLAM3 and add its notice where found; so far only the ORB
+        extractor carries it.
+      - Lambda Twist P3P (`geometry/pnp.cpp`) follows the authors' reference
+        for the cubic root: check whether code was taken from it and keep its
+        notice if so.
+      - Confirm who owns the slamlab2 code that was ported (a second
+        contributor has commits there, in the mapper / BA / controllers).
+      - Optional: SPDX `GPL-3.0-or-later` lines in the file headers.
 - [ ] **Phantom node vs ORB-SLAM3** (ruling D): DBoW2 turns the empty read
       after `ORBvoc.txt`'s trailing newline into a phantom leaf (971 815 words
       vs our 971 814; uninitialised values, UB). A feature DBoW2 drops at that
@@ -1621,8 +1640,6 @@ Deferred minor findings from the per-task reviews.
       "Build options and packaging"):**
       - Run `test_package` (or the app) on an arm64 Android device; the
         Android `conan create` only cross-builds it.
-      - The recipe's `license` is a placeholder (`proprietary`); set the real
-        licence (and package a LICENSE file) once decided.
       - `with_tests=True` only adds gtest; OpenCV and Pangolin still come from
         `/usr/local`, so the tests cannot be built in the Conan cache
         (`conan create -o with_tests=True`) on a machine without them.

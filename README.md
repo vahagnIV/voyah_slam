@@ -345,10 +345,18 @@ build/build/Release/tools/convert_vocabulary/convert_vocabulary ORBvoc.txt ORBvo
 build/build/Release/examples/full_slam/monocular_full_slam <dataset_root> --vocabulary ORBvoc.bin
 ```
 
-`convert_vocabulary` reloads the binary and verifies it against the text. Its licence terms are
-not settled (`docs/TODO.md`), so do not commit or redistribute it. The DBoW2 equivalence test
+`convert_vocabulary` reloads the binary and verifies it against the text. The vocabulary's
+licence terms are not settled (`docs/TODO.md`), so do not commit or redistribute it. The DBoW2 equivalence test
 (ctest label `vocabulary`) runs only when `VOYAHSLAM_ORBVOC` points to `ORBvoc.txt`:
 
 ```
 VOYAHSLAM_ORBVOC=/path/to/ORBvoc.txt ctest --test-dir build/build/Release -L vocabulary
 ```
+
+## License
+
+voyahslam is free software under the GNU General Public License, version 3 or (at your option)
+any later version (`GPL-3.0-or-later`): see `LICENSE`. Part of the ORB extractor is derived from
+ORB-SLAM3 (GPLv3), which is why the whole library is GPL. Code derived from OpenCV, FAST and
+DBoW2 keeps its original notice; `THIRD_PARTY_NOTICES.md` lists every source and the licences of
+the linked libraries. The Conan package ships both files under `licenses/`.

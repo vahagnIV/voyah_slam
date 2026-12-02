@@ -20,7 +20,7 @@ class VoyahSlamConan(ConanFile):
     name = "voyahslam"
     version = "0.10.0"
     package_type = "library"
-    license = "proprietary"
+    license = "GPL-3.0-or-later"
     description = "Lock-free, event-driven, ORB-SLAM3-inspired SLAM library"
     settings = "os", "arch", "compiler", "build_type"
     options = {
@@ -36,6 +36,8 @@ class VoyahSlamConan(ConanFile):
         "with_examples": False,
     }
     exports_sources = (
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
         "CMakeLists.txt",
         "cmake/*",
         "libs/*",
@@ -118,6 +120,8 @@ class VoyahSlamConan(ConanFile):
     def package(self):
         cmake = CMake(self)
         cmake.install()
+        copy(self, "LICENSE", self.source_folder, os.path.join(self.package_folder, "licenses"))
+        copy(self, "THIRD_PARTY_NOTICES.md", self.source_folder, os.path.join(self.package_folder, "licenses"))
         # Conan consumers get the components below (CMakeDeps); the exported
         # CMake config is for plain `cmake --install` users.
         rmdir(self, os.path.join(self.package_folder, "lib", "cmake"))
