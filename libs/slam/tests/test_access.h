@@ -211,6 +211,11 @@ struct MapperTestAccess {
     static std::optional<map::MapId> BaseMap(const Mapper<TFeatureExtractor>& mapper) {
         return mapper.base_map_;
     }
+    // The root of map `map`'s spanning tree (it must be live).
+    template <typename TFeatureExtractor>
+    static map::FrameId Root(const Mapper<TFeatureExtractor>& mapper, map::MapId map) {
+        return mapper.maps_.at(map).root;
+    }
     // The live maps other than the active one, ascending.
     template <typename TFeatureExtractor>
     static std::vector<map::MapId> InactiveMapIds(const Mapper<TFeatureExtractor>& mapper) {

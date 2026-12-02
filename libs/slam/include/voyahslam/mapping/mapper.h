@@ -24,6 +24,7 @@
 #include <voyahslam/events/loop_detected.h>
 #include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/map_transaction.h>
+#include <voyahslam/events/relocalized_in_map.h>
 #include <voyahslam/events/tracking_lost.h>
 #include <voyahslam/events/worker_thread.h>
 #include <voyahslam/features/fuse_matcher.h>
@@ -309,6 +310,11 @@ public:
     }
     // Merges applied (map merging).
     [[nodiscard]] size_t num_merges() const { return num_merges_.load(std::memory_order_acquire); }
+    // Old maps made active again on a Tracker's RelocalizedInMap request, in
+    // total (a stale or invalid request is not counted). Any thread.
+    [[nodiscard]] size_t num_reactivations() const {
+        return num_reactivations_.load(std::memory_order_acquire);
+    }
     // Corrections dropped by the verification (events::LoopRejected published),
     // in total. Any thread.
     [[nodiscard]] size_t num_corrections_rejected() const {
@@ -540,12 +546,22 @@ private:
     void OnInitializationMeasurement(const events::InitializationMeasurement<TFeatureExtractor>& event);
     void OnFrameTracked(const events::FrameTracked<TFeatureExtractor>& event);
     void OnTrackingLost(const events::TrackingLost& event);
+    // The Tracker, lost in the active map, relocalized in the inactive map
+    // event.target_map (ATLAS-01, D-12, D-17). Ignored (nothing changes,
+    // nothing is published) unless event.map_id is the active map and the
+    // target is another live map. Otherwise the active map is set aside by
+    // today's rule, the target becomes the active map, and one transaction of
+    // the target (active_map = target, removed_maps = the maps dropped) tells
+    // every replica.
+    void OnRelocalizedInMap(const events::RelocalizedInMap& event);
     // Sets the active map aside: keeps it inactive when it has at least
     // atlas.min_frames_to_keep Frames, else discards it; leaves no map active.
     // Then, while more than atlas.max_old_maps maps are inactive, discards the
     // inactive map with the fewest Frames (ties: lowest id) other than base_map_.
-    // Returns the ids of every map removed (for the transaction's removed_maps).
-    [[nodiscard]] std::vector<map::MapId> SetAsideActive();
+    // `incoming`, the inactive map about to become active (a reactivation), is
+    // counted as active and never a candidate. Returns the ids of every map
+    // removed (for the transaction's removed_maps).
+    [[nodiscard]] std::vector<map::MapId> SetAsideActive(std::optional<map::MapId> incoming = std::nullopt);
     // A LoopDetected within one map (ApplyEvent sends one across two maps to
     // OnMergeDetected).
     void OnLoopDetected(const events::LoopDetected& event);
@@ -555,6 +571,9 @@ private:
     void SetState(MapperState state);
     // Creates map `id`, empty, and makes it the active one.
     void ActivateNewMap(map::MapId id);
+    // Makes the live inactive map `id` the active one (no map may be active);
+    // the active-map counters are those of the map.
+    void ActivateExisting(map::MapId id);
     // Leaves no map active (the active one stays in maps_ unless erased).
     void Deactivate();
 
@@ -957,6 +976,7 @@ private:
     std::atomic<size_t> num_global_ba_merges_{0};
     std::atomic<size_t> num_global_ba_rejected_{0};
     std::atomic<size_t> num_merges_{0};
+    std::atomic<size_t> num_reactivations_{0};
     std::atomic<size_t> num_corrections_rejected_{0};
     std::deque<RecentRejection> recent_rejections_;  // oldest first; Mapper thread only
 
