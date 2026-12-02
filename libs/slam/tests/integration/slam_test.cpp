@@ -1925,20 +1925,20 @@ void ExpectRelocalizesIntoInactiveMap(const TSequence& sequence, size_t init_fra
 }
 
 // Mono, seed 1. Second blackout: frames 300-307 (0.4 s of the 1 s window).
-// Measured with one request and one reactivation at every start tried from 276
-// on (blackouts of 8-19 frames at starts 288, 300 and 312; 14-19 at 276-296):
-// the first frame tracked after the blackout is in map 1. The camera is in the
-// area of map 1's frames from frame 240 on, but a start before about 276 does
-// not work: the blackout ends where map 1 holds only its two initial Frames
+// Measured with one request and one reactivation at every start tried from 284
+// on (blackouts of 14, 16 and 19 frames at starts 284-296, of 8, 10 and 12 at
+// 288, 300 and 312; at 276 and 280 only the longer ones): the first frame
+// tracked after the blackout is in map 1. The camera is in the area of map 1's
+// frames from frame 240 on, but a start before about 276 does not work: the blackout ends where map 1 holds only its two initial Frames
 // (frames 0-30 of the first lap, 30 frames apart), whose views score below
 // map 2's own recent Frames (BoW group score 3.2 against 1.9 at start 244, 8
 // frames), so the Tracker relocalizes in map 2 (the active map is searched
 // first and wins on score, as designed); the 1 s after that relocalization the
 // Mapper creates no Frame, the camera outruns map 2, and 20-30 frames later a
 // second loss relocalizes into map 1 (starts 226-268 and seeds 2-5 at 244, all
-// measured 2026-12-02). From frame 276 on the views have dense map 1 Frames
+// measured 2026-12-02). From frame 284 on the views have dense map 1 Frames
 // (the first after the initialization, about frame 33, onwards) and map 2's
-// last Frame is 20 or more frames behind, so map 1's group scores highest.
+// last Frame is far enough behind, so map 1's group scores highest.
 //
 // Measured (2026-12-02, three runs, identical): recovery at frame 309 (the
 // request is published at frame 308, the first frame after the blackout), max
