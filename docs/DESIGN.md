@@ -2330,6 +2330,28 @@ depends on a lucky seed.
 2. Candidates grouped by covisibility: a hit's group score is its own plus
    those of its top 10 covisible Frames that are hits too; groups ≥ 0.75 ×
    the best keep their best-scoring Frame.
+
+   **Over several maps (D-11, plan 03-09).** The list form of `Relocalize`
+   takes `RelocalizationMap{map_id, replica}` entries and runs steps 1-2 per
+   map: one BoW transform, one query per map's database (each with its own
+   0.8 × that database's best), grouping with that map's covisibility
+   (`RelocalizationCandidateGroups`). `SelectRelocalizationCandidates` then
+   cuts against the best group score over **all** maps (a weak map's groups
+   below 0.75 × the best are dropped though they lead their own map; a group
+   at exactly the ratio is kept), ranks all groups by score and keeps the
+   first `RelocalizationOptions::max_candidates` (10; 0 makes the Tracker
+   throw `std::invalid_argument`). Equal scores keep the list's order (the
+   caller passes the active map first, then the others), within a map the
+   hits' order. The BoW scores of different maps compare directly: each is a
+   sum of `bow::Score` of the same query `BowVector` against Frames'
+   `BowVector`s, which do not depend on the database holding them. Each
+   candidate carries its map's replica through steps 3-6, and
+   `RelocalizationResult::map_id` names the winner's map;
+   `num_candidates_before_cap` (groups past the cut) and `num_candidates`
+   (verified) are logged at debug level per attempt, the input of the plan
+   03-14 re-derivation of the cap. The single-replica form delegates to the
+   list form with one map (`replica.map_id()`). The Tracker passes old maps
+   from plan 03-10 on.
 3. `SearchByBoW` against each candidate (ratio 0.75); fewer than 15 matches
    drop it.
 4. Rounds of P3P RANSAC: each round gives every live candidate up to 5 more
@@ -2349,7 +2371,12 @@ depends on a lucky seed.
    rotation histogram; `th` 10 / distance 100, optimize; then, when 30 < n <
    50, `th` 3 / distance 64, optimize again. The spec's 10 / 100 and 3 / 64
    are ORB-SLAM3's semantics; the local-map search's ×2.5–4 window and 0.8
-   ratio test (an earlier draft) are not used here.
+   ratio test (an earlier draft) are not used here. **Scale-distance gate
+   (D-15):** a projected point whose distance from the camera centre is
+   outside [(1 − `scale_slack`) · min, (1 + `scale_slack`) · max] is skipped
+   (max = reference distance · 1.2^reference level, min = max / 1.2^7,
+   inclusive; ORB-SLAM3's `MinDistanceInvariance` / `MaxDistanceInvariance`
+   with 0.8 / 1.2), the `FuseMatches` / `SearchBySim3Projection` formula.
 7. The first candidate reaching **50 inliers** wins; then the local-map step
    runs (its 50-inlier post-relocalization gate decides, below) and Tracking
    resumes in the same map with stage `Relocalization`, the velocity reset
@@ -2394,7 +2421,6 @@ ORB's effective settings (ORB: minimum inliers max(10, 0.5 · N), about 35
 iterations from ε 0.5; ours 10 and 300); the post-relocalization guard
 (ruling J) counts 1 s of measurement timestamps, not `mMaxFrames` (= fps)
 frames;
-`SearchFromFrame` has no scale-distance (min / max invariance distance) gate;
 the RANSAC state is not kept between rounds (fresh calls); a near-collinear
 PnP sample can pass RANSAC (only exact collinearity is rejected; the
 50-inlier verification is the guard).
@@ -4672,6 +4698,8 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-02 | **A lost Tracker that relocalized in an old map asks the Mapper with a new event (D-17).** [USER DECISION] 2026-11-07. `events::RelocalizedInMap` (`relocalized_in_map.h`; `map_id` the map the Tracker was lost in, `target_map`, `frame`, `timestamp`, `num_inliers`) is published by the Tracker; `EventType::RelocalizedInMap` sits before `TrackingLost`, which stays last. Every exhaustive switch names it (`MapReplica::Apply`, `SceneState::Apply` as no-ops; the Mapper as a real case). **ABI change:** `TrackingLost`'s numeric value shifts, released as 0.11.0 with a SOVERSION bump and a voyah_jni note (plan 03-15). Alternative rejected: reuse `FrameTracked`, which overloads a heavy event (a full measurement) for a request that carries five numbers. `EventSystemTest.RelocalizedInMapTypeTag`, `SceneStateTest.CountsRelocalizedInMap`. | The Mapper is the only map writer (DEC-2026-10-10-6), so the Tracker can only ask. A dedicated plain-data event keeps the heavy `FrameTracked` unchanged and crosses a process boundary like the other events; the staleness convention of `TrackingLost` (`map_id`) lets the Mapper drop a request the world has moved past (T-03-19). |
 | 2026-12-02 | **On a match in an old map that map becomes active; the lost one is set aside by today's rule (D-12).** The Mapper's side (plan 03-08): `OnRelocalizedInMap` honours only `map_id` == the active map and a live inactive target, sets the active map aside through `SetAsideActive()` (kept with at least `min_frames_to_keep` Frames, else discarded; the old-map cap applies, the target is never evicted), activates the target and publishes one ordinary `MapTransaction` (`active_map` = the target, `removed_maps` = the maps dropped). Reversibility: costly (the event ABI; the Tracker side of plan 03-10 follows it). `MapperReactivationTest.*`. | One transaction with an existing field means every replica, the viewer and the JNI binding follow with no new rule; reusing the set-aside rule keeps a lost map's fate the same however it was left. |
 | 2026-12-02 | **Slots of a reactivated map are padded.** `AddKeyFrame` resizes the active map's slot vector with empty slots up to the new Frame's id (RESEARCH Pitfall 4); the assert stays for a lower id. `MapperReactivationTest.NewFrameInReactivatedMapGetsItsSlot`. | Frame ids are global and never reused, so the first Frame of a reactivated map has an id above the ids other maps took in between; without padding the slot assert fires, or in a Release build the Frame is stored at the wrong slot (T-03-20). Empty slots already mean "culled or not brought by a merge", so no reader changes. |
+| 2026-12-02 | **Relocalization searches every given map together; only the top max_candidates groups are verified (D-11).** `Relocalize(const std::vector<RelocalizationMap<FE>>&, ...)` queries each map's Frame database with the same `BowVector` (each with its own 0.8 × best threshold), groups per map, cuts against the best group score over all maps, ranks all groups by score and verifies the first `RelocalizationOptions::max_candidates` (default 10, re-derived in plan 03-14 from the corridor1 candidate counts; 0 throws `std::invalid_argument` in the Tracker constructor); equal scores keep the list's order, so the caller decides the tie; BoW scores compare across databases because each is a sum of `bow::Score` of the same query against Frames' own `BowVector`s. `RelocalizationResult` gains `map_id` and `num_candidates_before_cap`; the single-replica form delegates with one map. | A lost Tracker can relocalize into an old map, and the cost per attempt stays bounded however many maps there are. The Tracker passes old maps in plan 03-10. |
+| 2026-12-02 | **`SearchFromFrame` has ORB-SLAM3's scale-distance gate (D-15).** A projected point whose distance from the camera centre is outside [(1 − `scale_slack`) · min, (1 + `scale_slack`) · max] (max = reference distance · 1.2^reference level, min = max / 1.2^`max_level`, inclusive) is skipped, as in `FuseMatches` and `SearchBySim3Projection`; ORB-SLAM3's `SearchByProjection(Frame&, KeyFrame*)` has it (`MinDistanceInvariance` / `MaxDistanceInvariance`, 0.8 / 1.2). | Implausible projections no longer feed the relocalization verification; closes the TODO item and the "Deviations from ORB-SLAM3" entry. |
 
 ## 9. Open Questions
 

@@ -33,7 +33,9 @@ struct ProjectionMatcherOptions {
     double level_scale = 1.2;
     int max_level = 7;                 // ORB 8 levels
     double max_ray_angle_deg = 85.0;   // reject projections beyond the measurement's 85° limit
-    double scale_slack = 0.2;          // SearchBySim3Projection: distance in [(1 - slack) min, (1 + slack) max]
+    // SearchBySim3Projection and SearchFromFrame: the projected distance must lie in
+    // [(1 - slack) min, (1 + slack) max] of the point's reference observation.
+    double scale_slack = 0.2;
 };
 
 // The point source of both searches (TPointSource) is duck-typed on
@@ -348,8 +350,12 @@ size_t SearchFromLocalMap(const TMonocularMeasurement<TFeatureExtractor>& curren
 // predicted from the point's reference. The best match is accepted at
 // <= max_distance, with no ratio test; a current feature goes to the first
 // point claiming it. Points behind the camera, beyond the ray-angle limit or
-// outside the bounding box are skipped; there is no viewing-angle or
-// scale-distance gate. Then, with check_orientation, the rotation histogram
+// outside the bounding box are skipped, and so are points whose distance from
+// the camera centre is outside [(1 - scale_slack) min, (1 + scale_slack) max]
+// (ORB-SLAM3's MinDistanceInvariance / MaxDistanceInvariance with its 0.8 /
+// 1.2), max = reference.distance * level_scale^reference.level and
+// min = max / level_scale^max_level, inclusive; there is no viewing-angle
+// gate. Then, with check_orientation, the rotation histogram
 // (the Frame feature's angle - the current one) drops inconsistent new
 // matches. Returns the number added.
 template <typename TFeatureExtractor, typename TPointSource>
@@ -373,6 +379,7 @@ size_t SearchFromFrame(const TMonocularMeasurement<TFeatureExtractor>& current,
     const FeatureGrid grid(current.distorted_points(), current.levels());
     const detail::ProjectionGate gate(current.camera(), current.distorted_points(), options.max_ray_angle_deg);
     const geometry::TPoint3DF centre = T_cw.Inverse().translation();
+    const double max_level_scale = std::pow(options.level_scale, options.max_level);
     std::vector<Eigen::Index> frame_feature_of(static_cast<size_t>(num_current), -1);  // new matches only
     size_t added = 0;
     for (const auto& [frame_feature, id] : frame_observations) {
@@ -388,8 +395,15 @@ size_t SearchFromFrame(const TMonocularMeasurement<TFeatureExtractor>& current,
         if (!uv) {
             continue;
         }
-        const int level =
-            detail::PredictLevel(*reference, (X - centre).norm(), options.level_scale, options.max_level);
+        // The scale-distance gate (the names avoid the descriptor `max_distance`).
+        const double distance = (X - centre).norm();
+        const double scale_max = reference->distance * std::pow(options.level_scale, reference->level);
+        const double scale_min = scale_max / max_level_scale;
+        if (distance < (1.0 - options.scale_slack) * scale_min ||
+            distance > (1.0 + options.scale_slack) * scale_max) {
+            continue;
+        }
+        const int level = detail::PredictLevel(*reference, distance, options.level_scale, options.max_level);
         const double radius = th * std::pow(options.level_scale, level);
         const typename TFeatureExtractor::TDescriptor descriptor = points.Descriptor(id);
         double best = std::numeric_limits<double>::infinity();

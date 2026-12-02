@@ -1013,19 +1013,23 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       scope A); a lost map is kept inactive and can only come back through a
       merge. Phase 3 (ATLAS-01): the Mapper side is done (plan 03-07: opt-in
       `AtlasOptions::keep_lost_maps` without loop closing, the `max_old_maps`
-      cap with a protected base map, `Mapper::SetAsideActive`); reactivation
-      and the Tracker's search of inactive maps follow (plans 03-08 on);
-      `max_old_maps` (4) is unmeasured until plan 03-14.
+      cap with a protected base map, `Mapper::SetAsideActive`), so is
+      reactivation (plan 03-08) and the relocalizer's side (plan 03-09: the
+      list `Relocalize` over several maps, global cut, `max_candidates`, see
+      DESIGN "Relocalization and Reference-Frame Tracking"); the Tracker's
+      search of inactive maps follows (plan 03-10); `max_old_maps` (4) and
+      `max_candidates` (10) are unmeasured until plan 03-14.
 - [ ] **MLPnP** (Urban et al. 2016, ORB-SLAM3's PnP) as an alternative to
       Lambda Twist P3P + `OptimizePose`: it uses the bearing covariances and
       needs no minimal-solver disambiguation. Compare recall and time on
       blackout runs.
-- [ ] **Cap the relocalization candidates:** every candidate group at
-      ≥ 0.75 · best is kept, so one measurement costs up to C × 60
-      verifications (C candidates × 60 rounds; each up to 3 `OptimizePose`
-      and 2 `SearchFromFrame`, about 1–4 ms in Release). Cap C (for example
-      the top 10 groups) or bound the time per measurement; check recall on
-      real data.
+- [x] **Cap the relocalization candidates:** done in plan 03-09 (D-11):
+      `RelocalizationOptions::max_candidates` (10) bounds the verified
+      groups per attempt over all searched maps (DESIGN "Relocalization and
+      Reference-Frame Tracking"). Still open: the value 10 is unmeasured; plan
+      03-14 re-derives it from the corridor1 candidate counts (the Tracker's
+      debug log prints them before and after the cap), and recall on real
+      data is checked there.
 - [ ] **`FrameDatabase` duplicates each Frame's `BowVector`**
       (`FrameDatabase::frames_` and `ReplicaKeyFrame::bow`): about 22 KB per
       Frame (1400 words × 16 B). Bounded by the live Frames, not a leak.
@@ -1044,10 +1048,10 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       Pick the culled Frame's best covisible survivor.
 - [ ] **Backwards timestamps** never time out `RecentlyLost` (the elapsed
       time is negative). Treat a backwards jump as a timeout or a reset.
-- [ ] **`SearchFromFrame` has no scale-distance gate** (ORB-SLAM3's min /
-      max invariance distance check in `SearchByProjection(Frame, KeyFrame)`);
-      it relies on the level window only. Same gap as the local-map search
-      item under "Threads".
+- [x] **`SearchFromFrame` has no scale-distance gate:** done in plan 03-09
+      (D-15), ORB-SLAM3's min / max invariance distance check with
+      `scale_slack` (DESIGN "Relocalization and Reference-Frame Tracking").
+      The local-map search item under "Threads" is a separate gap.
 - [ ] **`Slam` member order:** the Tracker copies the vocabulary pointer
       before the Mapper's constructor moves it, so correctness depends on
       `tracker_` being declared before `mapper_`. Pass by copy to both or add
