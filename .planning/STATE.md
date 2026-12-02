@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
 status: executing
-stopped_at: Completed 03-07-PLAN.md
-last_updated: "2026-11-24T14:36:12.768Z"
+stopped_at: Completed 03-08-PLAN.md
+last_updated: "2026-12-02T04:48:57.920Z"
 last_activity: 2026-11-17
 last_activity_desc: Phase 03 execution started
-state_head: 3f45b91a3797a919c96f46c5946f55407a798b41
+state_head: 03516dde9743439f1e8002ec9a02b7a2b9b831d8
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 43
+  completed_plans: 44
   percent: 29
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 ## Current Position
 
 Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
-Plan: 8 of 15
+Plan: 9 of 15
 Status: Ready to execute
 Last activity: 2026-11-17 — Phase 03 execution started
 
@@ -100,6 +100,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 03 P05 | about 4h (+ wait for decision) | 3 tasks | 2 files |
 | Phase 03 P06 | 87 min | 3 tasks | 4 files |
 | Phase 03 P07 | 20 min | 3 tasks | 10 files |
+| Phase 03 P08 | 18 min | 3 tasks | 13 files |
 
 ## Accumulated Context
 
@@ -159,6 +160,9 @@ Recent decisions affecting current work:
 - [Phase 03]: D-03 implemented: GlobalBaOptions::time_budget_s default 30 s in code (plan 03-06), pinned by SpecDefaults; corridor1 stereo run with the default: one map, largest global BA 32.7 s
 - [Phase 03]: 03-06: no memory reduction implemented (user D-07/D-08, 2026-11-24); R1, R2, R3 recorded as open Phase 5 (Android memory) TODO items with measured savings
 - [Phase 03]: D-13/D-14/D-18 implemented: AtlasOptions::keep_lost_maps (opt-in, off = 0.10.0) and max_old_maps (default 4, unmeasured placeholder, 0 throws); smallest non-base map evicted, ties lowest MapId; base map protected, inherited by a merge target; discarded base map leaves none protected
+- [Phase 03]: D-17 (user, 2026-11-07): dedicated plain-data RelocalizedInMap event before TrackingLost; ABI change released as 0.11.0 with SOVERSION bump
+- [Phase 03]: D-12 (Mapper side): lost map set aside by today's rule via SetAsideActive(incoming); the target counts as active for the cap and is never evicted
+- [Phase 03]: Slot padding in AddKeyFrame: a Frame of a reactivated map gets its slot, ids in between stay empty (Pitfall 4)
 
 ### Pending Todos
 
@@ -188,6 +192,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-24T14:36:12.706Z
-Stopped at: Completed 03-07-PLAN.md
+Last session: 2026-12-02T04:48:57.855Z
+Stopped at: Completed 03-08-PLAN.md
 Resume file: None
