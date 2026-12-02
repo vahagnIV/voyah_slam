@@ -1953,6 +1953,27 @@ TEST(SlamTest, MonoRelocalizesIntoInactiveMap) {
                                      /*max_error=*/1.5 * 0.1454);
 }
 
+// Stereo, seed 1 (as StereoMergesMaps' scene). Second blackout: frames 242-249.
+// Unlike mono, every start tried works (242, 246, 250, 254, 260, 280, 300, 320
+// and 340, 8 frames each, 2026-12-02): a stereo map has metric Frames from its
+// first one, so map 1 holds dense Frames for the views of the first lap's
+// start, and the Tracker relocalizes straight into map 1 after the blackout.
+//
+// Measured (2026-12-02, three runs, identical): recovery at frame 251 (the
+// request is published at frame 250), max centre error from there 0.0148 /
+// 0.0148 / 0.0148 m. Bound: 1.5x the largest.
+TEST(SlamTest, StereoRelocalizesIntoInactiveMap) {
+    mapping::MapperOptions mapper_options = MergeMapperOptions();
+    mapper_options.initializer.stereo_min_features = 150;  // as StereoClosesLoop
+    test::SyntheticStereoSequenceOptions options;
+    options.trajectory = MergeLoopOptions();
+    options.trajectory.num_points = 700;
+    options.trajectory.seed = 1;
+    ExpectRelocalizesIntoInactiveMap(test::MakeSyntheticStereoSequence(options), /*init_frames=*/1,
+                                     /*monocular=*/false, mapper_options, {.begin = 242, .end = 249},
+                                     /*max_error=*/1.5 * 0.0148);
+}
+
 // With MergeMapperOptions (D-16). Measured (2026-11-06, three runs, identical
 // to three digits; Frames of map 1 at the loss, whole-run error merged /
 // baseline): seed 1 55 Frames, 1.106x; seed 2 41, 1.054x; seed 3 52, 1.262x;

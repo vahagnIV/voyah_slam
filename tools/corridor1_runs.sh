@@ -29,7 +29,7 @@
 #   summary.tsv            one row per run (the header is written once):
 #     label run exit wall_s max_rss_kb ate_rmse_m matched total maps
 #     loops_corrected loops_rejected merges merges_rejected loops_dry_run merges_dry_run
-#     gba_runs gba_interrupted gba_budget gba_max_ms stop_ms
+#     gba_runs gba_interrupted gba_budget gba_max_ms stop_ms reactivations
 #   Column meaning (counted from the app's log): loops_corrected = "Loop
 #   corrected:" lines; loops_rejected = "Loop rejected:" lines (loop corrections
 #   only); merges = "merged into map" lines; merges_rejected = "Merge
@@ -41,7 +41,9 @@
 #   "interrupted after" lines; gba_budget = "budget reached after" lines;
 #   gba_max_ms = the largest time of the finished and interrupted lines (n/a
 #   with none); stop_ms = the number on the app's "Slam::Stop() took" line (n/a
-#   when absent). The first fifteen columns are unchanged; a summary.tsv
+#   when absent). Atlas (Phase 3): reactivations = "reactivated:" lines (an
+#   inactive map made active again on a Tracker's request, with
+#   --keep_lost_maps). The first twenty columns are unchanged; a summary.tsv
 #   written by an older version of this tool has fewer columns, so use a new
 #   label rather than appending to it (the tool refuses to).
 #
@@ -96,7 +98,7 @@ mocap=$dataset/mav0/mocap0/data.csv
 out_dir=$runs_root/$label
 summary=$out_dir/summary.tsv
 mkdir -p "$out_dir"
-summary_header="label	run	exit	wall_s	max_rss_kb	ate_rmse_m	matched	total	maps	loops_corrected	loops_rejected	merges	merges_rejected	loops_dry_run	merges_dry_run	gba_runs	gba_interrupted	gba_budget	gba_max_ms	stop_ms"
+summary_header="label	run	exit	wall_s	max_rss_kb	ate_rmse_m	matched	total	maps	loops_corrected	loops_rejected	merges	merges_rejected	loops_dry_run	merges_dry_run	gba_runs	gba_interrupted	gba_budget	gba_max_ms	stop_ms	reactivations"
 if [ ! -s "$summary" ]; then
     printf '%s\n' "$summary_header" >"$summary"
 elif [ "$(head -n 1 "$summary")" != "$summary_header" ]; then
@@ -172,11 +174,12 @@ for ((i = 1; i <= count; i++)); do
         awk 'BEGIN { m = -1 } $1 + 0 > m { m = $1 + 0 } END { if (m < 0) print "n/a"; else printf "%.1f\n", m }')
     stop_ms=$( (grep 'Slam::Stop() took' "$run_dir/app.log" || true) | tail -n 1 | sed -E 's/.*took ([0-9.]+) ms.*/\1/')
     [ -n "$stop_ms" ] || stop_ms=n/a
+    reactivations=$(count_matches 'reactivated:' "$run_dir/app.log")
 
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$label" "$i" "$status" "$wall_s" "$max_rss" "$ate_rmse" "$matched" "$total" "$maps" \
         "$corrected" "$rejected" "$merged" "$merges_rejected" "$loops_dry_run" "$merges_dry_run" \
-        "$gba_runs" "$gba_interrupted" "$gba_budget" "$gba_max_ms" "$stop_ms" >>"$summary"
+        "$gba_runs" "$gba_interrupted" "$gba_budget" "$gba_max_ms" "$stop_ms" "$reactivations" >>"$summary"
     [ "$status" -eq 0 ] || any_failed=1
 done
 

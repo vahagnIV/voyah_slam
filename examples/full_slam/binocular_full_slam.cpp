@@ -42,9 +42,8 @@ int main(int argc, char** argv) {
         std::cout << "Loop closing: " << (options.loop_closing && vocabulary ? "on" : "off")
                   << (options.loop_closing && !vocabulary ? " (--loop_closing needs --vocabulary)" : "") << "\n";
         if (options.loop_dry_run) std::cout << "Loop dry run: on\n";
-        if (options.drop_frames) {
-            std::cout << "Dropping frames " << options.drop_frames->first << ".."
-                      << options.drop_frames->last << " (no features)\n";
+        for (const full_slam::FrameRange& range : options.drop_frames) {
+            std::cout << "Dropping frames " << range.first << ".." << range.last << " (no features)\n";
         }
 
         TFeatureExtractor extractor(full_slam::kScaleFactor, full_slam::kNumLevels,
@@ -73,11 +72,17 @@ int main(int argc, char** argv) {
         std::vector<events::Subscription> subscriptions;
         mapping::MapperOptions mapper_options;
         mapper_options.loop.dry_run = options.loop_dry_run;
+        mapper_options.atlas.keep_lost_maps = options.keep_lost_maps;
+        if (options.max_old_maps) mapper_options.atlas.max_old_maps = *options.max_old_maps;
+        tracking::TrackerOptions tracker_options;  // the library rejects a zero cap with std::invalid_argument
+        if (options.reloc_max_candidates) {
+            tracker_options.relocalization.max_candidates = *options.reloc_max_candidates;
+        }
         global_ba::GlobalBaOptions gba_options{.enabled = options.global_ba};
         if (options.gba_time_budget_s) {  // without the flag the library's default applies
             gba_options.time_budget_s = *options.gba_time_budget_s;
         }
-        TSlam slam(mapper_options, {}, vocabulary,
+        TSlam slam(mapper_options, tracker_options, vocabulary,
                    loop_closing::LoopCloserOptions{.enabled = options.loop_closing,
                                                    .publish_candidates = loop_csv.has_value()},
                    gba_options);
@@ -109,7 +114,7 @@ int main(int argc, char** argv) {
             dataset_reader::BinocularFrame frame = reader.LoadBinocular(i);
             auto loaded = std::chrono::steady_clock::now();
             // A dropped frame keeps its timestamp but has no features.
-            const bool dropped = options.drop_frames && options.drop_frames->Contains(i);
+            const bool dropped = options.Drops(i);
             auto left = dropped ? TFeatureExtractor::TFeatures{}
                                 : extractor.DetectAndExtract(frame.left, full_slam::kNumFeatures, left_workspace);
             auto right = dropped ? TFeatureExtractor::TFeatures{}
@@ -168,6 +173,8 @@ int main(int argc, char** argv) {
             std::cout << "loop csv: " << loop_csv->num_rows() << " rows written to " << options.loop_csv << "\n";
         }
         std::cout << "corrections rejected: " << slam.mapper().num_corrections_rejected() << "\n";
+        std::cout << "Map reactivations: " << slam.mapper().num_reactivations() << "\n"
+                  << "Reactivation requests: " << slam.tracker().num_reactivation_requests() << "\n";
         std::cout << "tracker state: " << full_slam::StateName(slam.tracker().state()) << "\n"
                   << "mapper state: " << full_slam::StateName(slam.mapper().state()) << "\n"
                   << "map: " << slam.mapper().num_keyframes() << " Frames, " << slam.mapper().num_map_points()

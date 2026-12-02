@@ -293,7 +293,20 @@ build/build/Release/examples/full_slam/binocular_full_slam <dataset_root> [optio
   it takes up to about 85 s (stereo) and keeps one more copy of the map (peak memory about 4 GB
   instead of 2.3 GB). The app prints "Global BA: on" only when it runs (it needs `--loop_closing`
   and `--vocabulary`)
-- `--drop_frames a:b`: feed frames a..b (inclusive, 0-based) without features (a simulated blackout)
+- `--drop_frames a:b`: feed frames a..b (inclusive, 0-based) without features (a simulated blackout).
+  May be given more than once: each range is dropped (two blackouts, for example)
+- `--keep_lost_maps`: keep a lost map of at least 10 Frames inactive (instead of discarding it) so a
+  lost Tracker can relocalize into it, without loop closing (ORB-SLAM3's Atlas; needs
+  `--vocabulary`). The Mapper then makes that map active again and sets the lost one aside. The
+  apps print "Map reactivations: N" and "Reactivation requests: N" at the end (the requests are
+  the Tracker's `RelocalizedInMap` events, the reactivations the ones the Mapper carried out).
+  Off by default
+- `--max_old_maps=N`: with `--keep_lost_maps`, keep at most N inactive maps (N >= 1; the smallest
+  is dropped first, the first map is protected). Default: the library's (4); 0 is rejected
+  ("Error: ...", exit 1)
+- `--reloc_max_candidates=N`: relocalization verifies at most the N best-scoring candidate Frames
+  per attempt, across all searched maps (N >= 1). Default: the library's (10); 0 is rejected
+  ("Error: ...", exit 1)
 - `--loop_csv <file>`: with `--loop_closing`, write the loop diagnosis as CSV: one row per loop or
   merge candidate the LoopCloser evaluated (`candidate`, with the counts of every gate it reached,
   the drift residual and the gate that rejected it), per published loop (`detected`) and per

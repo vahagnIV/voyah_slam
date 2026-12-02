@@ -67,8 +67,21 @@ struct Options {
     // was not given and the library's default applies (infinity is a value: no budget).
     std::optional<double> gba_time_budget_s;
     // Frames fed as measurements without features, at their own timestamps
-    // (a simulated camera blackout); empty: none.
-    std::optional<FrameRange> drop_frames;
+    // (a simulated camera blackout); one range per --drop_frames, empty: none.
+    std::vector<FrameRange> drop_frames;
+    // Atlas (ATLAS-01): keep a lost map of enough Frames inactive, so a lost
+    // Tracker can relocalize into it (AtlasOptions::keep_lost_maps; off in the
+    // library). max_old_maps and reloc_max_candidates are empty when the flag
+    // was not given: the library's defaults then apply.
+    bool keep_lost_maps = false;
+    std::optional<size_t> max_old_maps;          // AtlasOptions::max_old_maps
+    std::optional<size_t> reloc_max_candidates;  // RelocalizationOptions::max_candidates
+
+    // True if `frame` lies in any of the --drop_frames ranges.
+    [[nodiscard]] bool Drops(size_t frame) const {
+        return std::any_of(drop_frames.begin(), drop_frames.end(),
+                           [frame](const FrameRange& range) { return range.Contains(frame); });
+    }
     // Loop diagnosis: every loop / merge candidate, detection and Mapper
     // rejection as one CSV row (needs loop closing); empty: none.
     std::filesystem::path loop_csv;
@@ -96,16 +109,29 @@ inline std::optional<FrameRange> ParseFrameRange(const std::string& text) {
     return range;
 }
 
+// A non-negative integer of decimal digits only; nullopt for anything else (a sign, a blank, a
+// number too large for size_t).
+inline std::optional<size_t> ParseCount(const std::string& text) {
+    if (text.empty() || !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        return std::nullopt;
+    }
+    try {
+        return std::stoul(text);
+    } catch (const std::exception&) {
+        return std::nullopt;  // out of range
+    }
+}
+
 // Usage: <program> <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]
 //                  [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]
-//                  [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b] [--loop_csv <file>]
-//                  [--loop_dry_run]
+//                  [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]
+//                  [--max_old_maps=N] [--reloc_max_candidates=N] [--loop_csv <file>] [--loop_dry_run]
 inline Options ParseOptions(int argc, char** argv) {
     auto usage = [argv]() {
         std::cerr << "Usage: " << argv[0] << " <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]"
                   << " [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]"
-                  << " [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b] [--loop_csv <file>]"
-                  << " [--loop_dry_run]\n"
+                  << " [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]"
+                  << " [--max_old_maps=N] [--reloc_max_candidates=N] [--loop_csv <file>] [--loop_dry_run]\n"
                   << "  --rate=R                  playback speed (1 = real time, 0 = as fast as possible)\n"
                   << "  --max-frames=N            stop after N frames\n"
                   << "  --show                    show frames with keypoints (q / Esc to quit)\n"
@@ -115,7 +141,13 @@ inline Options ParseOptions(int argc, char** argv) {
                   << "  --loop_closing            enable loop closing (needs --vocabulary; off by default)\n"
                   << "  --no_global_ba            no global BA after a loop correction (essential graph only)\n"
                   << "  --gba_time_budget=S       global BA time budget in seconds per run (default: the library's)\n"
-                  << "  --drop_frames a:b         feed frames a..b (inclusive, 0-based) without features\n"
+                  << "  --drop_frames a:b         feed frames a..b (inclusive, 0-based) without features;"
+                  << " may be given more than once\n"
+                  << "  --keep_lost_maps          keep a lost map of enough Frames inactive, so a lost Tracker can"
+                  << " relocalize into it (default: discard it)\n"
+                  << "  --max_old_maps=N          most inactive maps kept at a time, N >= 1 (default: the library's)\n"
+                  << "  --reloc_max_candidates=N  relocalization candidates verified per attempt, N >= 1"
+                  << " (default: the library's)\n"
                   << "  --loop_csv <file>         write loop candidates, detections and rejections (CSV; needs --loop_closing)\n"
                   << "  --loop_dry_run            measurement mode: attempt every loop and merge correction, measure,"
                   << " discard (needs --loop_closing)\n";
@@ -158,8 +190,18 @@ inline Options ParseOptions(int argc, char** argv) {
             options.loop_dry_run = true;
         } else if (arg == "--drop_frames" || arg.rfind("--drop_frames=", 0) == 0) {
             if (arg == "--drop_frames" && i + 1 >= argc) usage();
-            options.drop_frames = ParseFrameRange(arg == "--drop_frames" ? argv[++i] : arg.substr(14));
-            if (!options.drop_frames) usage();
+            const std::optional<FrameRange> range =
+                ParseFrameRange(arg == "--drop_frames" ? argv[++i] : arg.substr(14));
+            if (!range) usage();
+            options.drop_frames.push_back(*range);
+        } else if (arg == "--keep_lost_maps") {
+            options.keep_lost_maps = true;
+        } else if (arg.rfind("--max_old_maps=", 0) == 0) {
+            options.max_old_maps = ParseCount(arg.substr(15));
+            if (!options.max_old_maps) usage();
+        } else if (arg.rfind("--reloc_max_candidates=", 0) == 0) {
+            options.reloc_max_candidates = ParseCount(arg.substr(23));
+            if (!options.reloc_max_candidates) usage();
         } else if (arg.rfind("--", 0) == 0 || !options.dataset.empty()) {
             usage();
         } else {
