@@ -112,6 +112,14 @@ struct LoopRecord {
           match_map(loop.match_map_id.value) {}
 };
 
+// A RelocalizedInMap request: the Tracker, lost in `map`, relocalized in the
+// inactive map `target`.
+struct ReactivationRequest {
+    uint32_t map;
+    uint32_t target;
+    double timestamp;
+};
+
 // A merge transaction's maps: `absorbed` merged into `target`.
 struct MergeRecord {
     uint32_t target;
@@ -183,6 +191,10 @@ public:
                     {event->map_id.value, tracked.pose, tracked.timestamp, tracked.stage});
             } else if (event->type == events::EventType::InitializationMeasurement) {
                 ++initialization_measurements;
+            } else if (event->type == events::EventType::RelocalizedInMap) {
+                const auto& request = static_cast<const events::RelocalizedInMap&>(*event);
+                reactivation_requests.push_back(
+                    {event->map_id.value, request.target_map.value, request.timestamp});
             } else if (event->type == events::EventType::TrackingLost) {
                 const auto& lost = static_cast<const events::TrackingLost&>(*event);
                 tracking_lost.push_back(event->map_id.value);
@@ -224,6 +236,8 @@ public:
     std::vector<bool> tracking_lost_final;  // per TrackingLost
     std::vector<double> tracking_lost_at;   // per TrackingLost: its timestamp
     std::vector<MergeRecord> merges;        // the Mapper's merge transactions
+    // The Tracker's RelocalizedInMap events, in publication order.
+    std::vector<ReactivationRequest> reactivation_requests;
     size_t initialization_measurements = 0;  // forwarded by the Tracker
     std::vector<StampedPose> keyframes;  // added Frames, in publication order
     std::vector<size_t> transaction_new_points;  // per transaction, in publication order
@@ -564,6 +578,9 @@ struct RunCounts {
     // map (in flight across a merge or a loss).
     size_t merges = 0;
     size_t other_map_skipped = 0;
+    // Old maps the Mapper made active again, and the Tracker's requests for it.
+    size_t reactivations = 0;
+    size_t reactivation_requests = 0;
     // The Mapper's Atlas after Stop (its accessors are Mapper-thread only, and
     // the Mapper thread has ended): live maps, the active one, Frames per map.
     std::vector<map::MapId> mapper_map_ids;
@@ -593,6 +610,9 @@ struct RunSetup {
     tracking::TrackerOptions tracker_options;
     std::shared_ptr<const OrbSlam::TMapper::TVocabulary> vocabulary;
     std::optional<Blackout> blackout;
+    // A second blackout, after the first (the camera is back in a mapped area
+    // by then): its frames are fed without features the same way.
+    std::optional<Blackout> second_blackout;
     loop_closing::LoopCloserOptions loop_closer_options;
     global_ba::GlobalBaOptions global_ba_options;
     // Subscribed to the Mapper before Start; updated after Stop (the test
@@ -671,9 +691,12 @@ void RunSequence(const TSequence& sequence, size_t init_frames,
             given_up_reason = ended ? "a result was rejected" : "no merge within 60 s";
         }
     };
+    size_t requests_awaited = 0;  // RelocalizedInMap requests already waited for
     for (size_t i = init_frames; i < sequence.frames.size(); ++i) {
-        const auto& blackout = setup.blackout;
-        if (blackout && i >= blackout->begin && i <= blackout->end) {
+        const auto in_blackout = [i](const std::optional<Blackout>& blackout) {
+            return blackout && i >= blackout->begin && i <= blackout->end;
+        };
+        if (in_blackout(setup.blackout) || in_blackout(setup.second_blackout)) {
             slam.tracker().Track(EmptyMeasurement(sequence, sequence.frames[i].measurement.timestamp()));
         } else {
             slam.tracker().Track(sequence.frames[i].measurement);
@@ -688,6 +711,17 @@ void RunSequence(const TSequence& sequence, size_t init_frames,
                        mapper.num_initialization_measurements() >= out_recorder.initialization_measurements &&
                        out_recorder.num_refinements >= out_recorder.num_creations;
             }));
+            // A RelocalizedInMap the Tracker just published is answered (the
+            // Mapper reactivated the map and published the transaction) before
+            // the next frame is fed, as a Mapper that keeps up. A refused
+            // request fails the test here, after the 30 s wait.
+            if (out_recorder.reactivation_requests.size() > requests_awaited) {
+                requests_awaited = out_recorder.reactivation_requests.size();
+                const map::MapId target{out_recorder.reactivation_requests.back().target};
+                ASSERT_TRUE(out_recorder.WaitFor([&] {
+                    return out_recorder.atlas.active_map() == std::optional<map::MapId>(target);
+                }));
+            }
             await_global_ba();
         }
     }
@@ -710,6 +744,8 @@ void RunSequence(const TSequence& sequence, size_t init_frames,
     out_counts.global_ba_rejected = slam.mapper().num_global_ba_rejected();
     out_counts.merges = slam.mapper().num_merges();
     out_counts.other_map_skipped = slam.mapper().other_map_skipped();
+    out_counts.reactivations = slam.mapper().num_reactivations();
+    out_counts.reactivation_requests = slam.tracker().num_reactivation_requests();
     out_counts.mapper_map_ids = mapping::MapperTestAccess::MapIds(slam.mapper());
     out_counts.mapper_active_map = mapping::MapperTestAccess::ActiveMap(slam.mapper());
     for (const map::MapId id : out_counts.mapper_map_ids) {
@@ -1811,6 +1847,110 @@ TEST(SlamTest, LostMapsKeptWithKeepLostMapsOption) {
     EXPECT_FALSE(is_live(1));
     EXPECT_GE(live.size(), 2u);
     EXPECT_EQ(counts.merges, 0u);
+}
+
+// ATLAS-01 end to end (ROADMAP criterion 4, plan 03-11): without loop closing,
+// a lost Tracker relocalizes into an older, inactive map. The merge scene
+// (MergeLoopOptions, MergeMapperOptions, MergeTrackerOptions) with
+// keep_lost_maps: the blackout kMergeBlackout loses map 1 for good and keeps
+// it inactive, map 2 starts beyond it and grows, and a second, short blackout
+// (`second_blackout`, well under recently_lost_seconds) while the camera is
+// back in map 1's area leaves the Tracker RecentlyLost in map 2. It
+// relocalizes against a Frame of map 1 and publishes one RelocalizedInMap, the
+// Mapper reactivates map 1 (map 2 is set aside and kept), and the Tracker
+// tracks to the last frame in map 1, the first frame after the blackout
+// (the one after the request's) at stage Relocalization. Nothing merges: no
+// LoopCloser runs.
+//
+// The options are the run's real ones: min_map_frames_to_relocalize keeps its
+// default of 10 (RESEARCH Pitfall 6) and recently_lost_seconds is
+// MergeTrackerOptions' 1 s.
+template <typename TSequence>
+void ExpectRelocalizesIntoInactiveMap(const TSequence& sequence, size_t init_frames, bool monocular,
+                                      const mapping::MapperOptions& mapper_options,
+                                      const Blackout& second_blackout, double max_error) {
+    std::vector<geometry::RigidTransformation> truth;
+    for (const auto& frame : sequence.frames) truth.push_back(frame.T_cw);
+
+    mapping::MapperOptions options = WithoutVerificationBars(mapper_options);
+    options.atlas.keep_lost_maps = true;
+    ProtocolRecorder recorder;
+    RunCounts counts;
+    RunSequence(sequence, init_frames, options, recorder, counts,
+                {.tracker_options = MergeTrackerOptions(),
+                 .vocabulary = PlaceVocabulary(),
+                 .blackout = kMergeBlackout,
+                 .second_blackout = second_blackout,
+                 .lock_step = true});
+    if (::testing::Test::HasFatalFailure()) return;
+
+    EXPECT_EQ(recorder.map_created, (std::vector<uint32_t>{1, 2}));
+    // Map 1 is lost at the first blackout (RecentlyLost, then for good); map 2
+    // only for a moment: RecentlyLost, never final.
+    EXPECT_EQ(recorder.tracking_lost, (std::vector<uint32_t>{1, 1, 2}));
+    EXPECT_EQ(recorder.tracking_lost_final, (std::vector<bool>{false, true, false}));
+    // One request, from map 2 for map 1, answered by one reactivation.
+    ASSERT_EQ(recorder.reactivation_requests.size(), 1u);
+    EXPECT_EQ(recorder.reactivation_requests[0].map, 2u);
+    EXPECT_EQ(recorder.reactivation_requests[0].target, 1u);
+    EXPECT_EQ(counts.reactivation_requests, 1u);
+    EXPECT_EQ(counts.reactivations, 1u);
+    EXPECT_EQ(counts.merges, 0u);
+    // Map 1 is active at the end, map 2 is set aside and kept.
+    EXPECT_EQ(counts.mapper_active_map, std::optional<map::MapId>(map::MapId{1}));
+    EXPECT_EQ(counts.mapper_map_ids, (std::vector<map::MapId>{map::MapId{1}, map::MapId{2}}));
+    EXPECT_EQ(recorder.atlas.active_map(), std::optional<map::MapId>(map::MapId{1}));
+
+    // The first frame tracked after the second blackout: map 1, Relocalization.
+    const auto recovered = std::find_if(
+        recorder.positions.begin(), recorder.positions.end(), [&](const StampedPose& position) {
+            return FrameIndexOf(position.timestamp) > second_blackout.end;
+        });
+    if (recovered == recorder.positions.end()) {
+        ADD_FAILURE() << "no frame tracked after the second blackout";
+        return;
+    }
+    EXPECT_EQ(recovered->map, 1u);
+    EXPECT_EQ(recovered->stage, events::TrackingStage::Relocalization);
+    const size_t recovery_frame = FrameIndexOf(recovered->timestamp);
+    // Every frame from the recovery on is tracked in map 1, to the last.
+    for (const StampedPose& position : recorder.positions) {
+        if (FrameIndexOf(position.timestamp) >= recovery_frame) EXPECT_EQ(position.map, 1u);
+    }
+    EXPECT_EQ(FrameIndexOf(recorder.positions.back().timestamp), sequence.frames.size() - 1);
+    const double error = MaxCentreError(recorder, 1, truth, monocular, recovery_frame);
+    EXPECT_LE(error, max_error);
+    ::testing::Test::RecordProperty("recovery_frame", static_cast<int>(recovery_frame));
+    ::testing::Test::RecordProperty("max_centre_error_m", std::to_string(error));
+}
+
+// Mono, seed 1. Second blackout: frames 300-307 (0.4 s of the 1 s window).
+// Measured with one request and one reactivation at every start tried from 276
+// on (blackouts of 8-19 frames at starts 288, 300 and 312; 14-19 at 276-296):
+// the first frame tracked after the blackout is in map 1. The camera is in the
+// area of map 1's frames from frame 240 on, but a start before about 276 does
+// not work: the blackout ends where map 1 holds only its two initial Frames
+// (frames 0-30 of the first lap, 30 frames apart), whose views score below
+// map 2's own recent Frames (BoW group score 3.2 against 1.9 at start 244, 8
+// frames), so the Tracker relocalizes in map 2 (the active map is searched
+// first and wins on score, as designed); the 1 s after that relocalization the
+// Mapper creates no Frame, the camera outruns map 2, and 20-30 frames later a
+// second loss relocalizes into map 1 (starts 226-268 and seeds 2-5 at 244, all
+// measured 2026-12-02). From frame 276 on the views have dense map 1 Frames
+// (the first after the initialization, about frame 33, onwards) and map 2's
+// last Frame is 20 or more frames behind, so map 1's group scores highest.
+//
+// Measured (2026-12-02, three runs, identical): recovery at frame 309 (the
+// request is published at frame 308, the first frame after the blackout), max
+// centre error from there 0.1454 / 0.1454 / 0.1454 m. Bound: 1.5x the largest.
+TEST(SlamTest, MonoRelocalizesIntoInactiveMap) {
+    mapping::MapperOptions mapper_options = MergeMapperOptions();
+    mapper_options.initializer.reconstruction.min_parallax_deg = 4.0;  // as MonoClosesLoop
+    test::SyntheticSequenceOptions options = MergeLoopOptions();
+    options.seed = 1;
+    ExpectRelocalizesIntoInactiveMap(test::MakeSyntheticSequence(options), /*init_frames=*/30,
+                                     /*monocular=*/true, mapper_options, {.begin = 300, .end = 307},
+                                     /*max_error=*/1.5 * 0.1454);
 }
 
 // With MergeMapperOptions (D-16). Measured (2026-11-06, three runs, identical
