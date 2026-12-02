@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
 status: executing
-stopped_at: Completed 03-09-PLAN.md
-last_updated: "2026-12-02T05:04:27.566Z"
+stopped_at: Completed 03-10-PLAN.md
+last_updated: "2026-12-02T06:00:20.297Z"
 last_activity: 2026-11-17
 last_activity_desc: Phase 03 execution started
-state_head: 90713d0d241f3c2b33690086ba55c47d1053cbef
+state_head: 9b84627db98f61c45b9f2a49a0657eeea5a8df13
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 45
+  completed_plans: 46
   percent: 29
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 ## Current Position
 
 Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
-Plan: 10 of 15
+Plan: 11 of 15
 Status: Ready to execute
 Last activity: 2026-11-17 — Phase 03 execution started
 
@@ -102,6 +102,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 03 P07 | 20 min | 3 tasks | 10 files |
 | Phase 03 P08 | 18 min | 3 tasks | 13 files |
 | Phase 03 P09 | 13 min | 3 tasks | 9 files |
+| Phase 03 P10 | 53 min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -166,6 +167,8 @@ Recent decisions affecting current work:
 - [Phase 03]: Slot padding in AddKeyFrame: a Frame of a reactivated map gets its slot, ids in between stay empty (Pitfall 4)
 - [Phase 03]: D-11: relocalization groups of all maps are cut and ranked globally; only the first max_candidates (10, unmeasured until 03-14) are verified; equal scores keep the list order
 - [Phase 03]: D-15: SearchFromFrame has ORB-SLAM3's scale-distance gate (scale_slack, inclusive bounds)
+- [Phase 03]: D-16 [USER DECISION 2026-11-07]: a young active map opens the RecentlyLost window when an inactive map is searchable (strictly more than min_map_frames_to_relocalize Frames); the young map is not searched
+- [Phase 03]: Tracker handshake (plan 03-10): after RelocalizedInMap no relocalization attempt until the active map changes, the awaited map leaves the Atlas, or recently_lost_seconds elapse; no local-map check before the request (Open Question 5)
 
 ### Pending Todos
 
@@ -195,6 +198,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-02T05:04:27.504Z
-Stopped at: Completed 03-09-PLAN.md
+Last session: 2026-12-02T06:00:20.234Z
+Stopped at: Completed 03-10-PLAN.md
 Resume file: None

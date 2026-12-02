@@ -200,7 +200,7 @@ Plans:
   3. ~~A dropped `GlobalBAFinished` is retried~~ — moot since 2026-10-13: Phase 1 (D-25) publishes it unbounded, so it is never dropped (a Phase 1 test shows a result delivered while an earlier one is held).
   4. After a blackout, a Tracker lost in the active map relocalizes into an inactive Atlas map in a synthetic scenario, and the corridor1 `--drop_frames` smoke is unchanged otherwise.
 
-**Plans**: 9/15 plans executed (sequential: shared DESIGN/TODO and machine-exclusive corridor1 runs; one release, voyahslam 0.11.0 on branch `feat/phase3-gba-atlas`, merged only on the user's "merge and push")
+**Plans**: 10/15 plans executed (sequential: shared DESIGN/TODO and machine-exclusive corridor1 runs; one release, voyahslam 0.11.0 on branch `feat/phase3-gba-atlas`, merged only on the user's "merge and push")
 
 Plans:
 **Wave 1**
@@ -231,7 +231,7 @@ Plans:
 - [x] 03-09-PLAN.md — relocalization over several maps with a global cut and candidate cap; scale-distance gate (D-11, D-15)
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 03-10-PLAN.md — the Tracker searches old maps while recently lost, asks and waits (D-10, D-12, D-16)
+- [x] 03-10-PLAN.md — the Tracker searches old maps while recently lost, asks and waits (D-10, D-12, D-16)
 
 **Wave 11** *(blocked on Wave 10 completion)*
 - [ ] 03-11-PLAN.md — Slam-level relocalization into an inactive map (criterion 4); app Atlas flags, repeatable blackouts
@@ -316,7 +316,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 (decimal 
 |-------|----------------|--------|-----------|
 | 1. API Ownership and Lifetime Contracts | 23/23 | Complete    | 2026-10-27 |
 | 2. Loop-Closing False-Positive Rejection | 13/13 | Complete    | 2026-11-06 |
-| 3. Multi-Map and Global BA Hardening | 9/15 | In Progress | - |
+| 3. Multi-Map and Global BA Hardening | 10/15 | In Progress | - |
 | 4. Feature Front-End and Geometry Robustness | 0/TBD | Not started | - |
 | 5. Consumer Runtime and Platform Readiness | 0/TBD | Not started | - |
 | 6. Remote Components and Mixed-Camera Maps | 0/TBD | Not started | - |
