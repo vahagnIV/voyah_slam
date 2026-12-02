@@ -2223,7 +2223,8 @@ in place for rulings C, E–G, F and I); plan
 `docs/superpowers/plans/2026-10-08-relocalization.md`; the stereo-drift spike
 `.superpowers/spikes/2026-10-07-stereo-drift.md`. Goal: a short tracking
 loss is recovered **into the same map** instead of clearing it. Relocalization
-into other maps waits for multi-map (roadmap step 5).
+into other (inactive) maps came with Phase 3 (ATLAS-01): see "Relocalization
+into inactive maps (ATLAS-01, Phase 3)" below.
 
 **State machine** (`TrackerState`, ORB-SLAM3 visual-only):
 
@@ -2232,13 +2233,16 @@ Tracking ─(motion model, zero motion and reference Frame fail)→ RecentlyLost
 RecentlyLost: relocalize every measurement
    success → Tracking (same map; velocity reset; the matched Frame is the reference;
              1 s of the post-relocalization guard, ruling J)
+   success in an inactive map B → RelocalizedInMap, stay RecentlyLost, wait for the
+             Mapper's answer (Phase 3, below)
    timeout → Lost
 Lost: TrackingLost(final = true) → the Mapper clears its map (one transaction,
       removed_maps = {it}, no active map) → initialization (as before)
 ```
 
-- **`RecentlyLost`** needs a vocabulary and a map with more than
-  `min_map_frames_to_relocalize` (10) Frames; otherwise a failure goes
+- **`RecentlyLost`** needs a vocabulary and an active map with more than
+  `min_map_frames_to_relocalize` (10) Frames, or (D-16, Phase 3) an inactive
+  map with more than that many; otherwise a failure goes
   straight to `Lost` (as before without a vocabulary). The
   timeout is `recently_lost_seconds` (5.0) of **measurement timestamps**, not
   wall-clock time (backwards timestamps never time out: TODO).
@@ -2350,8 +2354,8 @@ depends on a lucky seed.
    `num_candidates_before_cap` (groups past the cut) and `num_candidates`
    (verified) are logged at debug level per attempt, the input of the plan
    03-14 re-derivation of the cap. The single-replica form delegates to the
-   list form with one map (`replica.map_id()`). The Tracker passes old maps
-   from plan 03-10 on.
+   list form with one map (`replica.map_id()`). The Tracker passes the active
+   map first, then the other maps by ascending `MapId` (plan 03-10, below).
 3. `SearchByBoW` against each candidate (ratio 0.75); fewer than 15 matches
    drop it.
 4. Rounds of P3P RANSAC: each round gives every live candidate up to 5 more
@@ -2377,12 +2381,63 @@ depends on a lucky seed.
    (max = reference distance · 1.2^reference level, min = max / 1.2^7,
    inclusive; ORB-SLAM3's `MinDistanceInvariance` / `MaxDistanceInvariance`
    with 0.8 / 1.2), the `FuseMatches` / `SearchBySim3Projection` formula.
-7. The first candidate reaching **50 inliers** wins; then the local-map step
+7. The first candidate reaching **50 inliers** wins; then, for a winner in the
+   active map, the local-map step
    runs (its 50-inlier post-relocalization gate decides, below) and Tracking
    resumes in the same map with stage `Relocalization`, the velocity reset
    and the matched Frame as the reference. The debug log prints every
    attempt's candidates, candidates with BoW matches, hypotheses and best
    verified inliers.
+
+**Relocalization into inactive maps (ATLAS-01, Phase 3).** ORB-SLAM3
+relocalizes in the current map only; a lost map stayed away unless a merge
+brought it back. Here the Tracker also searches the maps its `AtlasReplica`
+holds (plan 03-10; the Mapper's side is plan 03-08, the relocalizer's plan
+03-09):
+- **Which maps, when (D-10, D-16).** One attempt per measurement while
+  `RecentlyLost` (the 5 s window), over `SearchableMaps()`: the active map when
+  it has **more than** `min_map_frames_to_relocalize` Frames, then every other
+  map above that size by ascending `MapId`, all in one list `Relocalize`. A map
+  with exactly 10 Frames is not searchable, one with 11 is (the same `>` as the
+  entry rule of the original window). The window also opens when the active map
+  is young (at most 10 Frames) if some inactive map is searchable
+  (`AnySearchableOldMap`); the young map is then not a search target. Without
+  such a map a young map goes straight to `Lost` as before. Once `Lost` (final)
+  no old map is searched: a new map starts as today.
+- **The request (D-12, D-17).** A winner in the active map continues as before
+  (the local-map step, `Tracking`). A winner in an inactive map B publishes
+  `events::RelocalizedInMap{map_id = the map the Tracker is lost in, target_map
+  = B, frame, timestamp, num_inliers}`, keeps the state `RecentlyLost`, returns
+  no pose and publishes no `FrameTracked`; it counts the request
+  (`num_reactivation_requests()`). The Tracker never switches its active map or
+  writes a map object: only the Mapper's answer, an ordinary `MapTransaction`
+  with `active_map = B`, does (plan 03-08).
+- **The wait and its exits (handshake, RESEARCH Pattern 5, Pitfall 5).** While
+  the request is open (`awaiting_reactivation_`) the Tracker makes no
+  relocalization attempt (it could recover elsewhere and race the Mapper) and
+  only checks the timeout. The wait ends (a) when the replica's active map
+  changes: to B, the Tracker adopts B (`AdoptMap`), stays `RecentlyLost`, and
+  the next measurement relocalizes inside B by the normal path and then tracks
+  in B; to any other map, attempts resume; (b) when B leaves the Atlas (the
+  Mapper's cap or a merge dropped it): attempts resume; (c) when
+  `recently_lost_seconds` elapse: the final `TrackingLost` as without a
+  request. A request the Mapper no longer honours (the Tracker's map is not
+  active there any more) therefore costs at most the rest of the window.
+- **No local-map check before the request (RESEARCH Open Question 5,
+  decided).** The Tracker asks on the relocalizer's own verification (at least
+  `min_inliers` = 50 inliers in B); the local-map step with the post-
+  relocalization gate runs after the reactivation, inside B, before
+  `Tracking`. A weak match costs at most one set-aside of the lost map, which
+  is kept when it has at least `min_frames_to_keep` Frames. A check in B's
+  replica before the request would need `BuildLocalMap` and
+  `OptimizeAndDropOutliers` over a map that is not the active one, for a case
+  the 50-inlier verification already makes rare.
+- Tests (`TrackerAtlasTest`, the real default `min_map_frames_to_relocalize`;
+  maps injected through transactions): the whole path, the young-map entry rule
+  with and without an old map, the boundary, no attempts while waiting, the
+  timeout, the two other exits, a winner in the active map with an old map
+  present. The Slam-level scenario (a real blackout across two maps) follows in
+  plan 03-11.
 
 **Post-relocalization guard (ruling J, ORB-SLAM3's `mnLastRelocFrameId +
 mMaxFrames`; final review Important 1).** A relocalized pose is the least
@@ -4700,6 +4755,10 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-02 | **Slots of a reactivated map are padded.** `AddKeyFrame` resizes the active map's slot vector with empty slots up to the new Frame's id (RESEARCH Pitfall 4); the assert stays for a lower id. `MapperReactivationTest.NewFrameInReactivatedMapGetsItsSlot`. | Frame ids are global and never reused, so the first Frame of a reactivated map has an id above the ids other maps took in between; without padding the slot assert fires, or in a Release build the Frame is stored at the wrong slot (T-03-20). Empty slots already mean "culled or not brought by a merge", so no reader changes. |
 | 2026-12-02 | **Relocalization searches every given map together; only the top max_candidates groups are verified (D-11).** `Relocalize(const std::vector<RelocalizationMap<FE>>&, ...)` queries each map's Frame database with the same `BowVector` (each with its own 0.8 × best threshold), groups per map, cuts against the best group score over all maps, ranks all groups by score and verifies the first `RelocalizationOptions::max_candidates` (default 10, re-derived in plan 03-14 from the corridor1 candidate counts; 0 throws `std::invalid_argument` in the Tracker constructor); equal scores keep the list's order, so the caller decides the tie; BoW scores compare across databases because each is a sum of `bow::Score` of the same query against Frames' own `BowVector`s. `RelocalizationResult` gains `map_id` and `num_candidates_before_cap`; the single-replica form delegates with one map. | A lost Tracker can relocalize into an old map, and the cost per attempt stays bounded however many maps there are. The Tracker passes old maps in plan 03-10. |
 | 2026-12-02 | **`SearchFromFrame` has ORB-SLAM3's scale-distance gate (D-15).** A projected point whose distance from the camera centre is outside [(1 − `scale_slack`) · min, (1 + `scale_slack`) · max] (max = reference distance · 1.2^reference level, min = max / 1.2^`max_level`, inclusive) is skipped, as in `FuseMatches` and `SearchBySim3Projection`; ORB-SLAM3's `SearchByProjection(Frame&, KeyFrame*)` has it (`MinDistanceInvariance` / `MaxDistanceInvariance`, 0.8 / 1.2). | Implausible projections no longer feed the relocalization verification; closes the TODO item and the "Deviations from ORB-SLAM3" entry. |
+| 2026-12-02 | **Old maps are searched during the recently-lost window, never after a new map started (D-10).** While `RecentlyLost` the Tracker relocalizes over its active map and every inactive map of its `AtlasReplica` with more than `min_map_frames_to_relocalize` Frames, in one list `Relocalize` (active map first, then the others by ascending `MapId`); once `Lost` (final) no old map is searched and a new map starts as today. A map with exactly `min_map_frames_to_relocalize` Frames is not searchable, one with one more is. ORB-SLAM3 relocalizes in the current map only. `TrackerAtlasTest.RelocalizesIntoInactiveMap`, `.MapAtExactlyMinFramesNotSearchable`. | A lost Tracker can rejoin an older map, the user's symptom (ATLAS-01); stopping at the end of the window keeps the "no search after a new map has started" rule and the cost bounded. |
+| 2026-12-02 | **A young active map opens the window when an old map is searchable (D-16).** [USER DECISION] 2026-11-07. `TrackMeasurement` enters `RecentlyLost` when relocalization is possible and the active map has more than `min_map_frames_to_relocalize` Frames **or** `AnySearchableOldMap()` is true; the young active map is not in `SearchableMaps()`. Without such an old map a young map goes straight to `Lost` (unchanged). Reversibility: costly for behaviour (when `TrackingLost(final = false)` is published changes with several maps). `TrackerAtlasTest.YoungActiveMapOpensWindowWhenOldMapSearchable` (real default of 10, RESEARCH Pitfall 6), `.YoungActiveMapWithoutOldMapGoesLost`. | The commonest loss after a blackout is a young map 2; without this it went straight to `Lost`, old maps were never searched and D-10 would have helped only a Tracker lost in a map of more than 10 Frames. |
+| 2026-12-02 | **The Tracker waits for the Mapper's answer before relocalizing again (handshake).** After a `RelocalizedInMap` the Tracker is `RecentlyLost` with `awaiting_reactivation_` set and makes no relocalization attempt, only the timeout check; the flag clears when the replica's active map changes (to the awaited map: adopted, the next measurement relocalizes inside it; to another map: attempts resume), when the awaited map leaves the Atlas, or at the timeout (final `TrackingLost`, flag cleared). `TrackerAtlasTest.NoAttemptsWhileAwaitingReactivation`, `.TimeoutWhileAwaitingGoesLost`, `.OtherActiveMapChangeResumesAttempts`, `.AwaitedMapRemovedResumesAttempts`. | A stale or in-flight request must not race a recovery elsewhere (RESEARCH Pitfall 5, T-03-24); the existing timeout bounds the wait (T-03-25); events only, so no data race (T-03-26). |
+| 2026-12-02 | **No local-map check before the reactivation request (Open Question 5).** The Tracker sends the request on the relocalizer's own verification (at least `min_inliers` inliers in the old map); the local-map step with its post-relocalization gate runs after the reactivation, inside the reactivated map, before `Tracking`. A weak match costs at most one set-aside of the lost map, kept if it has at least `min_frames_to_keep` Frames. Alternative rejected: a local-map check in the old map's replica before asking (would need `BuildLocalMap` and `OptimizeAndDropOutliers` over a non-active replica). | The 50-inlier verification already makes a wrong request rare, and the normal path inside the reactivated map needs no new code; the cost of a wrong request is bounded and visible in the log. |
 
 ## 9. Open Questions
 

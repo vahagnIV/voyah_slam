@@ -1008,17 +1008,26 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
 Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
 "Relocalization and Reference-Frame Tracking" (smoke table there).
 
-- [ ] **Relocalization into inactive maps** (after map merging, step 5):
-      `RecentlyLost` searches only the active map, as in ORB-SLAM3 (spec
-      scope A); a lost map is kept inactive and can only come back through a
-      merge. Phase 3 (ATLAS-01): the Mapper side is done (plan 03-07: opt-in
+- [x] **Relocalization into inactive maps** (after map merging, step 5):
+      done in Phase 3 (ATLAS-01): the Mapper side (plan 03-07: opt-in
       `AtlasOptions::keep_lost_maps` without loop closing, the `max_old_maps`
-      cap with a protected base map, `Mapper::SetAsideActive`), so is
-      reactivation (plan 03-08) and the relocalizer's side (plan 03-09: the
-      list `Relocalize` over several maps, global cut, `max_candidates`, see
-      DESIGN "Relocalization and Reference-Frame Tracking"); the Tracker's
-      search of inactive maps follows (plan 03-10); `max_old_maps` (4) and
-      `max_candidates` (10) are unmeasured until plan 03-14.
+      cap with a protected base map, `Mapper::SetAsideActive`), reactivation
+      (plan 03-08), the relocalizer's side (plan 03-09: the list `Relocalize`
+      over several maps, global cut, `max_candidates`) and the Tracker's side
+      (plan 03-10: the search over the active and the inactive maps while
+      `RecentlyLost`, the young-map entry rule, the request and the wait; see
+      DESIGN "Relocalization into inactive maps (ATLAS-01, Phase 3)"). Still
+      open: the Slam-level scenario with a real blackout across two maps
+      (plan 03-11), and the values `max_old_maps` (4) and `max_candidates`
+      (10), unmeasured until plan 03-14.
+- [ ] **A `RelocalizedInMap` the Mapper no longer honours** (the Tracker's map
+      is not active there any more, the target was dropped between the
+      request and its reading) leaves the Tracker waiting for an answer that
+      does not come until the active map changes, the awaited map leaves the
+      Atlas or `recently_lost_seconds` elapse (plan 03-10; the timeout bounds
+      it). A Mapper reply for a refused request would end the wait at once;
+      weigh the extra event against the 5 s worst case after plan 03-14's
+      measurements.
 - [ ] **MLPnP** (Urban et al. 2016, ORB-SLAM3's PnP) as an alternative to
       Lambda Twist P3P + `OptimizePose`: it uses the bearing covariances and
       needs no minimal-solver disambiguation. Compare recall and time on
