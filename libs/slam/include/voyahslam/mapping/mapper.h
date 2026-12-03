@@ -123,15 +123,15 @@ struct AtlasOptions {
     // map is discarded, in the same MapTransaction. The base map is the
     // session's first map, the place the user returns to: it is never discarded
     // by the cap, and it passes that protection to a merge target that absorbs
-    // it. The map just set aside is a candidate like any other. 1 is the largest
-    // count whose memory fits: a kept Frame costs about 1.0 (mono) / 1.1 MB
-    // (stereo) of live heap in all replicas with loop closing, so a
-    // corridor1-size old map (1450 / 1575 Frames) is 1.45 / 1.73 GB against a
-    // baseline peak of 2.36 / 2.92 GB (plan 03-14; DESIGN "Acceptance, multi-map
-    // and global BA (Phase 3, 0.11.0)"); a second one would not fit. Memory
-    // grows with the Frames kept, not with the number of maps. Raise it per
-    // session when the memory is there (the apps' --max_old_maps).
-    size_t max_old_maps = 1;
+    // it. The map just set aside is a candidate like any other. 4 is the user's
+    // choice of 2026-12-03, not a measured bound: the memory-derived value was 1
+    // (a kept Frame costs about 1.0 (mono) / 1.1 MB (stereo) of live heap in all
+    // replicas with loop closing, a corridor1-size old map 1.45 / 1.73 GB), but
+    // the user doubts a memory rule is needed before real use shows a problem
+    // (DESIGN decisions log, 2026-12-03; docs/TODO.md). Memory grows with the
+    // Frames kept, not with the number of maps. Lower it per session when memory
+    // is tight (the apps' --max_old_maps).
+    size_t max_old_maps = 4;
 };
 
 struct MapperOptions {
