@@ -152,6 +152,7 @@ Logs are in `/tmp/claude-1000/-home-vahagn-git-voyah-slam/df9e0f52-fc13-4c48-a82
 |---|---|---|
 | `ctest -N` after building every test target | `-L unit` Total Tests: 937; all Total Tests: 981 (`integration` 43, `vocabulary` 1) | (command output) |
 | `check_all` (Debug) | **99% tests passed, 1 tests failed out of 981** in three runs (139, 138, 139 s), and in a direct `ctest -C Debug -j8 --timeout 300` (same failure); the failed test is `SlamTest.StereoRelocalizesAfterBlackout` every time, centre error 0.0575 / 0.0589 / 0.0580 / 0.0588 m against the bound 0.03255 | `03-15-check_all-run1-flake.log`, `03-15-check_all-run2-flake.log`, `03-15-check_all.log`, `03-15-ctest-direct.log` |
+| `check_all` re-run by the orchestrator on a quiet machine (2026-12-03, at `4623d9d`) | **100% tests passed, 0 tests failed out of 981** (140.7 s); `SlamTest.StereoRelocalizesAfterBlackout` passed in 0.82 s. The gate is green; the 4 failures followed the 10:31-17:07 suspend | `orch-check_all.log` |
 | the same test alone / `ctest -L integration -j8` | passes: 16 of 16 alone (0.8 s), 43 of 43 in the integration label at `-j8` (132 s) | (command output) |
 | ThreadSanitizer `voyah_events_tests` (death tests excluded) | `[  PASSED  ] 85 tests.`, 0 warnings | `03-15-tsan-events.log` |
 | ThreadSanitizer `voyah_slam_tests` (`Tracker*:Mapper*:Slam*:GlobalBundle*:GlobalBa*:LoopCloser*:MapFollower*:Relocaliz*`) | `[  PASSED  ] 294 tests.`, 0 warnings | `03-15-tsan-slam.log` |
@@ -210,7 +211,7 @@ Logs are in `/tmp/claude-1000/-home-vahagn-git-voyah-slam/df9e0f52-fc13-4c48-a82
 - **Resolution:** left to the user (below).
 
 **Total deviations:** 1 plan adaptation, 1 stale-document fix, 1 attempted fix reverted.
-**Impact on plan:** none on the release content; one gate is not green.
+**Impact on plan:** none on the release content; the check_all gate was red after the suspend and green on a quiet re-run (981 of 981).
 
 ## Issues Encountered
 

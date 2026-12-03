@@ -1190,6 +1190,11 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       0.1397, stereo 0.0448 m against 0.03255), so switching to it needs new
       bounds, which is a decision, not a fix; not done. Logs:
       `03-15-check_all-run1-flake.log` (scratchpad `logs/`).
+      **Update 2026-12-03, later:** re-run on a quiet machine (no suspend just
+      before, nothing else running) at `4623d9d`: `check_all` 981 of 981, the
+      test passed in 0.82 s. The 4 failures followed a 6.5 h laptop suspend
+      (machine state after resume, not code). The item stays open: the test is
+      still timing-sensitive.
 - [ ] **Post-relocalization guard window** (ruling J) is 1 s of measurement
       timestamps and the map-size condition a fixed 20 Frames; ORB-SLAM3
       uses `mMaxFrames` = fps frames for both. Derive both from the frame

@@ -199,7 +199,7 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 - [All] Flaky tests on record: `GeometryTest.SquaredSampsonErrorScaleIndependent` (unseeded random matrix), `GlobalBundleAdjusterTest.StopInterruptsRunningBa` (test-only hang, now has 5 s deadlines). ASan runs abort in g2o (PLAT-01).
 - [All] No `.planning/config.json` existed: standard granularity and sequential phase ids were assumed.
 - 02-10: SlamTest.StereoGlobalBaRefinesLoop (synthetic stereo seed 3) fails at the default share bar 0.13 (true loop share 0.139-0.171); user decision needed on bar or scene (deferred-items.md)
-- 03-15 gate: SlamTest.StereoRelocalizesAfterBlackout fails in every full check_all (0.058 m against 0.03255), passes alone and under TSan; user decision needed (widen bound, lock-step with new bounds, re-run quiet, or accept the documented flake)
+- 03-15 gate (resolved 2026-12-03): SlamTest.StereoRelocalizesAfterBlackout failed in 4 full check_all runs right after a 6.5 h suspend; a quiet re-run at 4623d9d passed 981 of 981. Timing sensitivity stays a TODO item.
 
 ## Deferred Items
 
