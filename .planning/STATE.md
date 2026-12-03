@@ -2,17 +2,17 @@
 gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
-status: executing
-stopped_at: Completed 03-14-PLAN.md
-last_updated: "2026-12-03T06:27:46.799Z"
+status: verifying
+stopped_at: Completed 03-15-PLAN.md
+last_updated: "2026-12-03T14:25:01.188Z"
 last_activity: 2026-11-17
 last_activity_desc: Phase 03 execution started
-state_head: 94769eeef0b7ec8ee3a7c83d211826761351eed5
+state_head: ffd46f4c72328126b462b24666687a0d828bebf3
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 50
+  completed_plans: 51
   percent: 29
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 
 Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
 Plan: 15 of 15
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-11-17 — Phase 03 execution started
 
 Progress: [███░░░░░░░] 29%
@@ -107,6 +107,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 03 P12 | 15 min | 3 tasks | 13 files |
 | Phase 03 P13 | 181 min | 3 tasks | 6 files |
 | Phase 03 P14 | 9h 20m | 3 tasks | 7 files |
+| Phase 03 P15 | 1h 20m active (7h 54m wall incl. a 6.6h suspend) | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -179,6 +180,7 @@ Recent decisions affecting current work:
 - [Phase 03]: D-15 [USER DECISION] 2026-12-02: keep P3P as the default PnP solver; MLPnP stays as an opt-in option (RelocalizationOptions::pnp_solver, apps' --pnp_solver). Measured on corridor1: recoveries P3P 20/37, MLPnP 22/37 (equal within run-to-run spread), MLPnP ~3 ms slower per failing RANSAC attempt, ATE equal. — No gain from MLPnP on corridor1; the failures happen before the solver (1-2 candidates, no BoW match). Plan 03-14 acceptance runs use P3P.
 - [Phase 03]: [USER DECISION] 2026-12-03: close Phase 3 with the stereo ATE bar missed in 3 of 7 stereo runs (accepted as stereo run-to-run spread, no further measurement, no bar change); max_old_maps stays 4; max_candidates 16
 - [Phase 03]: No speculative measurement: open questions are parked in docs/TODO.md until real use shows a problem (user, 2026-12-03)
+- [Phase 03]: 0.11.0 (SOVERSION 0.11) is the first release under GPL-3.0-or-later; EventType::RelocalizedInMap before TrackingLost (7 to 8) — ABI change for voyah_jni; licence from the user's commit e0dae1c; branch ready, no merge or push until the user's literal merge and push
 
 ### Pending Todos
 
@@ -197,6 +199,7 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 - [All] Flaky tests on record: `GeometryTest.SquaredSampsonErrorScaleIndependent` (unseeded random matrix), `GlobalBundleAdjusterTest.StopInterruptsRunningBa` (test-only hang, now has 5 s deadlines). ASan runs abort in g2o (PLAT-01).
 - [All] No `.planning/config.json` existed: standard granularity and sequential phase ids were assumed.
 - 02-10: SlamTest.StereoGlobalBaRefinesLoop (synthetic stereo seed 3) fails at the default share bar 0.13 (true loop share 0.139-0.171); user decision needed on bar or scene (deferred-items.md)
+- 03-15 gate: SlamTest.StereoRelocalizesAfterBlackout fails in every full check_all (0.058 m against 0.03255), passes alone and under TSan; user decision needed (widen bound, lock-step with new bounds, re-run quiet, or accept the documented flake)
 
 ## Deferred Items
 
@@ -208,6 +211,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T06:27:46.735Z
-Stopped at: Completed 03-14-PLAN.md
+Last session: 2026-12-03T14:25:01.127Z
+Stopped at: Completed 03-15-PLAN.md
 Resume file: None
