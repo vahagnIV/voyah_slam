@@ -289,10 +289,16 @@ build/build/Release/examples/full_slam/binocular_full_slam <dataset_root> [optio
   when the camera revisits it (ORB-SLAM3's Atlas); without it every lost map is discarded; the
   apps print the maps left and the merges at the end
 - `--no_global_ba`: with `--loop_closing`, correct loops by the essential graph only. By default a
-  global BA (ORB-SLAM3's, in its own thread) follows each loop correction; on a full corridor1 map
-  it takes up to about 85 s (stereo) and keeps one more copy of the map (peak memory about 4 GB
-  instead of 2.3 GB). The app prints "Global BA: on" only when it runs (it needs `--loop_closing`
-  and `--vocabulary`)
+  global BA (ORB-SLAM3's, in its own thread) follows each loop correction. Since 0.11.0 a global BA
+  run is bounded by a time budget (30 s by default, see `--gba_time_budget`): on a full corridor1
+  map the longest run took 30.5-35.3 s (up to about 85 s in stereo before), and a run cut by the
+  budget publishes its last finished iteration, which may not have converged. The global BA keeps
+  one more copy of the map: loop closing's peak memory is still about 2.3x (mono) and 2x (stereo)
+  of a run without it (about 2.2 / 2.9 GB on corridor1); there is no memory budget. The app prints
+  "Global BA: on" only when it runs (it needs `--loop_closing` and `--vocabulary`)
+- `--gba_time_budget=S`: the global BA time budget in seconds per run (S > 0, `inf` = unbounded).
+  Default: the library's (30 s). The run stops after the first LM iteration that finishes past the
+  budget; the stop request of `Slam::Stop()` also cuts an iteration in progress
 - `--drop_frames a:b`: feed frames a..b (inclusive, 0-based) without features (a simulated blackout).
   May be given more than once: each range is dropped (two blackouts, for example)
 - `--keep_lost_maps`: keep a lost map of at least 10 Frames inactive (instead of discarding it) so a
@@ -301,11 +307,13 @@ build/build/Release/examples/full_slam/binocular_full_slam <dataset_root> [optio
   apps print "Map reactivations: N" and "Reactivation requests: N" at the end (the requests are
   the Tracker's `RelocalizedInMap` events, the reactivations the ones the Mapper carried out).
   Off by default
-- `--max_old_maps=N`: with `--keep_lost_maps`, keep at most N inactive maps (N >= 1; the smallest
-  is dropped first, the first map is protected). Default: the library's (4); 0 is rejected
-  ("Error: ...", exit 1)
+- `--max_old_maps=N`: keep at most N inactive maps, with `--keep_lost_maps` and with
+  `--loop_closing` (N >= 1; the smallest is dropped first, the first map is protected). Default:
+  the library's (4); 0 is rejected ("Error: ...", exit 1). Each kept map stays in every replica:
+  on corridor1 a map of about 1450 Frames costs about 1.5 GB (mono) to 1.7 GB (stereo) with loop
+  closing, so a session with tight memory sets N lower
 - `--reloc_max_candidates=N`: relocalization verifies at most the N best-scoring candidate Frames
-  per attempt, across all searched maps (N >= 1). Default: the library's (10); 0 is rejected
+  per attempt, across all searched maps (N >= 1). Default: the library's (16); 0 is rejected
   ("Error: ...", exit 1)
 - `--pnp_solver=p3p|mlpnp`: the minimal PnP solver of relocalization's RANSAC: Lambda Twist P3P
   (the default) or MLPnP (written from the paper; 6 points, bearing covariances). Anything else

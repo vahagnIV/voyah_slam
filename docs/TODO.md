@@ -1181,6 +1181,15 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       Mapper's pace changes the map. Widen the bound or make the run
       deterministic (`RunSetup::lock_step`, used by the loop tests, takes
       the Tracker and Mapper of a run out of thread timing).
+      **Update 2026-12-03 (plan 03-15, release gate of 0.11.0):** in `check_all`
+      (`ctest -j8`) it failed in 4 of 4 full runs on this machine (centre
+      error 0.0575, 0.0589, 0.0580, 0.0588 m against the bound 0.03255), no
+      code change in between (a version bump and licence comments); it passed
+      16 of 16 alone and in `ctest -L integration -j8` (0.8 s). `lock_step` is
+      deterministic but gives other errors (mono 0.1506 m against the bound
+      0.1397, stereo 0.0448 m against 0.03255), so switching to it needs new
+      bounds, which is a decision, not a fix; not done. Logs:
+      `03-15-check_all-run1-flake.log` (scratchpad `logs/`).
 - [ ] **Post-relocalization guard window** (ruling J) is 1 s of measurement
       timestamps and the map-size condition a fixed 20 Frames; ORB-SLAM3
       uses `mMaxFrames` = fps frames for both. Derive both from the frame
