@@ -4451,6 +4451,185 @@ of corridor1 size stays at or below the baseline peak, never below 1; the user
 then kept 4 (2026-12-03), and the measured memory per kept map stays here as
 data (decisions log, 2026-12-03).
 
+**Acceptance, multi-map and global BA (Phase 3, 0.11.0).** The acceptance of
+plan 03-14 on full corridor1. It is **not a clean pass**: every bar holds
+except the stereo ATE, which is above its Phase 2 bar in 3 of the 5 runs of
+M4 and the no-loop-closing guard (and was accepted by the user on the grounds
+below, not because the bar was met). Setup:
+- corridor1 1024, the full sequence of 5990 frames; Release, ORB 1500,
+  `--vocabulary ORBvoc.bin`, `--rate=0`, debug logs, headless, one run at a
+  time with nothing else running, on AC power and without suspend, by
+  `tools/corridor1_runs.sh`; 2026-12-03, outputs under
+  `~/data/voyahslam-runs/phase3/<label>/run<N>` (command line and revision in
+  `cmd.txt`), reports by `tools/loop_report.py` with the Phase 2 stereo
+  baseline run 1 as the reference;
+- the labels cited here: `m4_{mono,stereo}` (3 runs each, `--loop_closing`,
+  the default 30 s budget), `m5_merge_{mono,stereo}` (2 runs each,
+  `--loop_closing --drop_frames 1500:1700`), `m5_atlas_{mono,stereo}` and
+  `m5_atlas2_{mono,stereo}` (2 runs each, no loop closing, `--keep_lost_maps
+  --drop_frames 1500:1700 --drop_frames 5500:5539`, the second blackout in the
+  start-room return), `base3_{mono,stereo}` (2 runs each, the default
+  configuration, no loop closing); 18 runs in all plus the 4 reruns `m5_atlas2_*` (below);
+- code revisions: `m5_merge_*` and `m5_atlas_*` ran at `db11d6b` (defaults
+  `max_candidates` 10, `max_old_maps` 4); `m5_atlas2_*`, `m4_*` and `base3_*`
+  at `58b16b1` (`max_candidates` 16, `max_old_maps` 1, the plan 03-14 values
+  before the user's decision); the final defaults are 16 and 4 (decisions log,
+  2026-12-03). Neither cap bound in any run: no `old-map cap` eviction in any
+  `app.log`, and the largest candidate count before the cap was 8, so the
+  caps do not change these results. `m5_atlas2_*` is a rerun of `m5_atlas_*`
+  with the plan 03-14 code, started after the cap defaults changed;
+- nothing was tuned on these runs, no default was changed to make a run pass,
+  and **no run was added or dropped after the first result**; the
+  `summary.tsv` of the two merge labels was written before the merges-column
+  fix of `58b16b1` and reads 3 merges per run for the one merge each run made
+  (the Tracker's two extra log lines were counted; each log holds exactly one
+  `[Mapper] Map 2 merged into map 1` line), so the tables below give the
+  Mapper's count of 1.
+
+**What the user sees, first.**
+- **The stereo global BA no longer takes up to 85 s.** The longest global BA
+  in the 6 loop-closing runs of M4 took 30.5-32.2 s in mono and 32.7-35.3 s in
+  stereo (the 30 s default budget, a g2o setup of about 0.4 s and the iteration
+  that was running), against up to 85 s in stereo and 28 s in mono before
+  (2026-10-10 smoke); none is above the bound of 39 s (budget, setup and one
+  iteration, plan 03-04). Every global BA that finished was merged into the
+  map; no `BA failed` appeared.
+- **`Slam::Stop()` returned within 1.1-172.5 ms in 9 of the 10 loop-closing
+  runs and took 2.9 s in the tenth** (`m4_mono` run 1, the only run with an
+  interrupted global BA), against 6-8 s before.
+- **Memory with loop closing is as before, not lower.** Peak RSS 2.18-2.29 GB
+  mono and 2.84-2.99 GB stereo, no higher than the 2026-11-24 baseline plus
+  10 % (2.59 / 3.21 GB; baseline 2.36 / 2.87-2.92 GB), but still 2.3-2.4x (mono)
+  and 1.9-2.0x (stereo) of the same sequence without loop closing (`base3_*`:
+  0.94-0.97 GB and 1.47-1.48 GB). By the user's decision of 2026-11-24 there
+  is no memory budget in Phase 3 and the reductions R1-R3 go to Phase 5; this
+  acceptance does not change the symptom, it shows that the Phase 3 changes
+  did not make it worse.
+- **A lost Tracker rejoining an old map was not demonstrated on corridor1.**
+  In the 8 `m5_atlas*` runs the Tracker never reactivated an old map (the
+  `reactivations` column is 0 in all). That is the designed behaviour, not a
+  defect: the second blackout lies in the start-room return, where the
+  active map 2 already holds the start-room entry, so the Tracker relocalized
+  into map 2 (5 of the 8 runs, 53-67 inliers), and with loop closing map 2 is
+  merged into map 1 anyway (`m5_merge_*`). In the other 3 runs (the first
+  batch: mono run 2, stereo runs 1 and 2) the second blackout was not
+  recovered at all (101 attempts, candidates in 62 of them, none verified,
+  at most 9 inliers) and a map 3 of 41-65 Frames was started; that is the
+  short-blackout failure already in `docs/TODO.md` ("Relocalization after a
+  short blackout fails about half the time on corridor1"), not a failure of
+  the atlas. The rejoin itself is shown by the synthetic scenes only
+  (`SlamTest.{Mono,Stereo}RelocalizesIntoInactiveMap`, plan 03-11); a
+  real-data demonstration would need a blackout that covers the whole room
+  entry, and is not made until real use needs it (TODO).
+- **Stereo ATE missed its bar of 0.1336 m in 3 of the 5 runs of M4 and
+  `base3_stereo`**, 0.1559 and 0.1487 m (M4 runs 1 and 3) and 0.1581 m (base3
+  run 2); the other two (0.0959 and 0.1092 m) and both stereo merge runs
+  (0.1160, 0.1171 m) are inside it, so 3 of 7 stereo runs are above. **This is
+  not claimed as met.** The user's decision (2026-12-03) is to take it as the
+  run-to-run spread of stereo and to measure no further: stereo without loop
+  closing has ranged 0.076-0.188 m over the 7 runs on record (Phase 2
+  baseline 0.1076, 0.0763, 0.1336; `mem_base_stereo` 0.1334, 0.1876;
+  `base3_stereo` 0.1092, 0.1581), and the bar is the worst of the first three.
+  Mono is inside its bar everywhere (0.0999-0.1150 m with loop closing against
+  0.5845 m; `base3_mono` 0.5079 and 0.4371 m without it).
+  *Open observation, not a finding:* the two M4 stereo runs above the bar are
+  the two where global BAs were cut by the budget after only 1 to 3
+  iterations (run 1: 1 iteration at epoch 5; run 3: 2 and 3 iterations at
+  epochs 5 and 7); the run inside the bar (run 2) had a full 10 iterations at
+  epoch 5 and 8 at epoch 7. The pattern is
+  not clean: `m5_merge_stereo` run 2 was cut after 2 and 1 iterations and
+  ended at 0.1171 m, and `base3_stereo` run 2 (no global BA) is above the bar
+  too. The iteration time varies 3-5x at about 1480 Frames (0.5-14.5 s, the
+  same map size) and thermal-throttle messages were present in all runs
+  (42-58 per run), so they do not separate good from bad runs. Recorded in
+  `docs/TODO.md` ("Stereo accuracy").
+
+**Decision record (user, 2026-12-03).** "Since we do not have real world data,
+I would like to stop here and adapt our library to the real world problems and
+come to these problems later iff they arise. E.g., maybe the memory budget is
+not needed at all." and "1. close Phase 3, max_old_maps 4." Consequences:
+Phase 3 is closed with the stereo ATE bar missed and recorded as such; no
+stereo re-measurement and no bar change; `max_old_maps` stays 4; open
+questions are parked in `docs/TODO.md` until real use shows a problem.
+
+M4 (`--loop_closing`, default budget; "Loops" = corrected loops, classes by
+`tools/loop_report.py`: none is class false, the stereo ones with ref 1.10-1.85
+m are class between; "GBA" = runs / budget reached / interrupted).
+
+| Run | Maps | Loops | GBA | Longest GBA | Stop wait | Peak RSS | ATE against the bar |
+|---|---|---|---|---|---|---|---|
+| m4_mono 1 | 1 | 3 | 2 / 1 / 1 | 30 510 ms | 2 914 ms | 2 285 376 kB | Sim3 0.1054 m, bar 0.5845 |
+| m4_mono 2 | 1 | 2 | 2 / 2 / 0 | 32 206 ms | 1.2 ms | 2 213 532 kB | Sim3 0.1120 m, bar 0.5845 |
+| m4_mono 3 | 1 | 2 | 2 / 2 / 0 | 30 708 ms | 1.1 ms | 2 182 176 kB | Sim3 0.1150 m, bar 0.5845 |
+| m4_stereo 1 | 1 | 3 | 3 / 2 / 0 | 32 717 ms | 1.2 ms | 2 837 844 kB | SE3 **0.1559 m, above** 0.1336 |
+| m4_stereo 2 | 1 | 4 | 4 / 1 / 0 | 33 067 ms | 172.5 ms | 2 934 848 kB | SE3 0.0959 m, bar 0.1336 |
+| m4_stereo 3 | 1 | 4 | 4 / 2 / 0 | 35 304 ms | 1.2 ms | 2 987 660 kB | SE3 **0.1487 m, above** 0.1336 |
+
+The GBA column is `gba_runs / gba_budget / gba_interrupted` of `summary.tsv`;
+wall times 545-551 s mono and 1139-1172 s stereo. Peak RSS bars: mono at most 2.59 GB, stereo at most
+3.21 GB; all six hold.
+
+M5 merge (`--loop_closing --drop_frames 1500:1700`): in every run map 1 was
+lost and kept, map 2 started at the end of the blackout and was merged into
+map 1 once (class true, weld share 0.001-0.002), and no false merge or false
+loop was applied.
+
+| Run | Maps | Merges | Merge (query→match image, ref) and class | ATE against the bar |
+|---|---|---|---|---|
+| m5_merge_mono 1 | 1 | 1 | 1780→1426 (0.88 m), true | Sim3 0.1100 m, bar 0.5845 |
+| m5_merge_mono 2 | 1 | 1 | 1780→1423 (0.92 m), true | Sim3 0.0999 m, bar 0.5845 |
+| m5_merge_stereo 1 | 1 | 1 | 1784→1426 (0.67 m), true | SE3 0.1160 m, bar 0.1336 |
+| m5_merge_stereo 2 | 1 | 1 | 1784→1418 (0.83 m), true | SE3 0.1171 m, bar 0.1336 |
+
+M5 atlas (no loop closing, `--keep_lost_maps`, blackouts 1500:1700 and
+5500:5539). "Reactivations" is the Mapper's count of old maps made active
+again. The ATE is over the poses of the map active at the end that the
+reference matches ("matched"), not over the full sequence, so it is **not
+comparable to the bars**.
+
+| Run | Maps | Reactivations | Start-room outcome (second blackout) | ATE (matched poses) |
+|---|---|---|---|---|
+| m5_atlas_mono 1 | 2 | 0 | relocalized into map 2 (Frame 1748, 67 inliers) | 0.0336 m (417) |
+| m5_atlas_mono 2 | 3 | 0 | not recovered, map 2 set aside (1123 Frames), map 3 started | 0.0023 m (13) |
+| m5_atlas_stereo 1 | 3 | 0 | not recovered, map 2 set aside (1322 Frames), map 3 started | 0.0041 m (13) |
+| m5_atlas_stereo 2 | 3 | 0 | not recovered, map 2 set aside (1314 Frames), map 3 started | 0.0047 m (13) |
+| m5_atlas2_mono 1 | 2 | 0 | relocalized into map 2 (Frame 1716, 53 inliers) | 0.0332 m (427) |
+| m5_atlas2_mono 2 | 2 | 0 | relocalized into map 2 (Frame 1744, 58 inliers) | 0.0329 m (428) |
+| m5_atlas2_stereo 1 | 2 | 0 | relocalized into map 2 (Frame 2158, 64 inliers) | 0.0452 m (421) |
+| m5_atlas2_stereo 2 | 2 | 0 | relocalized into map 2 (Frame 2086, 62 inliers) | 0.0724 m (421) |
+
+In all 8 runs the first blackout went the same way: no candidate in 101
+attempts, map 1 set aside with 339-366 Frames and kept, map 2 started. The `m5_atlas_*` and `m5_atlas2_*` rows differ only
+in the revision and in run-to-run variation; no cause for the 3 unrecovered
+runs was looked for (no extra measurement, per the decision above).
+
+base3 (the default configuration: no loop closing, no `--keep_lost_maps`; the
+regression guard of the cap, the scale gate and the solver decision):
+
+| Run | ATE against the bar | Peak RSS |
+|---|---|---|
+| base3_mono 1 | Sim3 0.5079 m, bar 0.5845 | 966 836 kB |
+| base3_mono 2 | Sim3 0.4371 m, bar 0.5845 | 938 504 kB |
+| base3_stereo 1 | SE3 0.1092 m, bar 0.1336 | 1 466 668 kB |
+| base3_stereo 2 | SE3 **0.1581 m, above** 0.1336 | 1 480 316 kB |
+
+**Conclusions.**
+1. Global BA is bounded (longest 35.3 s, bound 39 s) and `Stop()` no longer
+   waits for it (at most 2.9 s, 1.2 ms in most runs); every finished global BA
+   was merged and every loop-closing run ends with one map.
+2. The merge smoke is unchanged: one true merge per run in 4 of 4, no false
+   merge, ATE inside the bars.
+3. Memory is not reduced; it did not grow past the baseline plus 10 %.
+4. The rejoin of an old map is built, unit- and Slam-tested, and not
+   demonstrated on real data; corridor1 never needed it.
+5. Stereo accuracy is **not shown to be within the Phase 2 bars**: 3 of 7
+   stereo runs are above. It is accepted as stereo run-to-run spread by the
+   user's decision, with the open observation about budget cuts above; GBA-01
+   and ATLAS-01 are closed on that basis and on the user's decision to stop
+   measuring, not on a clean pass of every bar.
+6. Loop closing stays off by default (DEC-2026-10-10-1); every loop-closing
+   run here set `--loop_closing`.
+
 ## 7. Coding Conventions
 
 **Naming (Google C++ style):**

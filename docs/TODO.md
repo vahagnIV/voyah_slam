@@ -766,7 +766,14 @@ BA" (smoke table there).
       does not move the peak bar; the next run pays page faults for the
       memory it takes back. Worth it only if device RSS between runs matters.
       Decided with the real device targets (user 2026-11-24: not in Phase 3).
-- [ ] **Global BA iteration or size cap:** on corridor1 (2026-10-10 smoke)
+      **Update 2026-12-03 (plan 03-14):** the corridor1 acceptance runs peaked
+      at 2.18-2.29 GB mono and 2.84-2.99 GB stereo with loop closing, inside
+      the baseline plus 10 % (2.59 / 3.21 GB) and not lower than it, still
+      2.3-2.4x / 1.9-2.0x of the no-loop-closing runs (DESIGN "Acceptance,
+      multi-map and global BA (Phase 3, 0.11.0)"). No reduction was made in
+      Phase 3; open, with the Phase 5 items below.
+- [x] **Global BA iteration or size cap:** done in Phase 3 (budget D-01..D-06,
+      acceptance 2026-12-03 below); on corridor1 (2026-10-10 smoke)
       a run took 3.3–28.2 s in mono and up to 82.5 / 85.2 s in stereo
       (1465 / 1654 Frames, 92k / 103k points), at 10 iterations; in mono
       run 2, 3 of 4 runs were interrupted by the next correction after
@@ -804,12 +811,23 @@ BA" (smoke table there).
       wanted; not done in Phase 3 plan 03-04. Also open: the log has no
       starting chi2 (the drop of iteration 0 is invisible), and the same map size
       took 18-44 s in stereo across runs (cause unidentified).
-- [ ] **More maps with global BA on corridor1** (2026-10-10 smoke): both mono
+      **Closed 2026-12-03 (plan 03-14), DESIGN "Acceptance, multi-map and
+      global BA (Phase 3, 0.11.0)":** with the default 30 s budget the longest
+      global BA of 6 loop-closing runs took 30.5-32.2 s mono and 32.7-35.3 s
+      stereo (bound 39 s), every finished one was merged, `Slam::Stop()` took
+      at most 2.9 s (1.1-172.5 ms in 9 of 10 runs, before 6-8 s). The three
+      leftovers above (A10 stop flag, starting chi2, the 3-5x run-to-run
+      iteration time at the same map size) are not defects of the budget; take
+      them up if real use shows a stop latency or a budget-cut problem.
+- [x] **More maps with global BA on corridor1** (2026-10-10 smoke): both mono
       runs and stereo run 2 with global BA lost map 1 after a false-loop
       correction (2, 2 and 4 maps), while the four essential-graph-only runs
       kept one map. No loss was caused by a merge itself; with two runs per
       mode the effect is not separable from run-to-run loop variance.
       Re-measure once look-alikes are rejected (step 6), with more runs.
+      **Re-measured 2026-12-03 (plan 03-14):** 1 map at the end in all 10
+      loop-closing runs (3 mono and 3 stereo full, 2 + 2 with the 1500:1700
+      blackout), no false loop or merge applied.
 - [x] ~~A dropped result is not retried~~ (done 2026-10-13, 0.4.0, ownership
       audit #3, D-25): the `GlobalBAFinished` drop limit (`max_events_in_flight`,
       `num_results_dropped`) is removed; results are published unbounded and
@@ -1023,9 +1041,19 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       `--max_old_maps=N`, `--reloc_max_candidates=N`). The values
       `max_candidates` (16) is a measured default since plan 03-14 and
       `max_old_maps` stays 4, unmeasured by choice (DESIGN decisions log,
-      2026-12-03). Still open: the corridor1
-      runs where the first loss leaves an old map of at least 10 Frames (the
-      03-11 smoke discarded an 8-Frame map 1), plan 03-14 Task 1/3.
+      2026-12-03). Plan 03-14 ran corridor1 with `--keep_lost_maps` (the first
+      blackout leaves an old map of 339-366 Frames, no longer discarded) and
+      saw 0 reactivations in 8 runs: the second blackout lies where the active
+      map 2 already holds the start-room entry, so the Tracker relocalized
+      into map 2, the designed behaviour (3 of the 8 runs did not recover at
+      all, see the short-blackout item below). Follow-up item next.
+- [ ] **Real-data demonstration of the direct rejoin of an old map** (plan
+      03-14, user decision 2026-12-03: only if real use needs it): corridor1
+      with the blackouts used so far never makes the Tracker rejoin map 1; a
+      real-data demonstration would need a blackout that covers the whole
+      start-room entry, so that map 2 holds nothing of the place the camera
+      returns to. The synthetic scenes (`SlamTest.*RelocalizesIntoInactiveMap`)
+      cover the path meanwhile.
 - [ ] **A `RelocalizedInMap` the Mapper no longer honours** (the Tracker's map
       is not active there any more, the target was dropped between the
       request and its reading) leaves the Tracker waiting for an answer that
@@ -1061,6 +1089,12 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       (`--keep_lost_maps`) or on a longer-lived map. Candidate for plan 03-14
       or a later phase (the MLPnP decision is made: P3P stays the default,
       so it does not depend on it; the user asked for no plan for it yet).
+      **Plan 03-14 data (with `--keep_lost_maps`):** the second blackout
+      (5500:5539, 40 frames) was not recovered in 3 of the 4 first runs (101
+      attempts, candidates in 62, none verified, at most 9 inliers) and was
+      recovered in the 4 reruns and in the other first run, 53-67 inliers;
+      the runs differ, no cause was looked for. Parked until real use shows a
+      relocalization problem (user, 2026-12-03).
 - [x] **Cap the relocalization candidates:** done in plan 03-09 (D-11):
       `RelocalizationOptions::max_candidates` bounds the verified groups per
       attempt over all searched maps (DESIGN "Relocalization and
@@ -1077,6 +1111,20 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       maps of corridor1 size the peak can pass that baseline; a session with
       tight memory sets `AtlasOptions::max_old_maps` (`--max_old_maps=N`).
       Revisit with real use and with the Phase 5 memory reductions (R1-R3).
+- [ ] **Stereo accuracy: revisit if real use shows stereo accuracy issues**
+      (plan 03-14, user decision 2026-12-03): stereo ATE was above the Phase 2
+      bar 0.1336 m in 3 of the 7 stereo runs of the acceptance (0.1559, 0.1487
+      with loop closing, 0.1581 without) and inside it in 4; stereo without
+      loop closing has ranged 0.076-0.188 m over the 7 runs on record. The
+      two loop-closing runs above the bar are the two with global BAs cut by
+      the 30 s budget after 1-3 iterations (iteration time varies 3-5x at
+      about 1480 Frames), but `m5_merge_stereo` 2 was cut after 2 and 1
+      iterations at 0.1171 m, so it is an observation, not a finding. Not
+      measured further and no bar changed. If it is taken up: (a) replace the
+      worst-of-three bar by a statistical stereo bar (a distribution over
+      several runs) or a regression check against 0.10.0; (b) a minimum number
+      of global BA iterations before the budget may cut. The 30 s default
+      stays.
 - [ ] **`FrameDatabase` duplicates each Frame's `BowVector`**
       (`FrameDatabase::frames_` and `ReplicaKeyFrame::bow`): about 22 KB per
       Frame (1400 words × 16 B). Bounded by the live Frames, not a leak.
