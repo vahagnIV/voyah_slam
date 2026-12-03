@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Multi-Map and Global BA Hardening
 status: executing
-stopped_at: Completed 03-13-PLAN.md
-last_updated: "2026-12-02T19:33:01.940Z"
+stopped_at: Completed 03-14-PLAN.md
+last_updated: "2026-12-03T06:27:46.799Z"
 last_activity: 2026-11-17
 last_activity_desc: Phase 03 execution started
-state_head: 4da5c9633531f89f64867f1a0fc89d67deb402a9
+state_head: 94769eeef0b7ec8ee3a7c83d211826761351eed5
 progress:
   total_phases: 7
   completed_phases: 2
   total_plans: 51
-  completed_plans: 49
+  completed_plans: 50
   percent: 29
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 ## Current Position
 
 Phase: 03 (Multi-Map and Global BA Hardening) — EXECUTING
-Plan: 14 of 15
+Plan: 15 of 15
 Status: Ready to execute
 Last activity: 2026-11-17 — Phase 03 execution started
 
@@ -106,6 +106,7 @@ Progress: [███░░░░░░░] 29%
 | Phase 03 P11 | 53 min | 3 tasks | 8 files |
 | Phase 03 P12 | 15 min | 3 tasks | 13 files |
 | Phase 03 P13 | 181 min | 3 tasks | 6 files |
+| Phase 03 P14 | 9h 20m | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -176,6 +177,8 @@ Recent decisions affecting current work:
 - [Phase 03]: 03-11: app flags --keep_lost_maps, --max_old_maps=N, --reloc_max_candidates=N, repeatable --drop_frames; corridor1_runs.sh column reactivations (21 columns); smoke atlas_smoke_stereo discarded an 8-Frame map 1, no reactivation (plan 03-14 needs a later first blackout)
 - [Phase 03]: 03-12 D-15: MLPnP written from the paper (no ported code) as geometry::SolveMlpnp; PnpOptions::solver and RelocalizationOptions::pnp_solver appended, P3P stays the default until the 03-13 corridor1 study and the user decide; Tracker relocalization debug lines end with 'in X ms'
 - [Phase 03]: D-15 [USER DECISION] 2026-12-02: keep P3P as the default PnP solver; MLPnP stays as an opt-in option (RelocalizationOptions::pnp_solver, apps' --pnp_solver). Measured on corridor1: recoveries P3P 20/37, MLPnP 22/37 (equal within run-to-run spread), MLPnP ~3 ms slower per failing RANSAC attempt, ATE equal. — No gain from MLPnP on corridor1; the failures happen before the solver (1-2 candidates, no BoW match). Plan 03-14 acceptance runs use P3P.
+- [Phase 03]: [USER DECISION] 2026-12-03: close Phase 3 with the stereo ATE bar missed in 3 of 7 stereo runs (accepted as stereo run-to-run spread, no further measurement, no bar change); max_old_maps stays 4; max_candidates 16
+- [Phase 03]: No speculative measurement: open questions are parked in docs/TODO.md until real use shows a problem (user, 2026-12-03)
 
 ### Pending Todos
 
@@ -205,6 +208,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-02T19:33:01.876Z
-Stopped at: Completed 03-13-PLAN.md
+Last session: 2026-12-03T06:27:46.735Z
+Stopped at: Completed 03-14-PLAN.md
 Resume file: None
