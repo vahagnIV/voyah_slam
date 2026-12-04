@@ -5517,6 +5517,10 @@ branch → review → merge to `master`. Update this document at the end.
   `OrbFeatureExtractor::DetectAndExtract`; masked keypoints, and with an optional margin keypoints near the mask, are
   dropped after the feature distribution and nothing is redistributed; no mask means unchanged output. See DESIGN
   "Feature mask (Phase 3.1, MASK-01)". The example apps take no mask yet (TODO).
+- Test suite (Phase 3.1, 0.11.1): 998 tests (953 `unit`, 44 `integration`, 1 `vocabulary`, skipped without ORBvoc);
+  `check_all` about 152 s. New tests of Phase 3.1: `OrbMaskTest.*` (10, `unit`) and
+  `OrbExtractorGoldenTest.Corridor1AllZeroMaskEqualsNoMask` (`integration`); the difference to the 0.11.0 entry (981)
+  also includes the tests the Phase 3 code-review fixes added after it.
 - Phase 3 (multi-map and global BA hardening, GBA-01 and ATLAS-01), package version 0.11.0 (branch
   `feat/phase3-gba-atlas`, merged to master as 234fb61): global BA bounded
   by a 30 s time budget with partial results and a stop inside an LM iteration; relocalization into inactive maps
