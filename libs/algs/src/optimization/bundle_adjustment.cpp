@@ -25,6 +25,16 @@
 #include "optimization/projection.h"
 #include "voyahslam/logging/logger.h"
 
+// AbortToken and IterationCheck below are single-threaded: with G2O_USE_OPENMP, g2o evaluates the
+// edges (SparseOptimizer::computeActiveErrors) and builds the system (BlockSolver::buildSystem) in
+// `omp parallel for` loops, so Poll() would race on its counters and call the caller's
+// should_stop / budget_exhausted (the GlobalBA's, which mutates its replica) from several threads.
+// The in-repo g2o recipe builds with OpenMP off; this stops a build that turns it on (Phase 3
+// review IN-02).
+#ifdef G2O_OPENMP
+#error "bundle_adjustment.cpp needs g2o built without OpenMP (G2O_USE_OPENMP=OFF): AbortToken is not thread-safe"
+#endif
+
 namespace voyahslam::optimization {
 namespace {
 
@@ -50,7 +60,8 @@ class IterationCheck;
 /// call returns at once: edge evaluations produce nothing and the linear solve fails, so g2o treats
 /// the trial as failed, pops it and reaches its force-stop check. Armed only inside
 /// SparseOptimizer::optimize: BundleAdjust's own evaluations of the edges are never cut. Nothing
-/// here throws, and g2o is not modified.
+/// here throws, and g2o is not modified. Not thread-safe: g2o must run single-threaded (no
+/// G2O_OPENMP, enforced by the #error at the top of this file).
 class AbortToken {
 public:
     AbortToken(IterationCheck& check, size_t poll_edges) : check_(check), poll_edges_(poll_edges) {}
