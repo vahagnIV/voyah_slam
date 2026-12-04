@@ -34,7 +34,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 1: API Ownership and Lifetime Contracts** - Finish the voyah_jni ownership audit: self-owning `shared_ptr<const T>` events (pools removed) and RAII observer subscriptions first, then thread affinity, lifecycle, extractor, logger and image fixes (ROADMAP "API hardening", inserted 2026-10-12) (completed 2026-10-27)
 - [x] **Phase 2: Loop-Closing False-Positive Rejection** - Reject same-heading look-alike loops and false merges so loop closing and merging stop worsening corridor1 (ROADMAP step 6, first item) (completed 2026-11-06)
 - [x] **Phase 3: Multi-Map and Global BA Hardening** - Bound global BA time and memory and let a lost Tracker relocalize into inactive maps (completed 2026-12-04)
-- [ ] **Phase 3.1: Feature Mask** (INSERTED) - Per-frame caller mask per camera drops masked keypoints (lawnmower grass, other cars)
+- [x] **Phase 3.1: Feature Mask** (INSERTED) - Per-frame caller mask per camera drops masked keypoints (lawnmower grass, other cars) (completed 2026-12-04)
 - [ ] **Phase 4: Feature Front-End and Geometry Robustness** - Per-level FAST extractor, 5-point solver and full-FOV rays, descriptor-traits layering, own vocabulary
 - [ ] **Phase 5: Consumer Runtime and Platform Readiness** - Lossy delivery for display observers, storage and pool sizing, Tracker measurement policy, arm64/Android validation
 - [ ] **Phase 6: Remote Components and Mixed-Camera Maps** - Serialization and remote viewer, component late joining, mono and stereo keyframes in one map
@@ -260,7 +260,7 @@ Plans:
   3. The mask is supplied by the caller (the app runs its own segmentation); the library does not segment, and no keypoint budget is redistributed.
   4. `check_all` is green.
 
-**Plans:** 2/2 plans executed (sequential; one release, voyahslam 0.11.1 on the phase's feature branch, merged only on the user's "merge and push")
+**Plans:** 2/2 plans complete (sequential; one release, voyahslam 0.11.1 on the phase's feature branch, merged only on the user's "merge and push")
 **Notes**: Real-world-first priority (lawnmower, car projects), agreed 2026-12-03; answers in memory "feature-mask".
 
 Plans:
