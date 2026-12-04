@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: "03.1"
 current_phase_name: Feature Mask
 status: executing
-stopped_at: Phase 03 complete, ready to plan Phase 4
-last_updated: "2026-12-04T09:53:16.647Z"
+stopped_at: Completed 03.1-01-PLAN.md
+last_updated: "2026-12-04T10:29:49.192Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 03 complete; Phase 3.1 Feature Mask inserted
-state_head: d134ed58578c786f3f73b6ac1e4b93490c38c1a6
+state_head: ad6698bc2b3c6a00b7841eb2f7ad02d3e3402845
 progress:
   total_phases: 8
   completed_phases: 3
   total_plans: 53
-  completed_plans: 51
+  completed_plans: 52
   percent: 38
 ---
 
@@ -109,6 +109,7 @@ Progress: [████░░░░░░] 38%
 | Phase 03 P13 | 181 min | 3 tasks | 6 files |
 | Phase 03 P14 | 9h 20m | 3 tasks | 7 files |
 | Phase 03 P15 | 1h 20m active (7h 54m wall incl. a 6.6h suspend) | 3 tasks | 7 files |
+| Phase 03.1 P01 | 11 min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -182,6 +183,8 @@ Recent decisions affecting current work:
 - [Phase 03]: [USER DECISION] 2026-12-03: close Phase 3 with the stereo ATE bar missed in 3 of 7 stereo runs (accepted as stereo run-to-run spread, no further measurement, no bar change); max_old_maps stays 4; max_candidates 16
 - [Phase 03]: No speculative measurement: open questions are parked in docs/TODO.md until real use shows a problem (user, 2026-12-03)
 - [Phase 03]: 0.11.0 (SOVERSION 0.11) is the first release under GPL-3.0-or-later; EventType::RelocalizedInMap before TrackingLost (7 to 8) — ABI change for voyah_jni; licence from the user's commit e0dae1c; branch ready, no merge or push until the user's literal merge and push
+- [Phase 03.1]: D-07: masked keypoints dropped per level after the quadtree distribution, before orientation and descriptors; no backfill, no redistribution — Result = unmasked result minus masked columns; accepted edge consequence logged in TODO
+- [Phase 03.1]: Mask API: two new DetectAndExtract overloads (mask, mask_margin=0), existing two unchanged; margin = square level-0 window — No mangled-name change for built consumers (voyah_jni); options struct deferred until a third mask option
 
 ### Pending Todos
 
@@ -216,6 +219,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T14:25:01.127Z
-Stopped at: Phase 03 complete, ready to plan Phase 4
+Last session: 2026-12-04T10:29:49.123Z
+Stopped at: Completed 03.1-01-PLAN.md
 Resume file: None
