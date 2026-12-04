@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -45,7 +46,11 @@ Mapper<TFeatureExtractor>::Mapper(MapperOptions options,
     : EventNode("Mapper")
     , options_(options)
     , vocabulary_(std::move(vocabulary))
-    , initializer_(std::move(options.initializer)) {}
+    , initializer_(std::move(options.initializer)) {
+    if (options_.atlas.max_old_maps == 0) {
+        throw std::invalid_argument("MapperOptions::atlas.max_old_maps must be at least 1");
+    }
+}
 
 template <typename TFeatureExtractor>
 Mapper<TFeatureExtractor>::~Mapper() {
@@ -89,14 +94,21 @@ bool Mapper<TFeatureExtractor>::ProcessPending() {
 template <typename TFeatureExtractor>
 void Mapper<TFeatureExtractor>::MarkSupersededFrameTracked() {
     superseded_.assign(batch_.size(), false);
-    // Maps with a FrameTracked or final TrackingLost later in the batch; a
-    // batch rarely spans more than one or two maps. A non-final TrackingLost
-    // keeps the map, so it supersedes nothing.
+    // Maps with a FrameTracked, final TrackingLost or RelocalizedInMap (the
+    // Tracker leaves its map) later in the batch; a batch rarely spans more
+    // than one or two maps. A non-final TrackingLost keeps the map, so it
+    // supersedes nothing. A RelocalizedInMap counts only if the Mapper will
+    // honour it (CanReactivate, judged on the state at the start of the
+    // batch): one it rejects leaves the map active and its earlier
+    // FrameTracked, keyframe candidates among them, are still needed.
     std::vector<map::MapId> later;
     for (size_t i = batch_.size(); i-- > 0;) {
         const events::Event& event = *batch_[i];
-        const bool final_lost = event.type == events::EventType::TrackingLost &&
-                                static_cast<const events::TrackingLost&>(event).final;
+        const bool final_lost =
+            (event.type == events::EventType::TrackingLost &&
+             static_cast<const events::TrackingLost&>(event).final) ||
+            (event.type == events::EventType::RelocalizedInMap &&
+             CanReactivate(static_cast<const events::RelocalizedInMap&>(event)));
         if (event.type != events::EventType::FrameTracked && !final_lost) {
             continue;
         }
@@ -123,6 +135,9 @@ void Mapper<TFeatureExtractor>::ApplyEvent(const events::Event& event) {
             return;
         case events::EventType::TrackingLost:
             OnTrackingLost(static_cast<const events::TrackingLost&>(event));
+            return;
+        case events::EventType::RelocalizedInMap:
+            OnRelocalizedInMap(static_cast<const events::RelocalizedInMap&>(event));
             return;
         case events::EventType::LoopDetected: {
             // A LoopDetected across two maps is a merge, never a loop.
@@ -186,6 +201,10 @@ void Mapper<TFeatureExtractor>::OnInitializationMeasurement(
 
     // The next map: ids are never reused.
     ActivateNewMap(next_map_id_);
+    if (!base_map_assigned_) {
+        base_map_ = next_map_id_;  // the session's first map (D-14)
+        base_map_assigned_ = true;
+    }
     for (auto& keyframe : initial->keyframes) {
         // The initial Frames' measurements come from InitializationMeasurement
         // events, not from FrameTracked: they become shared here, once.
@@ -220,22 +239,93 @@ void Mapper<TFeatureExtractor>::OnTrackingLost(const events::TrackingLost& event
     // ORB-SLAM3 Tracking: a small map is discarded (ResetActiveMap), a
     // larger one kept inactive (CreateMapInAtlas). One transaction tells
     // every replica's Atlas, and leaves no map active until the next new map.
-    const map::MapId lost = *active_;
-    const size_t num_frames = num_keyframes_.load(std::memory_order_relaxed);
-    const bool keep = num_frames >= options_.atlas.min_frames_to_keep;
+    // It is built first, so its map_id is the lost map.
     auto transaction = CreateTransaction();
-    if (!keep) {
-        transaction->removed_maps.push_back(lost);
+    for (const map::MapId removed : SetAsideActive()) {
+        transaction->removed_maps.push_back(removed);
     }
     transaction->active_map.reset();
-    log_->info("Map {} lost with {} Frames: {}", lost.value, num_frames, keep ? "kept inactive" : "discarded");
-    Deactivate();
-    if (!keep) {
-        maps_.erase(lost);
-    }
     initializer_.Reset();
     SetState(MapperState::Initializing);
     observable_.Notify(std::move(transaction));
+}
+
+template <typename TFeatureExtractor>
+bool Mapper<TFeatureExtractor>::CanReactivate(const events::RelocalizedInMap& event) const {
+    return IsActive(event.map_id) && event.target_map != event.map_id && maps_.contains(event.target_map);
+}
+
+template <typename TFeatureExtractor>
+void Mapper<TFeatureExtractor>::OnRelocalizedInMap(const events::RelocalizedInMap& event) {
+    if (!IsActive(event.map_id)) {
+        // Stale: the Tracker's loss, a merge or a newer request already moved
+        // the Mapper on (or no map is active).
+        log_->debug("RelocalizedInMap into map {} while lost in map {}: stale (active map {})",
+                    event.target_map.value, event.map_id.value, active_ ? active_->value : 0);
+        return;
+    }
+    if (event.target_map == event.map_id || !maps_.contains(event.target_map)) {
+        log_->debug("RelocalizedInMap into map {} while lost in map {}: target unknown, removed or active",
+                    event.target_map.value, event.map_id.value);
+        return;
+    }
+    // The lost map is set aside by today's rule; the target counts as active
+    // for the old-map cap and is never evicted by it.
+    const map::MapId lost = *active_;
+    const std::vector<map::MapId> removed = SetAsideActive(event.target_map);
+    ActivateExisting(event.target_map);
+    // Built after the switch: map_id, epoch and active_map are the target's.
+    auto transaction = CreateTransaction();
+    transaction->removed_maps = removed;
+    num_reactivations_.fetch_add(1, std::memory_order_acq_rel);
+    log_->info("Map {} reactivated: the Tracker relocalized in it against Frame {} ({} inliers) while lost in "
+               "map {}; map {} {}",
+               event.target_map.value, event.frame.value, event.num_inliers, lost.value, lost.value,
+               maps_.contains(lost) ? "kept inactive" : "discarded");
+    observable_.Notify(std::move(transaction));
+}
+
+template <typename TFeatureExtractor>
+std::vector<map::MapId> Mapper<TFeatureExtractor>::SetAsideActive(std::optional<map::MapId> incoming) {
+    assert(active_);
+    const map::MapId lost = *active_;
+    const size_t num_frames = num_keyframes_.load(std::memory_order_relaxed);
+    const bool keep = num_frames >= options_.atlas.min_frames_to_keep;
+    log_->info("Map {} set aside with {} Frames: {}", lost.value, num_frames,
+               keep ? "kept inactive" : "discarded");
+    Deactivate();
+    std::vector<map::MapId> removed;
+    if (!keep) {
+        maps_.erase(lost);
+        removed.push_back(lost);
+        if (base_map_ == lost) {
+            base_map_.reset();  // no map is protected for the rest of the session (D-18)
+        }
+    }
+    // The old-map cap (D-14): the map just set aside is a candidate too (D-18).
+    const size_t num_active = (active_ ? 1 : 0) + (incoming ? 1 : 0);
+    while (maps_.size() - num_active > options_.atlas.max_old_maps) {
+        std::optional<map::MapId> victim;
+        size_t victim_frames = 0;
+        for (const auto& [id, state] : maps_) {  // ascending ids: a tie keeps the lowest
+            if (id == base_map_ || id == active_ || id == incoming) {
+                continue;
+            }
+            const size_t frames = num_keyframes(id);
+            if (!victim || frames < victim_frames) {
+                victim = id;
+                victim_frames = frames;
+            }
+        }
+        if (!victim) {
+            break;  // only the base map is over the cap
+        }
+        log_->info("Map {} discarded by the old-map cap ({} Frames, cap {})", victim->value, victim_frames,
+                   options_.atlas.max_old_maps);
+        maps_.erase(*victim);
+        removed.push_back(*victim);
+    }
+    return removed;
 }
 
 template <typename TFeatureExtractor>
@@ -243,6 +333,17 @@ void Mapper<TFeatureExtractor>::ActivateNewMap(map::MapId id) {
     assert(!active_ && !maps_.contains(id));
     active_state_ = &maps_.try_emplace(id).first->second;
     active_ = id;
+}
+
+template <typename TFeatureExtractor>
+void Mapper<TFeatureExtractor>::ActivateExisting(map::MapId id) {
+    assert(!active_ && maps_.contains(id));
+    active_state_ = &maps_.at(id);
+    active_ = id;
+    backlog_ = 0;
+    current_map_id_.store(id, std::memory_order_release);
+    num_keyframes_.store(num_keyframes(id), std::memory_order_release);
+    num_map_points_.store(active_state_->map_points.size(), std::memory_order_release);
 }
 
 template <typename TFeatureExtractor>
@@ -326,7 +427,14 @@ auto Mapper<TFeatureExtractor>::AddKeyFrame(map::FrameId id,
     if (Active().keyframes.empty()) {
         Active().first_slot = Active().root = id;
     }
-    // New Frames take the next id: the active map holds the newest Frame.
+    // New Frames take the next id: the active map holds the newest Frame. After
+    // a reactivation the ids in between were taken by other maps (Frame ids are
+    // global): their slots stay empty, so FindRecord still finds every Frame.
+    const size_t slot = id.value - Active().first_slot.value;
+    assert(id.value >= Active().first_slot.value && slot >= Active().keyframes.size());
+    if (slot > Active().keyframes.size()) {
+        Active().keyframes.resize(slot);
+    }
     assert(id.value == Active().first_slot.value + Active().keyframes.size());
     KeyFrameRecord& record =
         *Active().keyframes.emplace_back(KeyFrameRecord{TKeyFrame(id, pose, std::move(measurement)), {}, {}});

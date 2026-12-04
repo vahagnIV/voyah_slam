@@ -267,3 +267,15 @@ kept one map and ATE stayed below the worst baseline (DESIGN "Smoke,
 look-alike rejection (Phase 2, 0.10.0)"). Loop closing stays opt-in and off by
 default (switching it on needs the user's approval: memory about 2x, and the
 stereo start-room return is not detected yet, see TODO).
+
+Second item: **done** (Phase 3, 0.11.0, branch `feat/phase3-gba-atlas`; merge waits
+for the user's "merge and push"): the global BA is bounded by a 30 s time budget
+(it publishes its last finished iteration, and a stop request cuts an iteration in
+progress), and a lost Tracker relocalizes into inactive maps (`RelocalizedInMap`,
+opt-in `keep_lost_maps`, at most 4 old maps, at most 16 candidates; MLPnP is an
+opt-in solver). Memory with loop closing is measured, not reduced (about 2x the
+run without it; no memory budget by user decision, reductions R1-R3 are Phase 5).
+The stereo ATE bar of Phase 2 was missed in 3 of 5 acceptance runs and accepted by
+the user as run-to-run spread; the direct rejoin of an old map is shown by the
+synthetic `Slam` tests, not on corridor1. See DESIGN "Acceptance, multi-map and
+global BA (Phase 3, 0.11.0)".

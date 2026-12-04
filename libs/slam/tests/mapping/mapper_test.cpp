@@ -160,6 +160,19 @@ protected:
         tracker_.Notify(std::move(event));
     }
 
+    // A RelocalizedInMap request: lost in `lost`, relocalized against `frame`
+    // of the inactive map `target`.
+    void PublishRelocalizedInMap(uint32_t lost, uint32_t target, map::FrameId frame, double timestamp,
+                                 uint32_t num_inliers = 40) {
+        auto event = std::make_shared<events::RelocalizedInMap>();
+        event->map_id = map::MapId{lost};
+        event->target_map = map::MapId{target};
+        event->frame = frame;
+        event->timestamp = timestamp;
+        event->num_inliers = num_inliers;
+        tracker_.Notify(std::move(event));
+    }
+
     // Everything captured so far; `after_each` runs once each event has been
     // applied to the replica.
     std::vector<Published> TakeCaptured(
@@ -236,15 +249,25 @@ protected:
                 p.absorbed_map = transaction->absorbed_map;
                 // Every transaction names the active map: its own, or none
                 // when it drops (removes or deactivates) its map; it removes
-                // no other map but the one a merge absorbed.
+                // no other map but the one a merge absorbed and, with a final
+                // loss or a reactivation, the ones the old-map cap drops (and
+                // a reactivation the map it set aside, if discarded). Never
+                // the active map, and each once.
                 if (p.absorbed_map) {
                     EXPECT_EQ(p.active_map, p.map_id);
                     EXPECT_EQ(p.removed_maps, std::vector<map::MapId>{*p.absorbed_map});
                 } else if (p.active_map) {
                     EXPECT_EQ(p.active_map, p.map_id);
-                    EXPECT_TRUE(p.removed_maps.empty());
+                    EXPECT_EQ(std::count(p.removed_maps.begin(), p.removed_maps.end(), *p.active_map), 0);
+                    std::vector<map::MapId> sorted = p.removed_maps;
+                    std::sort(sorted.begin(), sorted.end());
+                    EXPECT_EQ(std::adjacent_find(sorted.begin(), sorted.end()), sorted.end());
                 } else if (!p.removed_maps.empty()) {
-                    EXPECT_EQ(p.removed_maps, std::vector<map::MapId>{p.map_id});
+                    // A final loss: the lost map when it was discarded, and
+                    // any map the old-map cap dropped with it, each once.
+                    std::vector<map::MapId> sorted = p.removed_maps;
+                    std::sort(sorted.begin(), sorted.end());
+                    EXPECT_EQ(std::adjacent_find(sorted.begin(), sorted.end()), sorted.end());
                 }
             }
             ExpectApplied(p);
@@ -2484,6 +2507,37 @@ protected:
         }
     }
 
+    // The old-map cap tests (D-14, D-18) build maps that differ only in their
+    // Frame counts: a stereo map has one Frame, a monocular one two (the
+    // initial pair), GrowMonoMap(n) map 1 has n.
+    void NewStereoMap(uint32_t map) {
+        InitializeStereo(100.0 + map);
+        ASSERT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{map});
+        ASSERT_EQ(mapper_.num_keyframes(), 1u);
+    }
+    // A monocular map from sequence frame `begin` on (two Frames).
+    void NewMonoMap(uint32_t map, size_t begin) {
+        const std::vector<Published> published = InitializeMono(begin);
+        ASSERT_EQ(published.size(), 1u);
+        ASSERT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{map});
+        ASSERT_EQ(mapper_.num_keyframes(), 2u);
+    }
+    // A final TrackingLost of the active map `map`; returns its one transaction
+    // (removed_maps lists every map the Mapper dropped).
+    Published SetAside(uint32_t map) {
+        PublishTrackingLost(map, 1000.0 + static_cast<double>(map));
+        Drain();
+        std::vector<Published> published = TakeCaptured();
+        EXPECT_EQ(published.size(), 1u) << "map " << map;
+        EXPECT_FALSE(MapperTestAccess::ActiveMap(mapper_).has_value());
+        return published.size() == 1 ? std::move(published[0]) : Published{};
+    }
+    static std::vector<map::MapId> Ids(std::initializer_list<uint32_t> values) {
+        std::vector<map::MapId> ids;
+        for (const uint32_t value : values) ids.push_back(map::MapId{value});
+        return ids;
+    }
+
     void PublishLoop(uint32_t map, map::FrameId query, map::FrameId match) {
         auto event = std::make_shared<events::LoopDetected>();
         event->map_id = event->query_map_id = event->match_map_id = map::MapId{map};
@@ -2638,6 +2692,504 @@ TEST_F(MapperAtlasTest, ReplicasMirrorAtlas) {
     ExpectReplicaMirrorsAtlas();
     EXPECT_EQ(MapperTestAccess::MapIds(mapper_), (std::vector<map::MapId>{map::MapId{1}, map::MapId{3}}));
     EXPECT_EQ(atlas_.active_map(), map::MapId{3});
+}
+
+// The old-map cap (D-14): above atlas.max_old_maps inactive maps, the one with
+// the fewest Frames other than the base map is discarded in the loss's own
+// transaction. Maps 1 (stereo, the base map), 2 (stereo) and 3 (monocular, two
+// Frames) are lost in turn with a cap of 2: at map 3's loss map 2 goes.
+TEST_F(MapperAtlasTest, CapEvictsSmallestNonBaseMap) {
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/2);
+    NewStereoMap(1);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+    EXPECT_TRUE(SetAside(1).removed_maps.empty());
+    NewStereoMap(2);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(SetAside(2).removed_maps.empty());
+    NewMonoMap(3, 17);
+    ASSERT_FALSE(HasFatalFailure());
+
+    const Published lost = SetAside(3);
+
+    EXPECT_EQ(lost.map_id, map::MapId{3});
+    EXPECT_EQ(lost.removed_maps, Ids({2}));
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1, 3}));
+    EXPECT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+    ExpectReplicaMirrorsAtlas();
+}
+
+// D-18: the map just set aside is a candidate like any other: here it is the
+// smallest non-base map (map 1 has 3 Frames, map 2 two, map 3 one).
+TEST_F(MapperAtlasTest, JustSetAsideMapIsEvictionCandidate) {
+    GrowMonoMap(3);
+    ASSERT_FALSE(HasFatalFailure());
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/2);
+    EXPECT_TRUE(SetAside(1).removed_maps.empty());
+    NewMonoMap(2, 17);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(SetAside(2).removed_maps.empty());
+    NewStereoMap(3);
+    ASSERT_FALSE(HasFatalFailure());
+
+    const Published lost = SetAside(3);
+
+    EXPECT_EQ(lost.map_id, map::MapId{3});
+    EXPECT_EQ(lost.removed_maps, Ids({3}));  // its own map: the loss removes it at once
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1, 2}));
+    ExpectReplicaMirrorsAtlas();
+}
+
+// The base map has the fewest Frames (one against two) and the lowest id, yet
+// another map is removed.
+TEST_F(MapperAtlasTest, BaseMapNeverEvicted) {
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/2);
+    NewStereoMap(1);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(SetAside(1).removed_maps.empty());
+    NewMonoMap(2, 17);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(SetAside(2).removed_maps.empty());
+    NewMonoMap(3, 24);  // the 30-frame sequence initializes from 24 (frame 28)
+    ASSERT_FALSE(HasFatalFailure());
+
+    const Published lost = SetAside(3);
+
+    EXPECT_EQ(lost.removed_maps, Ids({2}));  // 2 and 3 tie on two Frames: the oldest
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1, 3}));
+    EXPECT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+    ExpectReplicaMirrorsAtlas();
+}
+
+// Boundary: exactly max_old_maps inactive maps evict nothing; one more evicts
+// exactly one.
+TEST_F(MapperAtlasTest, CapExactlyReachedEvictsNothing) {
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/2);
+    for (uint32_t map = 1; map <= 2; ++map) {
+        NewStereoMap(map);
+        ASSERT_FALSE(HasFatalFailure());
+        EXPECT_TRUE(SetAside(map).removed_maps.empty()) << "map " << map;
+        EXPECT_EQ(MapperTestAccess::InactiveMapIds(mapper_).size(), map);
+    }
+    ASSERT_EQ(MapperTestAccess::InactiveMapIds(mapper_).size(), 2u);  // exactly the cap
+    NewStereoMap(3);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(MapperTestAccess::InactiveMapIds(mapper_), Ids({1, 2}));  // map 3 is active: 2 inactive
+
+    const Published lost = SetAside(3);
+
+    EXPECT_EQ(lost.removed_maps.size(), 1u);
+    EXPECT_EQ(MapperTestAccess::InactiveMapIds(mapper_).size(), 2u);
+}
+
+// Boundary: a lost map with exactly min_frames_to_keep Frames is kept (>=), one
+// with one Frame fewer is discarded.
+TEST_F(MapperAtlasTest, KeepsAtExactlyMinFramesToKeep) {
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/2, /*max_old_maps=*/4);
+    NewMonoMap(1, 0);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(SetAside(1).removed_maps.empty());  // 2 Frames: kept
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1}));
+    NewStereoMap(2);
+    ASSERT_FALSE(HasFatalFailure());
+
+    const Published lost = SetAside(2);  // 1 Frame: discarded
+
+    EXPECT_EQ(lost.removed_maps, Ids({2}));
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1}));
+    ExpectReplicaMirrorsAtlas();
+}
+
+// Precision: four maps of one Frame each, cap 3: map 1 is the base map, and of
+// the tied maps 2, 3 and 4 (4 is the one just set aside) the lowest id goes.
+TEST_F(MapperAtlasTest, EvictionTieTakesLowestMapId) {
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/3);
+    for (uint32_t map = 1; map <= 3; ++map) {
+        NewStereoMap(map);
+        ASSERT_FALSE(HasFatalFailure());
+        EXPECT_TRUE(SetAside(map).removed_maps.empty());
+    }
+    NewStereoMap(4);
+    ASSERT_FALSE(HasFatalFailure());
+
+    const Published lost = SetAside(4);
+
+    EXPECT_EQ(lost.removed_maps, Ids({2}));
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1, 3, 4}));
+}
+
+// D-18: map 1 (the base map) is lost below min_frames_to_keep and discarded:
+// no map is protected afterwards, so the cap removes the session's oldest live
+// map (map 2, which is no base map: it was not the first).
+TEST_F(MapperAtlasTest, BaseMapDiscardedLeavesNoProtection) {
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/2, /*max_old_maps=*/1);
+    NewStereoMap(1);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+    EXPECT_EQ(SetAside(1).removed_maps, Ids({1}));
+    EXPECT_FALSE(MapperTestAccess::BaseMap(mapper_).has_value());
+
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/1);
+    NewStereoMap(2);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_FALSE(MapperTestAccess::BaseMap(mapper_).has_value());  // the second map is not a base map
+    EXPECT_TRUE(SetAside(2).removed_maps.empty());
+    NewStereoMap(3);
+    ASSERT_FALSE(HasFatalFailure());
+
+    const Published lost = SetAside(3);
+
+    EXPECT_EQ(lost.removed_maps, Ids({2}));
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({3}));
+    EXPECT_FALSE(MapperTestAccess::BaseMap(mapper_).has_value());
+    ExpectReplicaMirrorsAtlas();
+}
+
+// The defaults of AtlasOptions (plan 03-14, D-14): ORB-SLAM3's 10 and 25, lost
+// maps discarded without loop closing, and at most four inactive maps. The 4 is
+// the user's choice of 2026-12-03, not a measured bound: the memory-derived value
+// was 1, but the user doubts the memory rule is needed before real use shows a
+// problem (DESIGN decisions log, 2026-12-03).
+TEST_F(MapperAtlasTest, DefaultOptions) {
+    const MapperOptions options;
+    EXPECT_EQ(options.atlas.min_frames_to_keep, 10u);
+    EXPECT_EQ(options.atlas.merge_window, 25u);
+    EXPECT_FALSE(options.atlas.keep_lost_maps);
+    EXPECT_EQ(options.atlas.max_old_maps, 4u);
+}
+
+TEST_F(MapperAtlasTest, RejectsZeroMaxOldMaps) {
+    MapperOptions options;
+    options.atlas.max_old_maps = 0;
+    EXPECT_THROW(TMapper{options}, std::invalid_argument);
+    options.atlas.max_old_maps = 1;
+    EXPECT_NO_THROW(TMapper{options});
+}
+
+// Reactivating an old map (ATLAS-01, D-12, D-17). Map 1 is one stereo Frame
+// (id 0), set aside and kept; map 2 is the monocular map of SetUpMonoMap
+// (Frames 1 and 2, active). Frame culling is off.
+class MapperReactivationTest : public MapperAtlasTest {
+protected:
+    // Map 1: the stereo map, lost and kept (min_frames_to_keep 1, cap 4).
+    // Returns its Frame.
+    PublishedFrame KeepStereoMapOne() {
+        MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/4);
+        const Published initial = InitializeStereoMap();
+        EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{1});
+        const PublishedFrame first = initial.frame();
+        EXPECT_TRUE(SetAside(1).removed_maps.empty());
+        return first;
+    }
+
+    // One reactivation transaction of map `map` at its epoch: it names the
+    // map active and carries nothing else.
+    void ExpectReactivation(const Published& actual, uint32_t map) const {
+        EXPECT_EQ(actual.type, events::EventType::MapTransaction);
+        EXPECT_EQ(actual.map_id, map::MapId{map});
+        EXPECT_EQ(actual.map_epoch, 0u);
+        EXPECT_EQ(actual.active_map, map::MapId{map});
+        EXPECT_FALSE(actual.new_map);
+        EXPECT_TRUE(actual.frames.empty());
+        EXPECT_EQ(actual.count, 0u);
+        EXPECT_EQ(actual.num_updated, 0u);
+        EXPECT_EQ(actual.num_added_observations, 0u);
+        EXPECT_EQ(actual.num_other_parts, 0u);
+        EXPECT_TRUE(actual.parent_changes.empty());
+        EXPECT_TRUE(actual.added_loop_edges.empty());
+        EXPECT_FALSE(actual.absorbed_map.has_value());
+    }
+};
+
+TEST_F(MapperReactivationTest, ReactivatesKeptMapAndSetsActiveAside) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{2});
+    const size_t map_1_points = MapperTestAccess::NumPoints(mapper_, map::MapId{1});
+    const size_t map_2_points = MapperTestAccess::NumPoints(mapper_, map::MapId{2});
+    ASSERT_EQ(mapper_.num_reactivations(), 0u);
+
+    PublishRelocalizedInMap(2, 1, first.frame_id, 5.0);
+    Drain();
+
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    ExpectReactivation(published[0], 1);
+    EXPECT_TRUE(published[0].removed_maps.empty());
+    EXPECT_EQ(mapper_.state(), MapperState::Mapping);
+    EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{1});
+    EXPECT_EQ(mapper_.current_map_id(), map::MapId{1});
+    EXPECT_EQ(mapper_.num_keyframes(), 1u);  // map 1's alive Frames
+    EXPECT_EQ(mapper_.num_map_points(), map_1_points);
+    EXPECT_EQ(mapper_.num_reactivations(), 1u);
+    // Map 2 is inactive and live, as it was.
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1, 2}));
+    EXPECT_EQ(MapperTestAccess::InactiveMapIds(mapper_), Ids({2}));
+    EXPECT_EQ(MapperTestAccess::NumKeyframes(mapper_, map::MapId{2}), 2u);
+    EXPECT_EQ(MapperTestAccess::NumPoints(mapper_, map::MapId{2}), map_2_points);
+    ExpectReplicaMirrorsAtlas();
+}
+
+TEST_F(MapperReactivationTest, YoungActiveMapIsDiscarded) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2: two Frames
+    ASSERT_FALSE(HasFatalFailure());
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/3, /*max_old_maps=*/4);
+
+    PublishRelocalizedInMap(2, 1, first.frame_id, 5.0);
+    Drain();
+
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    ExpectReactivation(published[0], 1);
+    EXPECT_EQ(published[0].removed_maps, Ids({2}));
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1}));
+    EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{1});
+    EXPECT_EQ(mapper_.num_reactivations(), 1u);
+    ExpectReplicaMirrorsAtlas();
+}
+
+// The cap applies on a reactivation too. In normal use the number of inactive
+// maps does not grow by one (the target leaves them as the lost map joins), so
+// the cap is lowered here to put the Atlas over it: maps 1 (the base map, 1
+// Frame), 2 (2 Frames), 3 (1 Frame) and 4 (2 Frames, active). Map 3 is the
+// smallest non-base map, but it is the target: map 2 (the lowest id of the two
+// 2-Frame maps) goes instead, in the reactivation's own transaction.
+TEST_F(MapperReactivationTest, CapAppliesOnReactivation) {
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/3);
+    NewStereoMap(1);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(SetAside(1).removed_maps.empty());
+    SetUpMonoMap();  // map 2
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(SetAside(2).removed_maps.empty());
+    NewStereoMap(3);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(SetAside(3).removed_maps.empty());
+    NewMonoMap(4, 17);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/2);
+
+    PublishRelocalizedInMap(4, 3, map::FrameId{0}, 5.0);
+    Drain();
+
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    ExpectReactivation(published[0], 3);
+    EXPECT_EQ(published[0].removed_maps, Ids({2}));
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1, 3, 4}));
+    EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{3});
+    EXPECT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+    ExpectReplicaMirrorsAtlas();
+}
+
+// A request that no longer applies changes nothing and publishes nothing.
+TEST_F(MapperReactivationTest, IgnoresStaleRequest) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2, active
+    ASSERT_FALSE(HasFatalFailure());
+    const auto expect_ignored = [&](const char* what) {
+        Drain();
+        EXPECT_TRUE(TakeCaptured().empty()) << what;
+        EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{2}) << what;
+        EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1, 2})) << what;
+        EXPECT_EQ(mapper_.state(), MapperState::Mapping) << what;
+        EXPECT_EQ(mapper_.num_reactivations(), 0u) << what;
+    };
+
+    PublishRelocalizedInMap(1, 2, map::FrameId{1}, 5.0);  // lost in map 1, not the active map
+    expect_ignored("map_id is not the active map");
+    PublishRelocalizedInMap(2, 99, map::FrameId{0}, 5.0);
+    expect_ignored("unknown target");
+    PublishRelocalizedInMap(2, 2, map::FrameId{1}, 5.0);
+    expect_ignored("target is the active map");
+
+    // The final TrackingLost of map 2 is processed first: no map is active.
+    PublishTrackingLost(2, 6.0);
+    PublishRelocalizedInMap(2, 1, first.frame_id, 6.5);
+    Drain();
+    const std::vector<Published> lost = TakeCaptured();
+    ASSERT_EQ(lost.size(), 1u);  // the loss only
+    EXPECT_FALSE(lost[0].active_map.has_value());
+    EXPECT_FALSE(MapperTestAccess::ActiveMap(mapper_).has_value());
+    EXPECT_EQ(mapper_.state(), MapperState::Initializing);
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1, 2}));
+    EXPECT_EQ(mapper_.num_reactivations(), 0u);
+
+    // A removed target: map 3 (one Frame) is discarded when lost.
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/3, /*max_old_maps=*/4);
+    NewStereoMap(3);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(SetAside(3).removed_maps, Ids({3}));
+    NewStereoMap(4);
+    ASSERT_FALSE(HasFatalFailure());
+    PublishRelocalizedInMap(4, 3, map::FrameId{0}, 7.0);
+    Drain();
+    EXPECT_TRUE(TakeCaptured().empty());
+    EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{4});
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), Ids({1, 2, 4}));
+    EXPECT_EQ(mapper_.num_reactivations(), 0u);
+    ExpectReplicaMirrorsAtlas();
+}
+
+// Pitfall 4: Frame ids are global, so the first Frame the Mapper adds to a
+// reactivated map has an id far above the map's slots (map 1 holds Frame 0,
+// map 2 took 1 and 2; the new Frame is 3). The slots in between stay empty.
+TEST_F(MapperReactivationTest, NewFrameInReactivatedMapGetsItsSlot) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2: Frames 1, 2
+    ASSERT_FALSE(HasFatalFailure());
+    PublishRelocalizedInMap(2, 1, first.frame_id, 5.0);
+    Drain();
+    ASSERT_EQ(TakeCaptured().size(), 1u);
+    ASSERT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{1});
+
+    PublishStereoFrameTracked(1.0, first.pose, PairsOf(first), first.frame_id, 20);
+    Drain();
+    const std::vector<Published> created = TakeCaptured();
+
+    ASSERT_EQ(created.size(), 2u);
+    ASSERT_EQ(created[0].frames.size(), 1u);
+    const map::FrameId id = created[0].frame().frame_id;
+    EXPECT_EQ(id, map::FrameId{3});
+    EXPECT_EQ(created[0].map_id, map::MapId{1});
+    EXPECT_NE(MapperTestAccess::KeyFrame(mapper_, id), nullptr);
+    EXPECT_NE(MapperTestAccess::KeyFrame(mapper_, first.frame_id), nullptr);
+    // Not Frames of map 1: the ids map 2 took.
+    EXPECT_EQ(MapperTestAccess::KeyFrame(mapper_, map::FrameId{1}), nullptr);
+    EXPECT_EQ(MapperTestAccess::KeyFrame(mapper_, map::FrameId{2}), nullptr);
+    EXPECT_EQ(MapperTestAccess::Parent(mapper_, id), first.frame_id);
+    EXPECT_FALSE(MapperTestAccess::Parent(mapper_, first.frame_id).has_value());
+    EXPECT_EQ(MapperTestAccess::Root(mapper_, map::MapId{1}), first.frame_id);
+    EXPECT_EQ(mapper_.num_keyframes(), 2u);
+    const MapperTestAccess::MapDigest digest = MapperTestAccess::Digest(mapper_, map::MapId{1});
+    ASSERT_EQ(digest.frames.size(), 2u);
+    EXPECT_EQ(digest.frames[0].id, first.frame_id);
+    EXPECT_EQ(digest.frames[1].id, id);
+    EXPECT_EQ(MapperTestAccess::NumKeyframes(mapper_, map::MapId{2}), 2u);
+    ExpectReplicaMirrorsAtlas();
+}
+
+// CR-01 of the Phase 3 review: the Tracker's wait timed out, so its final loss
+// of map 2 follows the request in the inbox. The Mapper reactivates map 1 and
+// ignores the stale loss of map 2; the Tracker then announces the loss again
+// for the map it adopted, and that one ends the Mapping state: nothing else
+// would, and the Tracker would stay Lost for the rest of the run.
+TEST_F(MapperReactivationTest, ReannouncedLossAfterLateReactivationRestartsInitialization) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2, active
+    ASSERT_FALSE(HasFatalFailure());
+
+    PublishRelocalizedInMap(2, 1, first.frame_id, 5.0);
+    PublishTrackingLost(2, 5.5);  // the timed-out wait's loss: stale once map 1 is active
+    Drain();
+    const std::vector<Published> answered = TakeCaptured();
+    ASSERT_EQ(answered.size(), 1u);  // the reactivation only
+    ExpectReactivation(answered[0], 1);
+    EXPECT_EQ(mapper_.state(), MapperState::Mapping);  // the stuck state
+    EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{1});
+
+    PublishTrackingLost(1, 5.5);  // the Tracker's re-announcement for the adopted map
+    Drain();
+    const std::vector<Published> lost = TakeCaptured();
+    ASSERT_EQ(lost.size(), 1u);
+    EXPECT_FALSE(lost[0].active_map.has_value());
+    EXPECT_FALSE(MapperTestAccess::ActiveMap(mapper_).has_value());
+    EXPECT_EQ(mapper_.state(), MapperState::Initializing);
+    ExpectReplicaMirrorsAtlas();
+}
+
+// A FrameTracked of the lost map that is queued behind nothing but before the
+// request in the same batch is superseded, like one before a final loss.
+TEST_F(MapperReactivationTest, SupersedesQueuedFrameTrackedOfLostMap) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2: Frames 1, 2
+    ASSERT_FALSE(HasFatalFailure());
+    const auto track_in_map_2 = [&](size_t index) {
+        PublishFrameTracked(2, index, AllTrackedPairs(index), second_.frame_id, 20, MapPose(index));
+    };
+    // Control: alone, such a FrameTracked creates a Frame of map 2.
+    track_in_map_2(next_ + 2);
+    Drain();
+    const std::vector<Published> control = TakeCaptured();
+    ASSERT_EQ(control.size(), 2u);
+    ASSERT_EQ(control[0].frames.size(), 1u);
+    ASSERT_EQ(MapperTestAccess::NumKeyframes(mapper_, map::MapId{2}), 3u);
+
+    track_in_map_2(next_ + 5);
+    PublishRelocalizedInMap(2, 1, first.frame_id, 5.0);
+    Drain();
+
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);  // the reactivation, no Frame
+    ExpectReactivation(published[0], 1);
+    EXPECT_EQ(MapperTestAccess::NumKeyframes(mapper_, map::MapId{2}), 3u);
+    EXPECT_EQ(MapperTestAccess::NumKeyframes(mapper_, map::MapId{1}), 1u);
+    EXPECT_EQ(mapper_.num_reactivations(), 1u);
+    ExpectReplicaMirrorsAtlas();
+}
+
+// IN-01 of the Phase 3 review: a request the Mapper rejects leaves the map
+// active, so a FrameTracked of it queued before the request is not superseded
+// (it may be a keyframe candidate): it is processed as it would be alone.
+TEST_F(MapperReactivationTest, RejectedRequestKeepsQueuedFrameTrackedOfActiveMap) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2: Frames 1, 2
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(MapperTestAccess::NumKeyframes(mapper_, map::MapId{2}), 2u);
+
+    // The same FrameTracked as the control of SupersedesQueuedFrameTrackedOfLostMap,
+    // followed by a request for a map that does not exist.
+    PublishFrameTracked(2, next_ + 2, AllTrackedPairs(next_ + 2), second_.frame_id, 20, MapPose(next_ + 2));
+    PublishRelocalizedInMap(2, 99, first.frame_id, 5.0);
+    Drain();
+
+    EXPECT_EQ(MapperTestAccess::NumKeyframes(mapper_, map::MapId{2}), 3u);  // not superseded
+    EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{2});
+    EXPECT_EQ(mapper_.num_reactivations(), 0u);
+    EXPECT_EQ(mapper_.state(), MapperState::Mapping);
+    EXPECT_FALSE(TakeCaptured().empty());  // the Frame's transaction, no reactivation
+    ExpectReplicaMirrorsAtlas();
+}
+
+// An AtlasReplica fed the transactions follows a reactivation by the ordinary
+// rule: the target is its active map, the set-aside map stays (kept) or goes
+// (discarded).
+TEST_F(MapperReactivationTest, ReplicaFollowsReactivation) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2: two Frames
+    ASSERT_FALSE(HasFatalFailure());
+
+    PublishRelocalizedInMap(2, 1, first.frame_id, 5.0);  // map 2 is kept
+    Drain();
+    ASSERT_EQ(TakeCaptured().size(), 1u);
+    EXPECT_EQ(atlas_.active_map(), map::MapId{1});
+    ASSERT_NE(atlas_.map(map::MapId{2}), nullptr);
+    EXPECT_EQ(atlas_.map(map::MapId{2})->num_keyframes(), 2u);
+    ExpectReplicaMirrorsAtlas();
+
+    // Back to map 2: map 1 (one Frame) is below the new threshold, discarded.
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/3, /*max_old_maps=*/4);
+    PublishRelocalizedInMap(1, 2, second_.frame_id, 6.0);
+    Drain();
+    const std::vector<Published> back = TakeCaptured();
+    ASSERT_EQ(back.size(), 1u);
+    ExpectReactivation(back[0], 2);
+    EXPECT_EQ(back[0].removed_maps, Ids({1}));
+    EXPECT_EQ(atlas_.active_map(), map::MapId{2});
+    EXPECT_EQ(atlas_.map(map::MapId{1}), nullptr);
+    EXPECT_EQ(mapper_.num_reactivations(), 2u);
+    ExpectReplicaMirrorsAtlas();
 }
 
 // The map graph (loop-closing spec section 1): each Frame's parent in the
@@ -4749,6 +5301,90 @@ TEST_F(MapperMergeTest, ReRootsTreeIntoSingleTree) {
     EXPECT_TRUE(replica().parent(frames_[kMapOneFrames].id).has_value());  // M0, map 2's old root
     EXPECT_FALSE(merged.parent_changes.empty());
     EXPECT_EQ(merged.parent_changes.front(), std::make_pair(Query().id, Match().id));
+}
+
+// D-14: the usual merge direction, the active map 2 absorbed into the
+// inactive base map 1: map 1 stays the base map, and the cap never evicts it
+// afterwards (here it is the merged, active map; lost and kept, with map 3
+// lost next, the cap of 1 removes map 3).
+using MapperAtlasMergeTest = MapperMergeTest;
+TEST_F(MapperAtlasMergeTest, MergeIntoBaseMapKeepsIt) {
+    BuildMergeScene();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+
+    MergeScene();
+    ASSERT_EQ(MapperTestAccess::MapIds(mapper_), std::vector<map::MapId>{map::MapId{1}});
+    ASSERT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{1});
+    EXPECT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/1);
+    PublishTrackingLost(1, 500.0);
+    Drain();
+    std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    EXPECT_TRUE(published[0].removed_maps.empty());  // kept: the cap is met
+    InitializeStereo(501.0);
+    ASSERT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{3});
+    PublishTrackingLost(3, 502.0);
+    Drain();
+    published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    EXPECT_EQ(published[0].removed_maps, std::vector<map::MapId>{map::MapId{3}});
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), std::vector<map::MapId>{map::MapId{1}});
+    EXPECT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+}
+
+// D-14 (from plan 03-07): the base map, reactivated and then absorbed by a
+// merge into another map, hands its protection to the target. The merge scene
+// of MapperMergeTest: map 1 (S0..S9, the base map) and map 2 (M and R views).
+// The Tracker, lost in map 2, relocalizes in map 1: map 1 is active and map 2
+// kept. A merge from S1 (map 1, the query) to R3 (map 2) absorbs map 1 into
+// map 2.
+class MapperReactivationMergeTest : public MapperMergeTest {};
+
+TEST_F(MapperReactivationMergeTest, MergedBaseMapPassesProtection) {
+    BuildMergeScene();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{1});
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/4);
+
+    PublishRelocalizedInMap(2, 1, frames_.front().id, 9.0);
+    Drain();
+    ASSERT_EQ(TakeCaptured().size(), 1u);
+    ASSERT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{1});
+    ASSERT_EQ(MapperTestAccess::MapIds(mapper_), std::vector<map::MapId>({map::MapId{1}, map::MapId{2}}));
+
+    // S1 of map 1 against R3 of map 2: the opposite direction of MergeScene().
+    const SceneFrame& s1 = Match();
+    const SceneFrame& r3 = Query();
+    PublishLoop(s1.id, r3.id, ToSim3(s1.T_true * r3.T_true.Inverse()),
+                PairsBetween(s1, MapOne(), LoopSide::Return, MapTwo()), 1, 2);
+    Drain();
+    const std::vector<Published> merged = TakeCaptured();
+    ASSERT_EQ(merged.size(), 1u);
+    EXPECT_EQ(merged[0].absorbed_map, map::MapId{1});
+    ASSERT_EQ(MapperTestAccess::MapIds(mapper_), std::vector<map::MapId>{map::MapId{2}});
+    ASSERT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{2});
+    EXPECT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{2});
+
+    // The cap never evicts it: with a cap of 1, map 2 is lost and kept, and
+    // map 3, lost next, is the one that goes.
+    MapperTestAccess::SetAtlasLimits(mapper_, /*min_frames_to_keep=*/1, /*max_old_maps=*/1);
+    PublishTrackingLost(2, 500.0);
+    Drain();
+    std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    EXPECT_TRUE(published[0].removed_maps.empty());
+    InitializeStereo(501.0);
+    ASSERT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{3});
+    PublishTrackingLost(3, 502.0);
+    Drain();
+    published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    EXPECT_EQ(published[0].removed_maps, std::vector<map::MapId>{map::MapId{3}});
+    EXPECT_EQ(MapperTestAccess::MapIds(mapper_), std::vector<map::MapId>{map::MapId{2}});
+    EXPECT_EQ(MapperTestAccess::BaseMap(mapper_), map::MapId{2});
 }
 
 // Step 7's id rule: map 2's alive points, by old id, take map 1's next ids; a

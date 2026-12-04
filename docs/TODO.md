@@ -391,8 +391,27 @@ Spec `docs/superpowers/specs/2026-10-07-bow-design.md`; DESIGN "Bag of Words"
       tree builder, so we do not depend on ORB-SLAM3's `ORBvoc.txt`, and a
       vocabulary for other extractors.
 - [ ] **`ORBvoc.txt` licence** (deferred, user decision): the file is used
-      as is on the user's PC and never committed. Settle its terms before any
-      distribution; DBoW2's own code is BSD (keep its notice with the port).
+      as is on the user's PC and never committed. It comes from the ORB-SLAM3
+      repository (GPLv3), which matches the package licence (GPL-3.0-or-later,
+      2026-12-03), but its own terms are not stated; settle them before
+      shipping it, or train our own (item above). DBoW2's notice is now kept
+      in the port (`bow/vocabulary.h`, `vocabulary_io.cpp`).
+- [ ] **Licence follow-ups (GPL-3.0-or-later chosen 2026-12-03, DESIGN
+      decisions log):**
+      - DBoW2's clause 3 ("the original author must be notified of any
+        redistribution") is an extra condition on top of the GPL: notify
+        Dorian Gálvez-López before the first distribution, or replace the
+        port with our own vocabulary code.
+      - Audit the SLAM pipeline (tracker, mapper, matchers, loop closing,
+        estimators) and the code ported from slamlab2 for code translated from
+        ORB-SLAM3 and add its notice where found; so far only the ORB
+        extractor carries it.
+      - Lambda Twist P3P (`geometry/pnp.cpp`) follows the authors' reference
+        for the cubic root: check whether code was taken from it and keep its
+        notice if so.
+      - Confirm who owns the slamlab2 code that was ported (a second
+        contributor has commits there, in the mapper / BA / controllers).
+      - Optional: SPDX `GPL-3.0-or-later` lines in the file headers.
 - [ ] **Phantom node vs ORB-SLAM3** (ruling D): DBoW2 turns the empty read
       after `ORBvoc.txt`'s trailing newline into a phantom leaf (971 815 words
       vs our 971 814; uninitialised values, UB). A feature DBoW2 drops at that
@@ -710,11 +729,70 @@ BA" (smoke table there).
       1.47 GB without and 2.24 / 2.38 GB with. Global BA adds another full
       replica plus the g2o problem of a full BA. Each replica holds every
       Frame's measurement; find what dominates (measurements, BoW,
-      per-replica copies, the BA problem) before trimming. Since 2026-10-10
+      per-replica copies, the BA problem) before trimming. Since plan 03-03
+      (Phase 3) the processes log RSS / peak marks (the heap figure was dropped, WR-01) at the GlobalBA's runs
+      (start, setup, end) and at the Mapper's loop and merge work copies
+      (`voyahslam::CurrentMemoryUsage()`).
+      **Split measured 2026-11-19 (plan 03-05, DESIGN "Memory split with loop
+      closing (Phase 3, M3)"):** full over baseline is +1623 MB mono (792 to
+      2415) and +1474 MB stereo (1492 to 2965); the g2o problem of a full BA
+      is 482 / 545 MB, the GlobalBA in all 1095 / 1206, a LoopCloser replica
+      about 270 KB per Frame (401 / 467 MB), the Phase 2 work copy 125 / 180
+      MB, duplicated BoW about 64 / 69 MB. Reductions R1-R3 (FrameDatabase's
+      second BowVector, read-only sharing through `MapTransaction`,
+      `malloc_trim` after a global BA run) are listed with their savings in
+      DESIGN "Reductions worth a decision (D-08)".
+      **Decided 2026-11-24 (plan 03-06, D-07, D-08):** no memory budget in
+      Phase 3; the corridor1 peaks of the full configuration (mono 2.36 GB,
+      stereo 2.87-2.92 GB, labels `gba_mono`, `gba_stereo`) are a regression
+      baseline (plan 03-14's bar: baseline plus about 10 %), not a limit; R1,
+      R2 and R3 are all deferred to Phase 5, see the "Phase 5 (Android
+      memory)" items below. Not addressed anywhere yet: the g2o problem itself
+      (about 5.5-6 KB per point). Since 2026-10-10
       (map merging Task 1) the measurements are shared, not copied per
       replica and event: the same run (default flags plus `--vocabulary`)
       peaked at **1.21 GB** (1794 Frames, 114k points; 1.7 GB before).
-- [ ] **Global BA iteration or size cap:** on corridor1 (2026-10-10 smoke)
+- [ ] **Phase 5 (Android memory), R1: the FrameDatabase keeps no second
+      BowVector per Frame.** `FrameDatabase::frames_` copies the BowVector of
+      every Frame that `ReplicaKeyFrame::bow` already holds; make the database
+      refer to the replica's own (a `shared_ptr<const BowVector>`, within the
+      current rules, no event or public API change). Measured saving (a
+      computed estimate, not built; DESIGN "Reductions worth a decision
+      (D-08)"): about 122 MB mono / 132 MB stereo on corridor1 (4 replicas x
+      21 KB x Frames), of which loop closing's own part (LoopCloser, GlobalBA)
+      is about 61 / 66 MB; the saving also exists without loop closing. Risk:
+      `Query` looks the BoW up per hit in the place recogniser's hot path; the
+      database must never disagree with the keyframes. Decided with the real
+      device targets (user 2026-11-24: not in Phase 3).
+- [ ] **Phase 5 (Android memory), R2: BoW and FeatureVector shared read-only
+      by every replica through `MapTransaction`.** `NewFrame::bow` /
+      `::features` become `shared_ptr<const ...>` like `measurement` already
+      is; the Mapper fills them once per Frame, each replica keeps the
+      pointers. Measured saving (estimate, not built): about 128 / 139 MB (5
+      copies to 1) plus the transient work copy's about 32 / 35 MB at the
+      peak, about 160 / 174 MB in all. An event ABI change (needs its own
+      version bump and a note for voyah_jni); wide mechanical edit (every user
+      of `keyframe.bow` / `.features`: `map_replica.h`, `common_region.cpp`,
+      `mapper.cpp`, `relocalizer.cpp`). Read-only sharing keeps the rule "each
+      component owns its replica"; TSan covers it. R1 and R2 together: about
+      282 / 306 MB, 12 % / 10 % of the full peak. Decided with the real device
+      targets (user 2026-11-24: not in Phase 3).
+- [ ] **Phase 5 (Android memory), R3: return freed allocator memory after a
+      global BA run.** One `malloc_trim(0)` in the GlobalBA thread after a run
+      (glibc only; Android's allocator has its own purge call, unchecked).
+      Measured saving (estimate, not built): about 750 / 745 MB of RSS between
+      runs (the freed g2o problem stays resident), about 0 at the peak, so it
+      does not move the peak bar; the next run pays page faults for the
+      memory it takes back. Worth it only if device RSS between runs matters.
+      Decided with the real device targets (user 2026-11-24: not in Phase 3).
+      **Update 2026-12-03 (plan 03-14):** the corridor1 acceptance runs peaked
+      at 2.18-2.29 GB mono and 2.84-2.99 GB stereo with loop closing, inside
+      the baseline plus 10 % (2.59 / 3.21 GB) and not lower than it, still
+      2.3-2.4x / 1.9-2.0x of the no-loop-closing runs (DESIGN "Acceptance,
+      multi-map and global BA (Phase 3, 0.11.0)"). No reduction was made in
+      Phase 3; open, with the Phase 5 items below.
+- [x] **Global BA iteration or size cap:** done in Phase 3 (budget D-01..D-06,
+      acceptance 2026-12-03 below); on corridor1 (2026-10-10 smoke)
       a run took 3.3–28.2 s in mono and up to 82.5 / 85.2 s in stereo
       (1465 / 1654 Frames, 92k / 103k points), at 10 iterations; in mono
       run 2, 3 of 4 runs were interrupted by the next correction after
@@ -724,12 +802,51 @@ BA" (smoke table there).
       full corridor1 stereo map. ORB-SLAM3 has
       no cap either. Options: fewer iterations on large maps, a time budget,
       or polling inside an iteration.
-- [ ] **More maps with global BA on corridor1** (2026-10-10 smoke): both mono
+      **Update 2026-11-17 (Phase 3, plan 03-01):** the time budget is built
+      (`GlobalBaOptions::time_budget_s`, default unbounded; a budget-reached
+      run publishes its last finished iteration, DESIGN "Time budget"). Still
+      open: the default value, chosen from corridor1 data (plan 03-06), and the
+      cut inside an iteration (plan 03-02). Keep this item until both land.
+      **Update 2026-11-17 (plan 03-02):** the cut inside an iteration is done
+      (`abort_poll_edges`, DESIGN "Cut inside an iteration (D-04, D-06)"); the
+      remaining `Stop()` wait is measured on corridor1 in plan 03-04. The item
+      stays open until plan 03-06 sets the default budget.
+      **Update 2026-11-24 (plan 03-06):** the default `time_budget_s` is 30 s
+      (the user's choice, D-03; pinned by `GlobalBaOptionsTest.SpecDefaults`)
+      and holds on a full corridor1 stereo run (DESIGN "Global BA time-budget
+      measurement"). What stays open is below (the A10 stop-flag option, the
+      missing starting chi2, the run-to-run spread of the same map size).
+      **Update 2026-11-18 (plan 03-04):** measured on corridor1 (DESIGN "Global
+      BA time-budget measurement (Phase 3, M1/M2)"). `Slam::Stop()` with a global
+      BA running: 1121 and 905 ms on the stereo map of about 1150 Frames (before
+      6-8 s), 2516 and 1654 ms at the end of the two mono runs (about 1400-1450
+      Frames); the five next-correction cuts took 0.7-3.3 s. Still above one
+      second on large maps: the waits fell in iteration 0 or 1 of a run, in the
+      Schur build or a linear solve (up to 17 s in iteration 0 of the
+      interrupted runs), which g2o cannot stop. Open: RESEARCH A10, raise the
+      GlobalBA stop flag before `Slam::Stop()` joins the Tracker and the
+      LoopCloser (a new non-blocking call; the stop order is a documented
+      convention, so a DESIGN note first), the next option if a latency bar is
+      wanted; not done in Phase 3 plan 03-04. Also open: the log has no
+      starting chi2 (the drop of iteration 0 is invisible), and the same map size
+      took 18-44 s in stereo across runs (cause unidentified).
+      **Closed 2026-12-03 (plan 03-14), DESIGN "Acceptance, multi-map and
+      global BA (Phase 3, 0.11.0)":** with the default 30 s budget the longest
+      global BA of 6 loop-closing runs took 30.5-32.2 s mono and 32.7-35.3 s
+      stereo (bound 39 s), every finished one was merged, `Slam::Stop()` took
+      at most 2.9 s (1.1-172.5 ms in 9 of 10 runs, before 6-8 s). The three
+      leftovers above (A10 stop flag, starting chi2, the 3-5x run-to-run
+      iteration time at the same map size) are not defects of the budget; take
+      them up if real use shows a stop latency or a budget-cut problem.
+- [x] **More maps with global BA on corridor1** (2026-10-10 smoke): both mono
       runs and stereo run 2 with global BA lost map 1 after a false-loop
       correction (2, 2 and 4 maps), while the four essential-graph-only runs
       kept one map. No loss was caused by a merge itself; with two runs per
       mode the effect is not separable from run-to-run loop variance.
       Re-measure once look-alikes are rejected (step 6), with more runs.
+      **Re-measured 2026-12-03 (plan 03-14):** 1 map at the end in all 10
+      loop-closing runs (3 mono and 3 stereo full, 2 + 2 with the 1500:1700
+      blackout), no false loop or merge applied.
 - [x] ~~A dropped result is not retried~~ (done 2026-10-13, 0.4.0, ownership
       audit #3, D-25): the `GlobalBAFinished` drop limit (`max_events_in_flight`,
       `num_results_dropped`) is removed; results are published unbounded and
@@ -928,20 +1045,105 @@ merge, map merging end to end); spec `2026-10-10-map-merging-design.md`.
 Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
 "Relocalization and Reference-Frame Tracking" (smoke table there).
 
-- [ ] **Relocalization into inactive maps** (after map merging, step 5):
-      `RecentlyLost` searches only the active map, as in ORB-SLAM3 (spec
-      scope A); a lost map is kept inactive and can only come back through a
-      merge.
-- [ ] **MLPnP** (Urban et al. 2016, ORB-SLAM3's PnP) as an alternative to
-      Lambda Twist P3P + `OptimizePose`: it uses the bearing covariances and
-      needs no minimal-solver disambiguation. Compare recall and time on
-      blackout runs.
-- [ ] **Cap the relocalization candidates:** every candidate group at
-      ≥ 0.75 · best is kept, so one measurement costs up to C × 60
-      verifications (C candidates × 60 rounds; each up to 3 `OptimizePose`
-      and 2 `SearchFromFrame`, about 1–4 ms in Release). Cap C (for example
-      the top 10 groups) or bound the time per measurement; check recall on
-      real data.
+- [x] **Relocalization into inactive maps** (after map merging, step 5):
+      done in Phase 3 (ATLAS-01): the Mapper side (plan 03-07: opt-in
+      `AtlasOptions::keep_lost_maps` without loop closing, the `max_old_maps`
+      cap with a protected base map, `Mapper::SetAsideActive`), reactivation
+      (plan 03-08), the relocalizer's side (plan 03-09: the list `Relocalize`
+      over several maps, global cut, `max_candidates`) and the Tracker's side
+      (plan 03-10: the search over the active and the inactive maps while
+      `RecentlyLost`, the young-map entry rule, the request and the wait; see
+      DESIGN "Relocalization into inactive maps (ATLAS-01, Phase 3)") and the
+      Slam-level scenario (plan 03-11: `SlamTest.MonoRelocalizesIntoInactiveMap`
+      and `SlamTest.StereoRelocalizesIntoInactiveMap`, a real blackout across
+      two maps without loop closing; app flags `--keep_lost_maps`,
+      `--max_old_maps=N`, `--reloc_max_candidates=N`). The values
+      `max_candidates` (16) is a measured default since plan 03-14 and
+      `max_old_maps` stays 4, unmeasured by choice (DESIGN decisions log,
+      2026-12-03). Plan 03-14 ran corridor1 with `--keep_lost_maps` (the first
+      blackout leaves an old map of 339-366 Frames, no longer discarded) and
+      saw 0 reactivations in 8 runs: the second blackout lies where the active
+      map 2 already holds the start-room entry, so the Tracker relocalized
+      into map 2, the designed behaviour (3 of the 8 runs did not recover at
+      all, see the short-blackout item below). Follow-up item next.
+- [ ] **Real-data demonstration of the direct rejoin of an old map** (plan
+      03-14, user decision 2026-12-03: only if real use needs it): corridor1
+      with the blackouts used so far never makes the Tracker rejoin map 1; a
+      real-data demonstration would need a blackout that covers the whole
+      start-room entry, so that map 2 holds nothing of the place the camera
+      returns to. The synthetic scenes (`SlamTest.*RelocalizesIntoInactiveMap`)
+      cover the path meanwhile.
+- [ ] **A `RelocalizedInMap` the Mapper no longer honours** (the Tracker's map
+      is not active there any more, the target was dropped between the
+      request and its reading) leaves the Tracker waiting for an answer that
+      does not come until the active map changes, the awaited map leaves the
+      Atlas or `recently_lost_seconds` elapse (plan 03-10; the timeout bounds
+      it). A Mapper reply for a refused request would end the wait at once;
+      weigh the extra event against the 5 s worst case after plan 03-14's
+      measurements.
+- [x] **MLPnP** (Urban et al. 2016, ORB-SLAM3's PnP) as an alternative to
+      Lambda Twist P3P + `OptimizePose`: closed 2026-12-02, kept as an option
+      (D-15). Implemented in plan 03-12: `geometry::SolveMlpnp` written from
+      the paper (no ported code), `PnpOptions::solver` and
+      `RelocalizationOptions::pnp_solver` (default Lambda Twist P3P),
+      per-attempt time in the Tracker's relocalization debug lines. Measured in
+      plan 03-13 (DESIGN "MLPnP study (Phase 3, M6)", 4 labels x 2 runs, 10
+      blackouts of 1.5 s per run): recoveries P3P 20 of 37, MLPnP 22 of 37
+      (equal within the run-to-run spread of 7 in 36), ATE equal, MLPnP about
+      3 ms (30 percent) slower per failing RANSAC attempt; the failures are
+      before the solver (1 or 2 candidates, no BoW match). [USER DECISION]
+      2026-12-02: P3P stays the default, MLPnP stays as an opt-in option
+      (`--pnp_solver=mlpnp` in the apps). Revisit on EuRoC (Phase 7) only if
+      its relocalization failures reach the solver.
+- [ ] **Relocalization after a short blackout fails about half the time on
+      corridor1** (plan 03-13 study, no loop closing, no `--keep_lost_maps`):
+      17 of 37 blackouts of 1.5 s with P3P and 15 of 37 with MLPnP were not
+      recovered inside the 5 s window, the first three (frames 500, 1000,
+      1500) in nearly every run, both modes. In the failed attempts the
+      Tracker had 1 or 2 candidate Frames (young map) and 75 to 85 percent
+      found no candidate with 15 BoW matches (`min_bow_matches`), so the
+      solver never ran. Not the PnP solver; look at the candidate rules, the
+      BoW threshold and what the camera sees when it returns. Unmeasured:
+      whether the same blackouts are recovered with the Atlas options
+      (`--keep_lost_maps`) or on a longer-lived map. Candidate for plan 03-14
+      or a later phase (the MLPnP decision is made: P3P stays the default,
+      so it does not depend on it; the user asked for no plan for it yet).
+      **Plan 03-14 data (with `--keep_lost_maps`):** the second blackout
+      (5500:5539, 40 frames) was not recovered in 3 of the 4 first runs (101
+      attempts, candidates in 62, none verified, at most 9 inliers) and was
+      recovered in the 4 reruns and in the other first run, 53-67 inliers;
+      the runs differ, no cause was looked for. Parked until real use shows a
+      relocalization problem (user, 2026-12-03).
+- [x] **Cap the relocalization candidates:** done in plan 03-09 (D-11):
+      `RelocalizationOptions::max_candidates` bounds the verified groups per
+      attempt over all searched maps (DESIGN "Relocalization and
+      Reference-Frame Tracking"). Plan 03-14 measured the value: 16, twice the
+      largest count before the cap on corridor1 (8), about 40 ms for a full
+      cap (DESIGN decisions log, 2026-12-03).
+- [ ] **`max_old_maps` is unmeasured by choice; revisit if memory becomes a
+      real problem** (plan 03-14, D-14; user decision 2026-12-03): the default
+      stays 4. Plan 03-14 measured the memory per kept map (a kept Frame costs
+      about 1.0-1.1 MB of live heap with loop closing, a corridor1-size old map
+      1.45-1.73 GB, the corridor1 baseline peak 2.36 / 2.92 GB), which would
+      give 1, and the user does not apply a memory rule before real use shows a
+      problem ("maybe the memory budget is not needed at all"). With four old
+      maps of corridor1 size the peak can pass that baseline; a session with
+      tight memory sets `AtlasOptions::max_old_maps` (`--max_old_maps=N`).
+      Revisit with real use and with the Phase 5 memory reductions (R1-R3).
+- [ ] **Stereo accuracy: revisit if real use shows stereo accuracy issues**
+      (plan 03-14, user decision 2026-12-03): stereo ATE was above the Phase 2
+      bar 0.1336 m in 3 of the 7 stereo runs of the acceptance (0.1559, 0.1487
+      with loop closing, 0.1581 without) and inside it in 4; stereo without
+      loop closing has ranged 0.076-0.188 m over the 7 runs on record. The
+      two loop-closing runs above the bar are the two with global BAs cut by
+      the 30 s budget after 1-3 iterations (iteration time varies 3-5x at
+      about 1480 Frames), but `m5_merge_stereo` 2 was cut after 2 and 1
+      iterations at 0.1171 m, so it is an observation, not a finding. Not
+      measured further and no bar changed. If it is taken up: (a) replace the
+      worst-of-three bar by a statistical stereo bar (a distribution over
+      several runs) or a regression check against 0.10.0; (b) a minimum number
+      of global BA iterations before the budget may cut. The 30 s default
+      stays.
 - [ ] **`FrameDatabase` duplicates each Frame's `BowVector`**
       (`FrameDatabase::frames_` and `ReplicaKeyFrame::bow`): about 22 KB per
       Frame (1400 words × 16 B). Bounded by the live Frames, not a leak.
@@ -960,10 +1162,10 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       Pick the culled Frame's best covisible survivor.
 - [ ] **Backwards timestamps** never time out `RecentlyLost` (the elapsed
       time is negative). Treat a backwards jump as a timeout or a reset.
-- [ ] **`SearchFromFrame` has no scale-distance gate** (ORB-SLAM3's min /
-      max invariance distance check in `SearchByProjection(Frame, KeyFrame)`);
-      it relies on the level window only. Same gap as the local-map search
-      item under "Threads".
+- [x] **`SearchFromFrame` has no scale-distance gate:** done in plan 03-09
+      (D-15), ORB-SLAM3's min / max invariance distance check with
+      `scale_slack` (DESIGN "Relocalization and Reference-Frame Tracking").
+      The local-map search item under "Threads" is a separate gap.
 - [ ] **`Slam` member order:** the Tracker copies the vocabulary pointer
       before the Mapper's constructor moves it, so correctness depends on
       `tracker_` being declared before `mapper_`. Pass by copy to both or add
@@ -979,6 +1181,20 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
       Mapper's pace changes the map. Widen the bound or make the run
       deterministic (`RunSetup::lock_step`, used by the loop tests, takes
       the Tracker and Mapper of a run out of thread timing).
+      **Update 2026-12-03 (plan 03-15, release gate of 0.11.0):** in `check_all`
+      (`ctest -j8`) it failed in 4 of 4 full runs on this machine (centre
+      error 0.0575, 0.0589, 0.0580, 0.0588 m against the bound 0.03255), no
+      code change in between (a version bump and licence comments); it passed
+      16 of 16 alone and in `ctest -L integration -j8` (0.8 s). `lock_step` is
+      deterministic but gives other errors (mono 0.1506 m against the bound
+      0.1397, stereo 0.0448 m against 0.03255), so switching to it needs new
+      bounds, which is a decision, not a fix; not done. Logs:
+      `03-15-check_all-run1-flake.log` (scratchpad `logs/`).
+      **Update 2026-12-03, later:** re-run on a quiet machine (no suspend just
+      before, nothing else running) at `4623d9d`: `check_all` 981 of 981, the
+      test passed in 0.82 s. The 4 failures followed a 6.5 h laptop suspend
+      (machine state after resume, not code). The item stays open: the test is
+      still timing-sensitive.
 - [ ] **Post-relocalization guard window** (ruling J) is 1 s of measurement
       timestamps and the map-size condition a fixed 20 Frames; ORB-SLAM3
       uses `mMaxFrames` = fps frames for both. Derive both from the frame
@@ -1011,6 +1227,12 @@ Spec `docs/superpowers/specs/2026-10-07-relocalization-design.md`; DESIGN
   - `LeftOf` is copied a third time (`relocalizer.cpp`); `OptimizeMatchedPose`
     / `PoseRefinement` live in `relocalizer.h`; `Relocalize` is about 135
     lines.
+- `SlamTest.MonoRelocalizesAfterBlackout` failed once in `check_all` under the parallel
+  ctest load (plan 03-08, 2026-12-02: error 0.1555 against the 0.1397 bound, the test took
+  1.7 s against 0.65 s alone); it passed 6 of 6 alone and in the second `check_all`. The
+  Tracker does not yet publish `RelocalizedInMap`, so the failure is not from the
+  reactivation path. Probably a load-dependent timing flake (the Tracker thread falls behind
+  the feed); if it recurs, find out why the error depends on the load.
 
 ## Map quality (sub-project 3, 2026-10-07)
 
@@ -1432,8 +1654,6 @@ Deferred minor findings from the per-task reviews.
       "Build options and packaging"):**
       - Run `test_package` (or the app) on an arm64 Android device; the
         Android `conan create` only cross-builds it.
-      - The recipe's `license` is a placeholder (`proprietary`); set the real
-        licence (and package a LICENSE file) once decided.
       - `with_tests=True` only adds gtest; OpenCV and Pangolin still come from
         `/usr/local`, so the tests cannot be built in the Conan cache
         (`conan create -o with_tests=True`) on a machine without them.

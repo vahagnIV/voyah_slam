@@ -7,10 +7,20 @@
 
 namespace voyahslam::global_ba {
 
+namespace {
+// Edge evaluations between two polls of should_stop and the budget inside an LM
+// iteration (BundleAdjustmentOptions::abort_poll_edges). A poll is the stop
+// atomic, the inbox drain and a clock read: about one poll per millisecond of
+// edge work on corridor1-size maps. Each iteration also polls before every
+// linear solve.
+constexpr size_t kGlobalBaAbortPollEdges = 1024;
+}  // namespace
+
 template <typename TFeatureExtractor>
 std::optional<GlobalBaSolution> RunGlobalBa(const tracking::MapReplica<TFeatureExtractor>& replica,
                                             const GlobalBaOptions& options,
-                                            const std::function<bool()>& should_stop) {
+                                            const std::function<bool()>& should_stop,
+                                            const GlobalBaCallbacks& callbacks) {
     // Frames in id order. The gauge (ORB-SLAM3 fixes the map's init
     // keyframe) is the spanning tree's root: the oldest Frame without a
     // parent, else the oldest surviving one. After a merge the root need not
@@ -68,6 +78,9 @@ std::optional<GlobalBaSolution> RunGlobalBa(const tracking::MapReplica<TFeatureE
     ba_options.robust_iterations = 0;
     ba_options.iterations = options.iterations;
     ba_options.should_stop = should_stop;
+    ba_options.budget_exhausted = callbacks.budget_exhausted;
+    ba_options.on_iteration = callbacks.on_iteration;
+    ba_options.abort_poll_edges = kGlobalBaAbortPollEdges;
     // Invalid input (no points or observations) and a non-finite result fail.
     const optimization::BaResult result = optimization::BundleAdjust(problem, ba_options);
     if (!result.success || result.interrupted) {
@@ -76,6 +89,8 @@ std::optional<GlobalBaSolution> RunGlobalBa(const tracking::MapReplica<TFeatureE
 
     GlobalBaSolution solution;
     solution.fixed_frame = frames[gauge];
+    solution.budget_reached = result.budget_reached;
+    solution.iterations = result.iterations;
     solution.frame_poses.reserve(frames.size());
     for (size_t i = 0; i < frames.size(); ++i) {
         solution.frame_poses.emplace_back(frames[i], result.keyframe_poses[i]);
@@ -90,7 +105,8 @@ std::optional<GlobalBaSolution> RunGlobalBa(const tracking::MapReplica<TFeatureE
 #define INSTANTIATE_RUN_GLOBAL_BA(FE)                                                                      \
     template std::optional<GlobalBaSolution> RunGlobalBa<FE>(const tracking::MapReplica<FE>&,              \
                                                              const GlobalBaOptions&,                       \
-                                                             const std::function<bool()>&);
+                                                             const std::function<bool()>&,                 \
+                                                             const GlobalBaCallbacks&);
 
 INSTANTIATE_RUN_GLOBAL_BA(features::OrbFeatureExtractor)
 

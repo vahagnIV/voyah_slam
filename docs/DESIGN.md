@@ -400,6 +400,26 @@ The example apps print the Atlas from a snapshot taken after `Stop()`.
   published as one `MapTransaction` of the lost map with no `active_map` and
   nothing else. Either way the initializer is reset and the Mapper returns to
   `Initializing`, so the next success starts map n+1 (never a reused id).
+  Both outcomes come from one private step, `SetAsideActive()` (it keeps or
+  discards by `min_frames_to_keep`, applies the old-map cap below and returns
+  every removed map id for the transaction's `removed_maps`), which the
+  reactivation path of Phase 3 reuses. `atlas.keep_lost_maps` (default off)
+  keeps a lost map of at least `min_frames_to_keep` Frames inactive also
+  without loop closing, so a lost Tracker can relocalize into it (ATLAS-01,
+  D-13); `Slam` forces `min_frames_to_keep = SIZE_MAX` (discard every lost
+  map, as in 0.10.0) only without a LoopCloser and with the option off.
+  `atlas.max_old_maps` (default 4, a user choice of 2026-12-03; at least 1, else `std::invalid_argument`)
+  caps the inactive maps in both modes (D-14): when a map set aside makes
+  their number exceed it, the inactive map with the fewest Frames (ties: the
+  lowest `MapId`, the oldest) other than the **base map** is discarded in the
+  same transaction (`removed_maps`; the map just set aside is a candidate
+  too, D-18). The base map is the session's first map (`Mapper::base_map_`):
+  never discarded by the cap, and a merge that absorbs it moves the
+  protection to the merge target; when the 10-Frame rule discards it, no map
+  is protected for the rest of the session (D-18). Memory: each kept map
+  stays in every replica; 4 is the user's choice, not a measured bound (the
+  memory-derived value was 1, see the decisions log, 2026-12-03).
+  **Reactivating an old map (ATLAS-01, Phase 3).** The Tracker, lost in the active map and relocalized in an inactive one, publishes `RelocalizedInMap` (§6) and the Mapper decides (`OnRelocalizedInMap`). It acts only when `map_id` is the active map and `target_map` is another live map; otherwise (the Tracker's loss, a merge or a newer request already moved the Mapper on; a target that is unknown, removed or already active) it logs at debug and changes nothing. Otherwise the active map is **set aside by today's rule** through `SetAsideActive()` (kept inactive with at least `min_frames_to_keep` Frames, else discarded; then the old-map cap, with the target counted as active and never a candidate), `ActivateExisting()` makes the target active (`active_`, `active_state_`, `current_map_id_`, the Frame and point counters of that map), the state stays `Mapping`, and **one ordinary `MapTransaction`** built after the switch tells every replica: `map_id` = the target, its epoch, `active_map` = the target, every part empty, `removed_maps` = the discarded and evicted maps. No new transaction field is needed: `AtlasReplica::Apply` already drops `removed_maps` and takes `active_map`. A `FrameTracked` of the lost map queued before the request in the same batch is superseded (as before a final `TrackingLost`) **only when the Mapper will honour the request** (`CanReactivate`, judged on the state at the start of the batch: `map_id` is the active map and the target is another live map); before a rejected request the map stays active and its queued `FrameTracked` are processed as usual (Phase 3 review IN-01). `num_reactivations()` counts the reactivations (any thread; a stale request is not counted). **Slot padding:** Frame ids are global, so the first Frame the Mapper adds to a reactivated map has an id far above that map's slots (the ids in between belong to other maps); `AddKeyFrame` resizes the slot vector with empty slots up to the id, so `FindRecord`, culling, parents and the root are unaffected, and the assert (`id == first_slot + keyframes.size()`) still fires for a lower id. A merge that absorbs a reactivated base map hands the protection to its target (D-14).
   Every replica follows the transaction (since 2026-10-10, map merging Tasks
   2–3; before, replicas cleared on the first event of map n+1). Every other
   transaction names the active map as its `active_map`. A stale
@@ -531,7 +551,8 @@ The distortion models now live in `geometry/distortion_models/` (moved from
 | `LoopDetected` | LoopCloser → Mapper | `query_map_id` (the active map), `match_map_id` (equal for a loop; an inactive map's id for a merge, since map merging Task 4), `query_frame`, `match_frame`, `S_query_match` (`geometry::Sim3`, x_query = S · x_match in camera coordinates, ORB Scm; scale 1 for stereo), `matched_points` ((query point, match point) pairs). `priority` (interrupts a running local BA) unless a loop was already published at the LoopCloser replica's epoch. Published unbounded (no drop limit since 2026-10-13: the Mapper's transactions pace the LoopCloser, which keeps `max_query_backlog`). See "Loop Closing" |
 | `GlobalBAFinished` | GlobalBA → Mapper | `map_id`, `map_epoch` (N, the correction epoch optimized), `frame_poses` ((FrameId, T_cw) of every Frame of the run), `point_positions` ((MapPointId, world position) of every point of the run): plain data only. `priority` (interrupts a running local BA). Published unbounded and never dropped (since 2026-10-13). The Mapper merges it as one `MapTransaction` at N + 1, or rejects it (another map or epoch). About 1.2 MB for a corridor1 map of 600 Frames and 38k points. See "Global BA" |
 | `LoopRejected` | Mapper → LoopCloser | A loop correction (since plan 02-03) or merge (since plan 02-05) the Mapper attempted and dropped; nothing was committed, so no replica applies anything for it. `query_map_id` / `match_map_id`, `query_frame` / `match_frame` (the `Event`'s `map_id` is `query_map_id`), `query_timestamp` / `match_timestamp` (the Frames' measurement timestamps, so an app can map them to image indices: Frame ids are not image indices), `kind` (`LoopKind` `Loop` / `Merge`, own header `loop_kind.h`), `reason` (`OutlierShare` / `TooFewObservations` / `EvaluationFailed` / `DryRun`), `outlier_share` (after the attempted correction), `outlier_share_before` (the same windows before it), `max_outlier_share` (the bar), `num_observations`, `evaluated` (false if the check could not run, the shares are then not valid). Plain data only (no pointer, map object or callback); not `priority`. Sits before `TrackingLost` in `EventType`. See "Loop Closing" |
-| `LoopCandidates` | LoopCloser → subscribers (opt-in) | Published only when `LoopCloserOptions::publish_candidates` is set (off by default), once per query that evaluated at least one candidate or confirmation; the Mapper ignores it. `query_map_id` (the `Event`'s `map_id`), `query_frame`, `query_timestamp`, `records`: one `LoopCandidateRecord` per candidate, per covisible confirmation and per later query's confirmation, in evaluation order (candidates by score, each followed by its confirmations; a pending region's later-query confirmations first). A record: `match_map_id`, `match_frame`, `match_timestamp`, `confirming_frame`, `kind` (`LoopKind`), `site` (`LoopCandidateSite` `Candidate` / `CovisibleConfirmation` / `Refinement`), `rejected_by` (`LoopGate`: the first gate that rejected it, `None` if it passed: `NearQuery`, `BowMatches`, `Ransac`, `CoarseProjection`, `Optimized`, `Projection`, `Drift`, `Normals`), the counts of the gates it reached (`bow_matches`, `ransac_inliers`, `coarse_projection`, `optimized_inliers`, `projection_matches`), `normal_pairs` / `normal_disagreement`, the drift residual of a loop (`has_drift`, `rotation_rad`, `translation`, `log_scale`, `map_distance`, `claimed_distance`) with its path (`path_length`, `median_spacing`, `path_frames`) and `sim3_scale`. Timestamps are measurement timestamps, so an app can map Frames to image indices. Plain data only; not `priority`. Sits after `LoopRejected` and before `TrackingLost` in `EventType`. See "Loop Closing" |
+| `LoopCandidates` | LoopCloser → subscribers (opt-in) | Published only when `LoopCloserOptions::publish_candidates` is set (off by default), once per query that evaluated at least one candidate or confirmation; the Mapper ignores it. `query_map_id` (the `Event`'s `map_id`), `query_frame`, `query_timestamp`, `records`: one `LoopCandidateRecord` per candidate, per covisible confirmation and per later query's confirmation, in evaluation order (candidates by score, each followed by its confirmations; a pending region's later-query confirmations first). A record: `match_map_id`, `match_frame`, `match_timestamp`, `confirming_frame`, `kind` (`LoopKind`), `site` (`LoopCandidateSite` `Candidate` / `CovisibleConfirmation` / `Refinement`), `rejected_by` (`LoopGate`: the first gate that rejected it, `None` if it passed: `NearQuery`, `BowMatches`, `Ransac`, `CoarseProjection`, `Optimized`, `Projection`, `Drift`, `Normals`), the counts of the gates it reached (`bow_matches`, `ransac_inliers`, `coarse_projection`, `optimized_inliers`, `projection_matches`), `normal_pairs` / `normal_disagreement`, the drift residual of a loop (`has_drift`, `rotation_rad`, `translation`, `log_scale`, `map_distance`, `claimed_distance`) with its path (`path_length`, `median_spacing`, `path_frames`) and `sim3_scale`. Timestamps are measurement timestamps, so an app can map Frames to image indices. Plain data only; not `priority`. Sits after `LoopRejected` and before `RelocalizedInMap` and `TrackingLost` in `EventType`. See "Loop Closing" |
+| `RelocalizedInMap` | Tracker → Mapper | A **request** (D-17, plan 03-08): the Tracker, lost (`RecentlyLost`) in the map `Event::map_id`, relocalized against `frame` of the inactive map `target_map` and asks the Mapper to make that map active again. Fields: `map_id` (the map the Tracker was lost in: the staleness convention of `TrackingLost`), `target_map`, `frame` (a Frame of `target_map`), `timestamp` (the measurement's), `num_inliers`. The Mapper alone decides: it ignores a request whose `map_id` is no longer the active map, or whose target is unknown, removed or already active (nothing changes, nothing is published). Plain data only (no pointer, map object or callback); not `priority`. Sits after `LoopCandidates` and before `TrackingLost` in `EventType` (which stays last). See "Reactivating an old map" in §4 "Mapper" |
 | `InitializationMeasurement<FE>` | Tracker → Mapper (+ other Tracker observers) | `features::TMeasurement<FE>` (`map_id` 0) |
 | `TrackingLost` | Tracker → all | timestamp, `final` (`map_id` = the lost map). Since 2026-10-08: `final = false` on entering `RecentlyLost` (the Mapper ignores it and keeps the map), `final = true` on entering `Lost` (only this one clears the Mapper's map) |
 
@@ -820,7 +841,9 @@ Usage: `<app> <dataset_root> [--rate=R] [--max-frames=N]` (rate 1 = real
 time, 0 = as fast as possible). Both apps print lateness and load/extract
 timings. Further options: `--show`, `--viewer`, `--trajectory_out <file>`,
 `--vocabulary <file.bin>`, `--loop_closing` (opt-in, needs the vocabulary;
-off by default, see "Loop Closing"), `--drop_frames a:b`.
+off by default, see "Loop Closing"), `--drop_frames a:b` (may repeat),
+`--keep_lost_maps`, `--max_old_maps=N`, `--reloc_max_candidates=N` (see
+"Relocalization into inactive maps").
 
 **`EurocDatasetReader`** reads the EuRoC layout (`mav0/cam{0,1}/data.csv`,
 `data/<ns>.png`) used by EuRoC MAV and TUM-VI. Calibration: Kalibr
@@ -1961,8 +1984,9 @@ removed.
 
 **Stopping BA (rulings A, D, E).** `BundleAdjustmentOptions::should_stop` is a
 `std::function<bool()>` (null = never), evaluated **once before the first
-iteration and after every iteration**; a stop before iterating leaves the
-poses unchanged. `BaResult` reports `interrupted` and `stage_reached` (0 =
+iteration and after every iteration** (and, with `abort_poll_edges` > 0, inside
+iterations: "Cut inside an iteration" under Global BA); a stop before
+iterating leaves the poses unchanged. `BaResult` reports `interrupted` and `stage_reached` (0 =
 stopped in the robust stage, 1 = in the plain stage, 2 = finished). A stop
 right after the last robust iteration but before outlier deactivation reports
 stage 0, so outliers are kept (conservative). Initialization BA passes no
@@ -2201,7 +2225,8 @@ in place for rulings C, E–G, F and I); plan
 `docs/superpowers/plans/2026-10-08-relocalization.md`; the stereo-drift spike
 `.superpowers/spikes/2026-10-07-stereo-drift.md`. Goal: a short tracking
 loss is recovered **into the same map** instead of clearing it. Relocalization
-into other maps waits for multi-map (roadmap step 5).
+into other (inactive) maps came with Phase 3 (ATLAS-01): see "Relocalization
+into inactive maps (ATLAS-01, Phase 3)" below.
 
 **State machine** (`TrackerState`, ORB-SLAM3 visual-only):
 
@@ -2210,13 +2235,16 @@ Tracking ─(motion model, zero motion and reference Frame fail)→ RecentlyLost
 RecentlyLost: relocalize every measurement
    success → Tracking (same map; velocity reset; the matched Frame is the reference;
              1 s of the post-relocalization guard, ruling J)
+   success in an inactive map B → RelocalizedInMap, stay RecentlyLost, wait for the
+             Mapper's answer (Phase 3, below)
    timeout → Lost
 Lost: TrackingLost(final = true) → the Mapper clears its map (one transaction,
       removed_maps = {it}, no active map) → initialization (as before)
 ```
 
-- **`RecentlyLost`** needs a vocabulary and a map with more than
-  `min_map_frames_to_relocalize` (10) Frames; otherwise a failure goes
+- **`RecentlyLost`** needs a vocabulary and an active map with more than
+  `min_map_frames_to_relocalize` (10) Frames, or (D-16, Phase 3) an inactive
+  map with more than that many; otherwise a failure goes
   straight to `Lost` (as before without a vocabulary). The
   timeout is `recently_lost_seconds` (5.0) of **measurement timestamps**, not
   wall-clock time (backwards timestamps never time out: TODO).
@@ -2308,6 +2336,28 @@ depends on a lucky seed.
 2. Candidates grouped by covisibility: a hit's group score is its own plus
    those of its top 10 covisible Frames that are hits too; groups ≥ 0.75 ×
    the best keep their best-scoring Frame.
+
+   **Over several maps (D-11, plan 03-09).** The list form of `Relocalize`
+   takes `RelocalizationMap{map_id, replica}` entries and runs steps 1-2 per
+   map: one BoW transform, one query per map's database (each with its own
+   0.8 × that database's best), grouping with that map's covisibility
+   (`RelocalizationCandidateGroups`). `SelectRelocalizationCandidates` then
+   cuts against the best group score over **all** maps (a weak map's groups
+   below 0.75 × the best are dropped though they lead their own map; a group
+   at exactly the ratio is kept), ranks all groups by score and keeps the
+   first `RelocalizationOptions::max_candidates` (16 since plan 03-14; 0 makes the Tracker
+   throw `std::invalid_argument`). Equal scores keep the list's order (the
+   caller passes the active map first, then the others), within a map the
+   hits' order. The BoW scores of different maps compare directly: each is a
+   sum of `bow::Score` of the same query `BowVector` against Frames'
+   `BowVector`s, which do not depend on the database holding them. Each
+   candidate carries its map's replica through steps 3-6, and
+   `RelocalizationResult::map_id` names the winner's map;
+   `num_candidates_before_cap` (groups past the cut) and `num_candidates`
+   (verified) are logged at debug level per attempt, the input of the plan
+   03-14 re-derivation of the cap. The single-replica form delegates to the
+   list form with one map (`replica.map_id()`). The Tracker passes the active
+   map first, then the other maps by ascending `MapId` (plan 03-10, below).
 3. `SearchByBoW` against each candidate (ratio 0.75); fewer than 15 matches
    drop it.
 4. Rounds of P3P RANSAC: each round gives every live candidate up to 5 more
@@ -2327,13 +2377,139 @@ depends on a lucky seed.
    rotation histogram; `th` 10 / distance 100, optimize; then, when 30 < n <
    50, `th` 3 / distance 64, optimize again. The spec's 10 / 100 and 3 / 64
    are ORB-SLAM3's semantics; the local-map search's ×2.5–4 window and 0.8
-   ratio test (an earlier draft) are not used here.
-7. The first candidate reaching **50 inliers** wins; then the local-map step
+   ratio test (an earlier draft) are not used here. **Scale-distance gate
+   (D-15):** a projected point whose distance from the camera centre is
+   outside [(1 − `scale_slack`) · min, (1 + `scale_slack`) · max] is skipped
+   (max = reference distance · 1.2^reference level, min = max / 1.2^7,
+   inclusive; ORB-SLAM3's `MinDistanceInvariance` / `MaxDistanceInvariance`
+   with 0.8 / 1.2), the `FuseMatches` / `SearchBySim3Projection` formula.
+7. The first candidate reaching **50 inliers** wins; then, for a winner in the
+   active map, the local-map step
    runs (its 50-inlier post-relocalization gate decides, below) and Tracking
    resumes in the same map with stage `Relocalization`, the velocity reset
    and the matched Frame as the reference. The debug log prints every
    attempt's candidates, candidates with BoW matches, hypotheses and best
    verified inliers.
+
+**Relocalization into inactive maps (ATLAS-01, Phase 3).** ORB-SLAM3
+relocalizes in the current map only; a lost map stayed away unless a merge
+brought it back. Here the Tracker also searches the maps its `AtlasReplica`
+holds (plan 03-10; the Mapper's side is plan 03-08, the relocalizer's plan
+03-09):
+- **Which maps, when (D-10, D-16).** One attempt per measurement while
+  `RecentlyLost` (the 5 s window), over `SearchableMaps()`: the active map when
+  it has **more than** `min_map_frames_to_relocalize` Frames, then every other
+  map above that size by ascending `MapId`, all in one list `Relocalize`. A map
+  with exactly 10 Frames is not searchable, one with 11 is (the same `>` as the
+  entry rule of the original window). The window also opens when the active map
+  is young (at most 10 Frames) if some inactive map is searchable
+  (`AnySearchableOldMap`); the young map is then not a search target. Without
+  such a map a young map goes straight to `Lost` as before. Once `Lost` (final)
+  no old map is searched: a new map starts as today.
+- **The request (D-12, D-17).** A winner in the active map continues as before
+  (the local-map step, `Tracking`). A winner in an inactive map B publishes
+  `events::RelocalizedInMap{map_id = the map the Tracker is lost in, target_map
+  = B, frame, timestamp, num_inliers}`, keeps the state `RecentlyLost`, returns
+  no pose and publishes no `FrameTracked`; it counts the request
+  (`num_reactivation_requests()`). The Tracker never switches its active map or
+  writes a map object: only the Mapper's answer, an ordinary `MapTransaction`
+  with `active_map = B`, does (plan 03-08).
+- **The wait and its exits (handshake, RESEARCH Pattern 5, Pitfall 5).** While
+  the request is open (`awaiting_reactivation_`) the Tracker makes no
+  relocalization attempt (it could recover elsewhere and race the Mapper) and
+  only checks the timeout. The wait ends (a) when the replica's active map
+  changes: to B, the Tracker adopts B (`AdoptMap`), stays `RecentlyLost`, and
+  the next measurement relocalizes inside B by the normal path and then tracks
+  in B; to any other map, attempts resume; (b) when B leaves the Atlas (the
+  Mapper's cap or a merge dropped it): attempts resume; (c) when
+  `recently_lost_seconds` elapse: the final `TrackingLost` as without a
+  request. A request the Mapper no longer honours (the Tracker's map is not
+  active there any more) therefore costs at most the rest of the window.
+  **A late answer (CR-01 of the Phase 3 review).** When (c) fires before the
+  answer arrives, the Mapper has read the request first (per-sender order),
+  made B active and ignored the Tracker's final loss of the old map as stale.
+  A Lost Tracker that then adopts B through a reactivation (not a new map)
+  announces the final `TrackingLost` again for B (timestamp of its last final
+  loss), as after a merge: the Mapper sets B aside and returns to
+  `Initializing`, and the Tracker's `InitializationMeasurement`s are
+  honoured again. Without it the Mapper stayed `Mapping` in B and the Tracker
+  `Lost` for the rest of the run.
+- **No local-map check before the request (RESEARCH Open Question 5,
+  decided).** The Tracker asks on the relocalizer's own verification (at least
+  `min_inliers` = 50 inliers in B); the local-map step with the post-
+  relocalization gate runs after the reactivation, inside B, before
+  `Tracking`. A weak match costs at most one set-aside of the lost map, which
+  is kept when it has at least `min_frames_to_keep` Frames. A check in B's
+  replica before the request would need `BuildLocalMap` and
+  `OptimizeAndDropOutliers` over a map that is not the active one, for a case
+  the 50-inlier verification already makes rare.
+- Tests (`TrackerAtlasTest`, the real default `min_map_frames_to_relocalize`;
+  maps injected through transactions): the whole path, the young-map entry rule
+  with and without an old map, the boundary, no attempts while waiting, the
+  timeout, the two other exits, a winner in the active map with an old map
+  present.
+- **The Slam-level scenario (plan 03-11, ROADMAP criterion 4).**
+  `SlamTest.{Mono,Stereo}RelocalizesIntoInactiveMap` run the merge scene
+  (`MergeLoopOptions`, `MergeMapperOptions`, `MergeTrackerOptions`: the 600 deg
+  loop of 401 frames, recently lost window 1 s, the default
+  `min_map_frames_to_relocalize` of 10, seed 1, the vocabulary `PlaceVocabulary`)
+  with `keep_lost_maps` and **no loop closer**, through the real threaded `Slam`
+  in lock step. The first blackout `kMergeBlackout` (frames 140-165) loses map 1
+  for good (kept inactive, 55 Frames in mono); map 2 starts beyond it and grows
+  past `min_frames_to_keep`; a second, short blackout (`RunSetup::second_blackout`, mono
+  frames 300-307, stereo 242-249, 8 frames = 0.4 s of the 1 s window) while the
+  camera is back in map 1's area leaves the Tracker `RecentlyLost` in map 2.
+  Asserted: maps created {1, 2}; `TrackingLost` map 1 (non-final, then final) and
+  map 2 (non-final only); one `RelocalizedInMap` (from map 2 for map 1) and
+  `num_reactivations()` 1; no merge; the Mapper's active map 1 at the end with
+  map 2 live and inactive (two maps); the first `FrameTracked` after the
+  blackout (the one after the request's frame) in map 1 at stage
+  `Relocalization`; every later one in map 1 to the last frame; the centre
+  error of map 1 from the recovery on within 1.5x the largest of three runs
+  (mono 0.1454 m, recovery at frame 309; stereo 0.0148 m, recovery at frame
+  251; both runs agree to the digits shown). The lock step also waits for the
+  Mapper's answer to a request before feeding the next frame (a Mapper that
+  keeps up). Loop closing is not needed (D-13): `keep_lost_maps` alone keeps
+  map 1, and the Tracker's request is the only thing that brings it back.
+  **Position of the second blackout.** The Tracker searches the active map
+  first and ranks all maps by group score, so a short blackout ends in map 2
+  whenever map 2 holds recent Frames with a higher score. In mono that is the
+  case for every start from 226 to about 268 (and for seeds 2-5 at 244): map 1's
+  Frames for the first lap's first 30 frames are the two initial ones (30
+  frames apart), which score below map 2's own (BoW group score 1.9 against 3.2
+  at start 244). The Tracker then relocalizes in map 2 (correctly: it is the
+  better match), the Mapper creates no Frame for 1 s after a relocalization, the
+  camera outruns map 2 and 20-30 frames later a second loss relocalizes into
+  map 1 (one reactivation as well, but two non-final losses of map 2 and the
+  first frame after the blackout in map 2). From a mono start of 284 on the
+  views have dense map 1 Frames and the blackout ends in map 1 (every start
+  and length tried: 14, 16 and 19 frames at 284-296, 8, 10 and 12 at 288, 300
+  and 312; at 276 and 280 only the longer ones); a stereo map has metric Frames
+  from its first one, and every start tried works (242-340, 8 frames). The D-16 young-map case is
+  not staged at Slam level: in this scene map 2 starts beyond map 1's area, so
+  a young map 2 never sees map 1's place; it is covered at the real default by
+  `TrackerAtlasTest.YoungActiveMapOpensWindowWhenOldMapSearchable`.
+- **Apps.** `--keep_lost_maps`, `--max_old_maps=N` and `--reloc_max_candidates=N`
+  set `AtlasOptions::keep_lost_maps`, `AtlasOptions::max_old_maps` and
+  `RelocalizationOptions::max_candidates` (only when given: the library's
+  defaults otherwise; 0 is rejected by the library with `std::invalid_argument`,
+  which the app reports and exits 1; a non-number or a sign is a usage error).
+  `--drop_frames a:b` may be given more than once. After `Stop()` the apps print
+  "Map reactivations: N" (`Mapper::num_reactivations()`) and "Reactivation
+  requests: N" (`Tracker::num_reactivation_requests()`);
+  `tools/corridor1_runs.sh` has a 21st column `reactivations` (the app log's
+  "reactivated:" lines).
+- **corridor1 smoke (plan 03-11, one run, not a gate).** Stereo, Release,
+  `--keep_lost_maps --max-frames=600 --drop_frames 200:330 --drop_frames
+  420:425`: the first blackout (131 frames, longer than the 5 s window) came when
+  map 1 held 8 Frames, below `min_frames_to_keep` (10), so it was discarded with
+  the loss ("Map 1 set aside with 8 Frames: discarded"), map 2 started at about
+  frame 331 and held 51 Frames at frame 600; the second blackout (6 frames) put
+  the Tracker `RecentlyLost` in map 2 and it relocalized in map 2 (Frame 22, 113
+  inliers). Reactivations 0, requests 0, one map at the end, ATE 0.2041 m on 199
+  of 262 poses (a run with two blackouts, not comparable with the full-run
+  bars). The scenario of the synthetic test needs a first loss with an old map
+  of at least 10 Frames; corridor1 gates for it are in plan 03-14.
 
 **Post-relocalization guard (ruling J, ORB-SLAM3's `mnLastRelocFrameId +
 mMaxFrames`; final review Important 1).** A relocalized pose is the least
@@ -2367,19 +2543,158 @@ With the gate, stereo 1000 with the vocabulary measured 0.0361 / 0.0363 /
 0.0369 m in the spike and 0.0361 / 0.0358 m at Task 1 (was 0.056 / 0.189 m
 and losses), one map each; mono 400 unchanged (0.0315 m).
 
+**MLPnP (D-15 study).** `geometry::SolveMlpnp` (`mlpnp.h`) implements MLPnP
+(Urban, Leitloff, Hinz, ISPRS Annals III-3, 2016) **written from the paper
+only**: no code of ORB-SLAM3 (GPLv3) or of any other implementation is in the
+library, so the package's licence position does not change (RESEARCH A4). Each
+bearing, with the covariance `geometry::BearingCovariance` propagates from the
+pixel sigma through `Camera::Unproject` (numeric Jacobian), gives two
+null-space equations weighted by the inverse of the projected covariance; they
+are solved linearly (12 unknowns, 9 for a planar scene, found from the
+eigenvalues of the centred points), R is recovered on SO(3) from the SVD, and
+Gauss-Newton on the weighted null-space residuals (angular, Rodrigues update,
+steps kept only when the cost falls) polishes the pose. At least 6 points (4
+when planar); none for collinear points, a rank-deficient system, mismatched
+sizes, a non-finite value or a covariance that is not positive definite.
+`PnpOptions::solver` (`PnpSolver::LambdaTwistP3P` default, `Mlpnp`) picks the
+minimal solver inside `SolvePnPRansac`: MLPnP samples 6 points and the adaptive
+iteration count uses w^6; scoring, the inlier test and determinism per seed are
+unchanged, and with the default every PnP, relocalization and Slam result is
+bit for bit as before. `RelocalizationOptions::pnp_solver` passes it from the
+relocalizer. **P3P stays the default until the user decides on the corridor1
+comparison (plan 03-13; the result is the next subsection).** Every attempt's wall time is in the Tracker's
+debug lines (`relocalization failed: ... best N inliers in X ms`,
+`relocalization: map M Frame F, N inliers (...) in X ms`), the time-per-attempt
+input of the study. Measured on synthetic data (`MlpnpTest.*`, fisheye, 100
+points, 1 px, 20 seeds): MLPnP on all points has a median rotation error of
+0.044 deg and centre error of 1.74 mm against 0.055 deg and 1.89 mm for P3P
+RANSAC followed by `OptimizePose`; with sigmas of 0.3 and 8 px the covariance
+weights cut the mean rotation error from 0.371 to 0.028 deg. Tests:
+`MlpnpTest.{RansacWithMlpnpRecoversPose, ExactDataRecoversPose,
+PlanarSceneRecoversPose, NoisyAccuracyComparableToP3P, CovarianceWeightsMatter,
+DegenerateInputFails}`, `RelocalizationMlpnpTest.RelocalizesIntoSameMapWithMlpnp`.
+
+**MLPnP study (Phase 3, M6).** The D-15 comparison of MLPnP with Lambda Twist
+P3P on real corridor1 blackouts (plan 03-13). Result in plain words: **on
+corridor1 MLPnP is equal to P3P in how often a lost Tracker finds its place
+again, and slower when the solver runs.** The solver is rarely the step that
+decides.
+- **Setup.** Code at commit `b05f539` (`--pnp_solver=p3p|mlpnp`, the apps'
+  flag; everything else the library's defaults, no loop closing, no
+  `--keep_lost_maps`, Release, ORB 1500, `ORBvoc.bin`, `--rate=0`). Ten
+  blackouts of 30 frames (1.5 s, inside the 5 s window) per run:
+  `--drop_frames s:s+29` for s = 500, 1000, ..., 5000. Labels
+  `m6_{mono,stereo}_{p3p,mlpnp}` under `$VOYAHSLAM_RUNS`
+  (`~/data/voyahslam-runs/phase3`), 2 runs each, one at a time with nothing
+  else on the machine, in the order mono P3P, mono MLPnP, stereo P3P, stereo
+  MLPnP (2026-12-02 20:38 to 22:22, AC power, lid open; the journal has no
+  suspend between the 20:28 resume and the end of the runs). Smoke
+  `pnp_smoke_{p3p,mlpnp}` (stereo, 700 frames, blackout 400:430): both recover
+  at the first attempt after the blackout, 8.58 ms (P3P) and 9.22 ms (MLPnP).
+  Per-blackout data extracted from the app logs by a script kept with the plan
+  logs (a loss episode is `Tracking -> RecentlyLost` up to the next transition
+  out of it; it belongs to blackout i when the last tracked frame before it is
+  frame s-1; its first 29 attempts are on frames without features and cost 0
+  ms, every later attempt is a "real" one).
+- **Blackouts that count.** Of the 20 blackouts per mode and solver, 1 or 2
+  (always blackout 9, frame 4500) began while the Tracker was already
+  `RecentlyLost` (a natural loss after frame 4428 was still inside its 5 s
+  window, so that blackout started no loss of its own): n/a. The rest:
+
+| mode, solver | blackouts counted | recovered | at the first attempt | later (3 to 66 attempts) | attempts per recovery, mean (median) | real attempts | ms per attempt, mean / 95th pct |
+|---|---|---|---|---|---|---|---|
+| mono, P3P | 18 | 10 | 5 | 5 | 20.2 (7.5) | 774 | 9.08 / 11.42 |
+| mono, MLPnP | 19 | 11 | 4 | 7 | 27.3 (30) | 872 | 9.74 / 13.90 |
+| stereo, P3P | 19 | 10 | 4 | 6 (one after 3, five after 33 to 47) | 19.6 (18) | 840 | 8.09 / 10.73 |
+| stereo, MLPnP | 18 | 11 | 7 | 4 | 14.6 (1) | 661 | 9.16 / 13.06 |
+
+  Together: P3P recovers 20 of 37, MLPnP 22 of 37 (one more per mode).
+  Attempts until recovery count the successful one; a blackout that is not
+  recovered used the whole window (71 or 72 real attempts, then the Tracker is
+  `Lost` and the map is discarded). Per blackout (run 1 | run 2, R = recovered
+  after that many real attempts, L = not recovered, - = n/a):
+
+| blackout (frame) | 1 (500) | 2 (1000) | 3 (1500) | 4 (2000) | 5 (2500) | 6 (3000) | 7 (3500) | 8 (4000) | 9 (4500) | 10 (5000) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| mono P3P | L \| L | L \| L | L \| L | R1 \| R1 | R32 \| L | R1 \| R1 | L \| R50 | R1 \| R14 | - \| - | R36 \| R65 |
+| mono MLPnP | L \| L | L \| L | L \| L | R1 \| R1 | L \| R30 | R1 \| R1 | R52 \| R41 | R43 \| R8 | L \| - | R56 \| R66 |
+| stereo P3P | L \| L | L \| L | L \| L | R1 \| R1 | L \| L | R3 \| R1 | R47 \| L | R1 \| R33 | R38 \| - | R35 \| R36 |
+| stereo MLPnP | R1 \| L | L \| L | L \| L | R1 \| R1 | R32 \| L | R1 \| R1 | R50 \| L | R1 \| R1 | - \| - | R35 \| R36 |
+
+- **Recall: equal.** Between the two runs of the same solver the recovered /
+  not-recovered outcome of a blackout differs in 7 of 36 comparisons (the
+  runs are threaded and not bit-reproducible); between P3P and MLPnP it differs
+  in 10 of 72 (4 of 36 mono, 6 of 36 stereo). One more recovery per mode for
+  MLPnP is inside that run-to-run spread. After an unrecovered blackout the
+  map is discarded and the later blackouts meet a different map, so the
+  blackouts are not independent samples; with two runs per cell this study
+  can show a large gain, not a small one, and it shows none.
+- **Why the solver does not decide.** Of the failed relocalization attempts
+  that had at least one candidate (all losses of the eight runs, 5653 attempts)
+  only 15 to 24 percent had a candidate with 15 or more BoW matches, so the
+  RANSAC ran; only 1 to 2 percent produced a pose hypothesis; the best inlier
+  count of any failed attempt was 49. The failures are earlier: the young map
+  offers 1 or 2 candidate Frames (mean 1.6 per attempt) and BoW finds no
+  match among them. In 75 to 85 percent of the attempts with candidates the
+  solver does not run at all, and both solvers fail the same blackouts (the
+  first three in nearly every run).
+- **Time per attempt.** Attempts in which the solver did not run (no
+  BoW-matched candidate) cost the same with both solvers: mono 8.62 ms (P3P) and
+  8.67 ms (MLPnP), stereo 7.32 and 7.52 ms (all losses, 2 runs each), so the
+  runs are comparable (MLPnP always ran after P3P in its mode). Attempts in
+  which the RANSAC ran and failed: mono 9.70 ms (P3P, 277 attempts) against 12.46 ms (MLPnP, 451), stereo 9.21 ms (237)
+  against 12.44 ms (184): MLPnP costs about 3 ms (30 percent) more per
+  failing RANSAC attempt, 95th percentile 12.6 to 15.6 ms mono and 12.4 to
+  17.6 ms stereo. Successful attempts: mono 10.76 (13) against 10.32 ms (16),
+  stereo 9.21 (11) against 12.78 ms (11, one of 35.7 ms): too few to separate.
+  In the table above the pooled mean per real attempt is 7 to 13 percent higher
+  and the 95th percentile about 22 percent higher with MLPnP.
+- **Accuracy (ATE).** No difference. Mocap exists at the start and end of
+  corridor1 only. First map (the start room, the same until the first
+  blackout): mono P3P 0.0313 / 0.0319 m, MLPnP 0.0318 / 0.0315 m; stereo P3P
+  0.0345 / 0.0346 m, MLPnP 0.0348 / 0.0346 m (run 1 | run 2). The map that holds
+  the end room: mono P3P 0.0320 / 0.0320 m, MLPnP 0.0319 / 0.0318 m; stereo P3P
+  0.0419 / 0.0443 m, MLPnP 0.0456 / 0.0443 m. `summary.tsv` scores the largest
+  map only, which holds no mocap pose in 3 of the 4 mono runs (n/a there);
+  the figures above are `tools/ate.py --map` on the maps that do. Maps created
+  per run (a lost map is discarded): mono P3P 8 / 8, MLPnP 9 / 9; stereo P3P 6
+  / 8, MLPnP 7 / 8.
+- **Natural losses.** Losses that no blackout caused came on top: 2 to 8 per
+  run (mono more than stereo), often at the same frames for both solvers (the
+  last tracked frame 4428 or 4429 in all eight runs, 4222 in six).
+- **Proposal: P3P stays the default, MLPnP stays as an option.** Measured on
+  corridor1, MLPnP does not find a lost camera more often (22 against 20 of 37
+  blackouts, inside the run-to-run spread), and it costs about 3 ms more per
+  RANSAC attempt; the ATE is the same. Removing it would also be defensible (no
+  gain here, code to maintain), but the option costs nothing when unused and
+  corridor1's failures are earlier than the solver; keeping it leaves the
+  question open for later datasets (EuRoC, Phase 7). A larger finding, not
+  about the solver: just under half of all 1.5 s blackouts (17 of 37 with P3P,
+  15 of 37 with MLPnP) are not recovered inside the 5 s window with either solver; in the
+  failed attempts the Tracker had 1 or 2 candidate Frames and BoW found no
+  match.
+- **Decision: [USER DECISION] 2026-12-02, keep P3P (plan 03-13
+  checkpoint).** Lambda Twist P3P stays the default; MLPnP stays in the
+  library as an opt-in option (`RelocalizationOptions::pnp_solver`, the apps'
+  `--pnp_solver=mlpnp`). Nothing changes by default and no run of an earlier
+  phase changes. Plan 03-14's acceptance runs use P3P. The unrecovered
+  blackouts stay a TODO item (not a plan).
+
 **Deviations from ORB-SLAM3** (all in TODO): RANSAC is more permissive than
 ORB's effective settings (ORB: minimum inliers max(10, 0.5 · N), about 35
 iterations from ε 0.5; ours 10 and 300); the post-relocalization guard
 (ruling J) counts 1 s of measurement timestamps, not `mMaxFrames` (= fps)
 frames;
-`SearchFromFrame` has no scale-distance (min / max invariance distance) gate;
 the RANSAC state is not kept between rounds (fresh calls); a near-collinear
 PnP sample can pass RANSAC (only exact collinearity is rejected; the
 50-inlier verification is the guard).
 
 **Apps.** `--drop_frames a:b` feeds frames a..b (inclusive, 0-based) as
 measurements without features at their own timestamps, to simulate a
-blackout.
+blackout; since plan 03-11 it may be given more than once (two blackouts).
+`--pnp_solver=p3p|mlpnp` (plan 03-13) sets
+`RelocalizationOptions::pnp_solver`; without it the library's default (P3P)
+applies.
 
 **Tests.** `voyah_algs`: `FrameDatabase`, `SearchByBoW`, `SolvePnPRansac`
 (above). `voyah_slam`: the motion-model gate, reference-Frame tracking of a
@@ -3133,7 +3448,10 @@ map is never corrected; the app prints "Loop dry run: on"; without
 written to <file>" and "corrections rejected: K"
 (`Mapper::num_corrections_rejected()`).
 
-`tools/corridor1_runs.sh` runs an app on corridor1 N times one at a time and
+`tools/corridor1_runs.sh` runs an app on corridor1 N times one at a time (output
+root `$HOME/data/voyahslam-runs/phase3` by default; since plan 03-03 its
+`summary.tsv` ends with the global BA columns `gba_runs gba_interrupted
+gba_budget gba_max_ms stop_ms`, see "Global BA") and
 replaces the token `RUNDIR` in the app flags by the run's directory, so
 `--loop_csv RUNDIR/loops.csv` gives each run its own CSV. `tools/loop_report.py`
 (standard-library Python, like `tools/ate.py`) reads the runs' `loops.csv` and
@@ -3487,6 +3805,72 @@ the ATE is still dominated by the same-heading false loops (step 6).
   before the inbox check; used to inject transactions mid-run). The hooks are
   set while the worker is stopped.
 
+**Time budget (GBA-01, Phase 3).** `GlobalBaOptions::time_budget_s` (seconds,
+last field; default 30 s, the user's choice from corridor1 data, D-03;
++infinity = unbounded, the 0.10.0 behaviour) bounds one run. The clock starts
+at the very start of `GlobalBundleAdjuster::Run()`, so building the `BaProblem`
+and the g2o graph count against it (D-19). It is evaluated only after a finished
+LM iteration, never before the first, so at least one iteration always
+completes (D-05: a run may overshoot by its setup plus one iteration; a budget
+of 1e-9 s yields exactly one iteration). A run that reaches it keeps the poses
+and points after its last finished iteration and publishes them as a normal
+`GlobalBAFinished` (same fields, same priority) that `Mapper::MergeGlobalBa`
+merges unchanged (D-02); it is counted by `num_runs_budget_reached()` and
+logged "budget reached after <k> iterations", never as interrupted. Precedence
+at one evaluation: stop request, then superseded (`ApplyArrived`), then budget:
+a stopped or superseded run publishes nothing and counts as interrupted even if
+its budget was reached too (a half-optimized or out-of-date map would otherwise
+reach the Mapper as a result). The constructor throws `std::invalid_argument`
+for a NaN, zero or negative budget. Layers: `BundleAdjustmentOptions::
+budget_exhausted` (evaluated after `should_stop`, only if that did not fire) and
+`on_iteration`, `BaResult::budget_reached` / `iteration_stats`;
+`GlobalBaCallbacks` and `GlobalBaSolution::budget_reached` / `iterations` in
+`RunGlobalBa`. Each finished iteration is logged at info ("iteration <k> chi2 <x>
+in <y> ms"; chi2 from `computeActiveErrors` + `activeChi2` inside the
+post-iteration action, not g2o's batch statistics, a process-wide static the
+Mapper's concurrent local BA would share): the input to choosing the default.
+
+**Cut inside an iteration (D-04, D-06).** g2o reads its force-stop flag only at
+the top of an LM iteration and between rejected trials of one, so a stop request
+or an expired budget would still wait for the running iteration (6-8 s on a full
+corridor1 stereo map). `BundleAdjustmentOptions::abort_poll_edges` (appended,
+default 0 = polled between iterations only, the 0.10.0 behaviour for the
+Mapper's local BA and every other caller) makes `BundleAdjust` poll
+`should_stop`, and `budget_exhausted` once an iteration has finished (D-05),
+inside every iteration: every `abort_poll_edges` edge evaluations in
+`EdgePixelProjection` / `EdgeStereoProjection` (`computeError` and
+`linearizeOplus` count alike) and once before each linear solve, through
+`AbortableLinearSolver`, a `g2o::LinearSolver` decorator around
+`LinearSolverEigen`. `RunGlobalBa` sets it to `kGlobalBaAbortPollEdges` (1024,
+about one poll per millisecond of edge work on corridor1-size maps). A trigger
+raises g2o's force-stop flag, on the optimizer's own thread (the flag is a plain
+`bool*`, never shared with another thread); from then on the polled edge calls
+return at once (zero error, Jacobians cleared) and the decorator's `solve`
+returns false without factorizing. g2o's Levenberg-Marquardt takes that for a
+failed trial, pops it, reads the force-stop flag in its trial loop and returns,
+and `SparseOptimizer::optimize` ends. No exception crosses g2o frames, g2o's
+batch statistics stay off and `third_party/g2o` is unmodified. The edges are
+polled only while `optimize` runs (the token is armed there), so
+`BundleAdjust`'s own evaluations of them (the cost, the final chi2 loop, the
+post-iteration bookkeeping) are never cut. **Result of a cut:** the poses and
+points are a snapshot taken in the post-iteration action of the last iteration
+that finished without a cut (the input when none did), never the vertices'
+state, because a trial step can be accepted on truncated residuals; `iterations`
+and `iteration_stats` count finished iterations only. A budget cut sets
+`budget_reached` and is published as a normal result (D-02); a stop cut sets
+`interrupted` and publishes nothing. **Still uninterruptible:** building the
+problem and the graph, `buildStructure` in the first iteration, the Schur
+complement `BlockSolver::solve` builds before it calls the linear solver, and
+one pass over the residuals or the linearization up to the next poll. Each
+solve's wall time is recorded in `BaIterationStats::solve_milliseconds`. The
+remaining `Slam::Stop()` wait was measured on corridor1 (plan 03-04, "Global BA
+time-budget measurement (Phase 3, M1/M2)" below: 0.9-1.1 s on a large stereo
+map, 1.6-2.5 s on a large mono map); no number is promised (D-06). The GlobalBA's `should_stop` now also runs inside g2o
+callbacks on the GlobalBA thread (stop atomic, inbox drain, which applies
+transactions to the replica; `RunGlobalBa` reads the replica only before its
+first poll); ThreadSanitizer is clean on the GlobalBA, Mapper and integration
+tests.
+
 **The merge** (`Mapper::MergeGlobalBa`, ORB-SLAM3's post-GBA block):
 - **Rejected** (counted in `num_global_ba_rejected`, nothing published) unless
   the Mapper is `Mapping`, the map is the current one and `map_epoch` equals
@@ -3523,11 +3907,59 @@ Stop in reverse. With loop closing off nothing is created, so behaviour is
 exactly as before. The apps print "Global BA: on/off" from `global_ba()` and
 take `--no_global_ba`.
 
+**Measurement lines (Phase 3).** Plan 03-03 added log lines (info level, read
+only: no behaviour changed) so the defaults of D-03, D-06 and D-07 are chosen
+from corridor1 data. A line is a reading of the process at that moment, not a
+component's own size; the memory split per component comes from the controlled
+runs of plan 03-05, by subtraction between marks.
+- *D-03, the budget:* every iteration logs "Global BA of map M at epoch E:
+  iteration I chi2 C in X ms, linear solve Y ms" (`BaIterationStats`), and a run
+  ends with its result, "interrupted after" or "budget reached after" line.
+- *D-06, the cut latency:* "setup X ms" (from the start of `Run()` to the first
+  poll: the uninterruptible problem and graph construction, the part a stop
+  waits for), and "Global BA stopped a running run in X ms" from
+  `GlobalBundleAdjuster::Stop()` whenever a run was active when the stop was
+  requested (`run_active_`, from raising the stop flag to the worker's join).
+  The apps print "Slam::Stop() took X ms".
+- *D-07, memory:* `voyahslam::CurrentMemoryUsage()` (`voyah_common`,
+  `logging/memory_usage.h`) reads the RSS (`/proc/self/statm`) and the peak RSS
+  (`VmHWM` of `/proc/self/status`), each empty where the platform cannot tell
+  (no `/proc`); `ToString` prints "RSS Y MB, peak Z MB" ('n/a' for an unknown
+  figure). There is no heap figure since the Phase 3 review (WR-01): glibc's
+  `mallinfo2` locks every malloc arena and walks its free lists, which stalls
+  the Tracker's allocations while the Mapper or GlobalBA thread logs a mark. The
+  GlobalBA logs "memory start", "memory setup" and "memory end" for each run;
+  the Mapper logs "Loop work copy memory: before ..., copied ..., verified ..."
+  and "Merge work copy memory: ..." once per attempt (the Phase 2 work copies are
+  one of the components). A call parses a small file: a few marks per run, never
+  per frame.
+- *Apps and run tool:* `--gba_time_budget=S` sets `GlobalBaOptions::time_budget_s`
+  (only when given, so the library's default reaches an app without the flag;
+  the value is `std::optional<double>`, so an explicit `inf` stays distinct from
+  "not given"; the text must be wholly a number above zero (`ParseTimeBudget`:
+  trailing text such as `10s`, zero, a negative number and NaN print the usage;
+  Phase 3 review IN-03), and the library's constructor check stays as the second
+  line). `tools/corridor1_runs.sh` writes its runs under
+  `${VOYAHSLAM_RUNS:-$HOME/data/voyahslam-runs/phase3}` and appends the
+  columns `gba_runs gba_interrupted gba_budget gba_max_ms stop_ms`, counted from
+  the app log (the first fifteen are unchanged).
+
 **Tests.**
 - `GlobalBaProblemTest` (6): the problem covers every Frame and observed
   point; the spanning tree's root is fixed; a perturbed map is
-  recovered; interrupted and empty runs return nothing.
-- `GlobalBundleAdjusterTest` (11): the loop-edge trigger, interruption by a
+  recovered; interrupted and empty runs return nothing; a budget reached
+  returns the first iteration's solution, a stop request at the same poll
+  returns nothing. `GlobalBaOptionsTest.SpecDefaults` pins the option
+  defaults and field order.
+- `BundleAdjustTest` budget cases (plan 03-01): the budget ends a run after a
+  finished iteration, never before the first (one iteration even when true at
+  once, bitwise the one-iteration run), in the robust stage it skips the plain
+  stage, a stop wins over it, `on_iteration` reports every finished iteration
+  and only observes.
+- `GlobalBundleAdjusterTest` (11 before the budget, 17 now): the budget
+  published at its first iteration (bitwise a one-iteration run), a new map
+  or a newer correction superseding a budget-reached run, a stop at the
+  publish step, an unreached budget, invalid budgets rejected; the loop-edge trigger, interruption by a
   newer correction (also between LM iterations) and not by an ordinary
   transaction, a new map and a removed map (the final-loss transaction)
   dropping the run, removed maps ignored, `Stop()`, a second result
@@ -3619,8 +4051,10 @@ How to read the table:
 - **Global BA is long on corridor1:** 3.3–28.2 s completed in mono and up to
   85.2 s in stereo (1654 Frames, 103k points), at 10 iterations; mono run 2
   had 3 of 4 runs interrupted by the next correction after 15–35 s. An
-  interruption lands at the next LM iteration, up to about 6 s later on the
-  largest mono map. TODO: an iteration or size cap.
+  interruption landed at the next LM iteration, up to about 6 s later on the
+  largest mono map (measured before 2026-11-17; the in-iteration cut now
+  shortens it; re-measured in plan 03-04, see "Global BA time-budget measurement
+  (Phase 3, M1/M2)" below). TODO: an iteration or size cap.
 - **Merge** 3.8–31.7 ms, growing with the map; the result event 0.56–3.31 MB
   (about 32 bytes per point; the points dominate).
 - **Memory:** global BA raises the peak RSS from 2.28 / 2.33 to 4.23 GB in
@@ -3630,6 +4064,584 @@ How to read the table:
 - Mono run 1 with global BA overlapped Debug builds and tests during its
   first 7 minutes, so its first three GBA times may be inflated; the other
   seven runs ran alone.
+
+**Global BA time-budget measurement (Phase 3, M1/M2).** Plan 03-04 measured
+what the default `GlobalBaOptions::time_budget_s` should be (D-03) and how long
+`Slam::Stop()` still waits with the in-iteration cut (D-06). Nothing here
+changes behaviour; the default is the user's decision, taken from these tables
+and set by plan 03-06.
+
+*Setup.*
+- Code: branch `feat/phase3-gba-atlas` at `d83e95c` (plans 03-01..03-03: budget,
+  in-iteration cut, measurement lines), Release apps rebuilt from it; no budget
+  (`time_budget_s` +infinity), so every run is the 10-iteration global BA of
+  today.
+- corridor1 1024, the full sequence (5990 images), `--rate=0 --vocabulary
+  ORBvoc.bin --loop_closing --loop_csv RUNDIR/loops.csv`, one run at a time on
+  an otherwise idle machine, through `tools/corridor1_runs.sh`.
+- Labels under `~/data/voyahslam-runs/phase3/`: `gba_mono` (2 runs),
+  `gba_stereo` (2 runs), `stop_stereo` (2 runs, `--max-frames=5048`). Columns are
+  those of `summary.tsv`. Per-iteration extracts of every run were made from
+  `app.log` (scratch, not in the repository).
+- A run's "total" is the app's "Frames, points in X ms" or "interrupted after X
+  ms" time, counted from the start of `Run()` (the clock a budget would use,
+  D-19, so setup is inside it). "s" in the tables is seconds. An interrupted run
+  logs no Frame or point count.
+
+*The runs* (`summary.tsv`):
+
+| Run | Wall | Peak RSS | ATE | Maps | Loops corrected | GBA runs (finished / interrupted) | Longest GBA | Stop() |
+|---|---|---|---|---|---|---|---|---|
+| `gba_mono` 1 | 671 s | 2.25 GB | Sim3 0.0993 m (918 / 5836) | 1 | 3 | 1 / 2 | 42.3 s (interrupted) | 2516 ms |
+| `gba_mono` 2 | 621 s | 2.25 GB | Sim3 0.1045 m (918 / 5837) | 1 | 3 | 0 / 3 | 45.9 s (interrupted) | 1654 ms |
+| `gba_stereo` 1 | 1203 s | 2.74 GB | SE3 0.1057 m (1038 / 5982) | 1 | 4 | 3 / 1 | 78.5 s (interrupted) | 2.4 ms |
+| `gba_stereo` 2 | 1166 s | 2.78 GB | SE3 0.1130 m (1039 / 5957) | 1 | 3 | 2 / 1 | 65.7 s (interrupted) | 107.8 ms |
+
+**Table 1: every global BA run** (largest single iteration and largest linear
+solve of the run; setup is the uninterruptible part before the first poll).
+
+Mono:
+
+| Run | Epoch | Frames | Points | Setup ms | Iterations finished | Total ms | Outcome | Max iteration ms | Max solve ms |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | n/a | n/a | 492.5 | 5 | 42298.2 | interrupted (next correction) | 11074.8 | 9545.6 |
+| 1 | 2 | 1391 | 83084 | 356.1 | 10 | 36497.0 | result | 3884.6 | 3150.7 |
+| 1 | 4 | n/a | n/a | 391.4 | 1 | 30473.7 | interrupted (Stop at the end) | 14721.5 | 13219.8 |
+| 2 | 1 | n/a | n/a | 439.3 | 6 | 38955.4 | interrupted (next correction) | 14196.4 | 12347.6 |
+| 2 | 2 | n/a | n/a | 306.8 | 2 | 45892.9 | interrupted (next correction) | 19105.4 | 17316.9 |
+| 2 | 3 | n/a | n/a | 368.8 | 0 | 25189.7 | interrupted (Stop at the end) | n/a | n/a |
+
+Stereo:
+
+| Run | Epoch | Frames | Points | Setup ms | Iterations finished | Total ms | Outcome | Max iteration ms | Max solve ms |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | 447 | 29687 | 173.5 | 10 | 4292.7 | result | 467.7 | 235.3 |
+| 1 | 3 | 539 | 36178 | 119.0 | 10 | 5129.5 | result | 551.0 | 285.4 |
+| 1 | 5 | n/a | n/a | 533.5 | 6 | 78534.1 | interrupted (next correction) | 15563.7 | 14106.4 |
+| 1 | 6 | 1482 | 90155 | 470.4 | 10 | 62460.1 | result | 6219.6 | 5580.9 |
+| 2 | 1 | 1144 | 74878 | 424.3 | 10 | 17986.9 | result | 1885.3 | 1302.3 |
+| 2 | 3 | n/a | n/a | 355.2 | 5 | 65722.6 | interrupted (next correction) | 18841.6 | 17154.6 |
+| 2 | 4 | 1491 | 92182 | 412.6 | 10 | 59917.8 | result | 5975.8 | 5413.2 |
+
+Reading table 1:
+- **The symptom is reproduced.** Stereo global BA of about 1500 Frames takes 60-62
+  s to finish (Phase 2: 47.8-67.4 s, 2026-10-10: up to 85 s), and the two
+  stereo runs that the next correction interrupted had already run 78.5 s and
+  65.7 s and published nothing. In mono the next correction interrupted three
+  runs (42.3, 39.0 and 45.9 s of work lost) and the stop at the end of the run
+  cut two more (30.5 and 25.2 s); the one finished mono run took 36.5 s at 1391
+  Frames.
+- **The same map size does not cost the same time.** Three stereo runs of
+  about 1150 Frames took 18.0 s (`gba_stereo` 2, epoch 1), 20.4 s (`stop_stereo`
+  2, epoch 3, 1160 Frames) and 43.6 s (`stop_stereo` 1, epoch 1, 1151 Frames;
+  its iterations alternate 1.7 s and 4.5-6.3 s on the same data). The two
+  largest finished stereo runs agree (62.5 / 59.9 s). Iteration 0 of the six
+  interrupted runs that finished it took 11-19 s, against 3.9-6.1 s for the
+  large finished runs (it includes building the structure); one reading, not
+  checked, is a rejected LM trial step repeated inside the iteration: the log
+  has one solve time per iteration. The cause is not identified (nothing else
+  was started on the machine). A wall-clock budget absorbs this variance, an
+  iteration cap would not, which supports D-01.
+- The 10 iterations are the cost: for the finished stereo runs of about 1500
+  Frames an iteration is 5.8-6.2 s with 5.2-5.6 s in the linear solve, and
+  setup is 0.4-0.5 s.
+
+**Table 2: the chi2 curve.** The log has the plain chi2 after each finished
+iteration, not the starting chi2, so the drop of iteration 0 itself is not
+visible; "drop" is from iteration 0's chi2 to the last logged iteration (all 10,
+or, marked, the run's last finished one when it was interrupted). The seconds
+are cumulative from the start of `Run()` (setup plus the iterations up to and
+including the iteration that first reaches the share; the iteration number is in
+brackets).
+
+Mono:
+
+| Run | Epoch | Outcome | Iterations | chi2 iter 0 | chi2 last | s to 90 % | s to 95 % | s to 99 % | s end of last iteration |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | interrupted | 5 | 8.8209e5 | 8.2346e5 | 25.3 (3) | 25.3 (3) | 32.0 (4) | 32.0 |
+| 1 | 2 | result | 10 | 4.7865e5 | 4.7537e5 | 21.5 (5) | 25.0 (6) | 31.8 (8) | 35.3 |
+| 1 | 4 | interrupted | 1 | n/a | n/a | one iteration only | | | |
+| 2 | 1 | interrupted | 6 | 2.0024e6 | 1.9918e6 | 27.6 (4) | 33.9 (5) | 33.9 (5) | 33.9 |
+| 2 | 2 | interrupted | 2 | 1.7159e6 | 1.7123e6 | 28.9 (1) | 28.9 (1) | 28.9 (1) | 28.9 |
+| 2 | 3 | interrupted | 0 | n/a | n/a | no iteration finished | | | |
+
+Stereo:
+
+| Run | Epoch | Outcome | Iterations | chi2 iter 0 | chi2 last | s to 90 % | s to 95 % | s to 99 % | s end of last iteration |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | result | 10 | 1.7296e5 | 1.7235e5 | 1.7 (3) | 2.5 (5) | 2.8 (6) | 3.9 |
+| 1 | 3 | result | 10 | 1.9592e5 | 1.9584e5 | 2.0 (3) | 2.9 (5) | 3.8 (7) | 4.7 |
+| 1 | 5 | interrupted | 6 | 6.5734e5 | 6.4584e5 | 46.4 (3) | 46.4 (3) | 65.8 (5) | 65.8 |
+| 1 | 6 | result | 10 | 5.2274e5 | 5.2085e5 | 36.3 (5) | 42.5 (6) | 54.8 (8) | 61.0 |
+| 2 | 1 | result | 10 | 4.4532e5 | 4.4403e5 | 10.5 (5) | 12.2 (6) | 15.4 (8) | 17.0 |
+| 2 | 3 | interrupted | 5 | 1.7092e6 | 1.3821e6 | 23.1 (1) | 23.1 (1) | 37.8 (2) | 64.1 |
+| 2 | 4 | result | 10 | 5.2726e5 | 5.2547e5 | 35.3 (5) | 41.0 (6) | 52.7 (8) | 58.5 |
+
+Reading table 2:
+- After iteration 0 the chi2 moves little in most runs: the last logged value is
+  0.0-0.4 % below iteration 0's in the finished stereo runs and 0.7 % in the
+  finished mono run (0.2-1.7 % in the interrupted ones, except the two below),
+  but the long tail is slow: on the
+  two largest finished stereo runs 90 % of that remaining drop takes 35-36 s,
+  99 % takes 53-55 s. Two interrupted runs are different: `gba_stereo` 2 epoch
+  3 fell 19 % after iteration 0 (1.709e6 to 1.382e6, nearly all in iteration 1),
+  and `gba_mono` 1 epoch 1 fell 6.6 %. The runs whose iteration 0 is far from
+  the optimum are the ones a short budget would publish too early.
+- What the table cannot say: how far iteration 0 itself moved the map from the
+  loop-corrected start (the starting chi2 is not logged; a TODO below). Not a
+  statement about ATE: chi2 is the BA's own cost.
+
+**Table 3 (M2, D-06): the `Slam::Stop()` wait.** The two `stop_stereo` runs
+stop with `--max-frames=5048`, 20 images after the image of the correction that
+started `gba_stereo` 1's longest run (Frame 1878 of that run, image 5028 by
+timestamp; the tool counts images, the log counts Frames, so the index came from
+the timestamps). Both runs had a global BA in progress when the app stopped.
+
+| Run | Maps / loops | The stop came | GlobalBA "stopped a running run in" | App "Slam::Stop() took" | Before (Phase 2 smoke) |
+|---|---|---|---|---|---|
+| `stop_stereo` 1 | 1 / 2 | 2053.5 ms into the run of map 1, epoch 3 (setup 349.6 ms done, no iteration finished) | 1120.8 ms | 1121.5 ms | 6-8 s |
+| `stop_stereo` 2 | 1 / 3 | 2052.3 ms into the run of map 1, epoch 5 (setup 351.4 ms done, no iteration finished) | 904.0 ms | 905.1 ms | 6-8 s |
+
+Other cut latencies seen in the M1 runs (same code):
+
+| Run | Cut by | Latency |
+|---|---|---|
+| `gba_mono` 1, epoch 4 | Stop at the end of the run, in iteration 1 (iteration 0 took 14.7 s) | 2495.2 ms (Stop() 2516.4 ms) |
+| `gba_mono` 2, epoch 3 | Stop at the end of the run, in iteration 0 (not finished after 25.2 s) | 1634.0 ms (Stop() 1653.7 ms) |
+| `gba_mono` 1, epoch 1; 2, epoch 1; 2, epoch 2 | next correction (the "Loop corrected" log line to the "interrupted after" line) | 1.69 s; 1.83 s; 3.30 s |
+| `gba_stereo` 1, epoch 5; 2, epoch 3 | next correction | 2.44 s; 0.69 s |
+| `gba_stereo` 1 and 2 | Stop() with no global BA active | 2.4 ms; 107.8 ms |
+
+Reading table 3: with the cut inside the iteration the stop wait fell from 6-8
+s to **0.9-1.1 s** on the stereo map of about 1150 Frames, and to **1.6-2.5 s**
+on the mono map of about 1400-1450 Frames; the five next-correction cuts took
+0.7-3.3 s (the earlier measurement: up to about 6 s on the largest mono map).
+This is a measurement, not a promise (D-06): the four stop waits fell in
+iteration 0 (three) or iteration 1 (one) of a run, where the part g2o cannot be
+stopped in (the Schur build, the linear solve) is long, and the log does not
+split the wait further than that. The uninterruptible parts are
+setup (0.1-0.5 s of every run, and it has finished before the stop in all these
+cases), the Schur-complement build and the linear solve. A solve of a stereo map
+of about 1500 Frames takes 5.2-5.6 s in a steady iteration and up to 14-17 s in
+iteration 0 of the interrupted runs; a stop that lands in one waits for the rest
+of it, the likely reason the mono waits are longer than the stereo ones. The wait is
+still above one second on the large maps: the TODO records RESEARCH A10 as the
+next option.
+
+**Candidate budgets.** The budget clock starts at `Run()` (D-19), the cut lands
+at the next poll after the budget (D-04), one iteration always completes
+(D-05), so a run ends at the budget plus the part of the iteration in progress
+that cannot be cut (a linear solve: up to 5.6 s in a steady stereo iteration,
+up to 17 s in iteration 0 of the runs above). "Largest stereo" is the largest
+of the seven stereo runs above counting the interrupted ones (the ends are the
+end of the iteration in which the budget falls, an upper bound, from table 2's
+iteration times); "chi2 over last" is the chi2 of the kept iteration above the
+run's last logged chi2 (table 2; for the interrupted runs that is not the
+converged value). Rows come from table 1 and 2: stereo (1, 5), (1, 6), (2, 3),
+(2, 4) and mono (1, 1), (1, 2), (2, 1), (2, 2).
+
+| Budget | Largest stereo run ends | chi2 over last, finished stereo (1, 6) / (2, 4) | chi2 over last, stereo (1, 5) / (2, 3) interrupted by the next correction | Mono runs (1, 1), (2, 1), (2, 2) that the next correction cut after 42 / 39 / 46 s |
+|---|---|---|---|---|
+| none (today) | 78.5 s (interrupted, nothing published); finished 62.5 s | 0 | the runs are lost | all three lost |
+| 20 s | <= 27 s | +0.12 % / +0.12 % (3 iterations) | +1.78 % (1 iteration) / **+23.67 % (1 iteration)** | all three published, ends <= 23 / 21 / 29 s with 2 / 3 / 1 iterations (+1.00 % / +0.39 % / +0.21 %) |
+| 30 s | <= 39 s | +0.08 % / +0.05 % (4 / 5 iterations) | +0.70 % / +0.36 % (2 iterations) | (1, 1) and (2, 1) published, ends <= 32 / 34 s (+0.20 % / +0.03 %); (2, 2) not before the next correction in the worst case (its iteration 2 is a 9.5 s solve; ends <= 46 s) |
+| 45 s | <= 53 s | +0.01 % / +0.01 % (7 iterations) | +0.40 % / +0.02 % (3 iterations) | none (their interruptions come at 39-46 s; (2, 2) ends <= 46 s) |
+
+Reading the candidates:
+- **20 s** gives the shortest stereo wait (<= 27 s against 62-78 s) and rescues all
+  three interrupted mono runs, but on a heavy iteration 0 it publishes one
+  iteration only, and `gba_stereo` 2 epoch 3 shows what that can be: a map whose
+  chi2 is still 24 % above where one more iteration takes it. A value below the
+  first-iteration time (14-19 s here) cannot bound the run below that time at
+  all.
+- **30 s** keeps two iterations on the heaviest runs (chi2 within 0.7 %), bounds
+  the largest stereo run at about 39 s, and rescues two of the three mono runs.
+- **45 s** bounds the largest stereo run at about 53 s with 3-7 iterations
+  kept (chi2 within 0.4 %), and rescues no mono run: the mono waits that were
+  lost came at 39-46 s.
+- The one finished mono run (1391 Frames, 36.5 s) would end at <= 22 s with 20
+  s (5 iterations, +0.08 %), <= 32 s with 30 s (8 iterations, +0.01 %), and be
+  unchanged with 45 s.
+- Scope: corridor1 only, two runs per mode, an uncontrolled spread of the same
+  map size (table 1 note); `time_budget_s` stays a library default that an app
+  overrides with `--gba_time_budget=S`, and plan 03-14's acceptance runs check
+  ATE against the Phase 2 bars for whichever value is set (T-03-11).
+
+**Decision (2026-11-18, D-03).** The user picked **30 s** ("Pick 30") as the
+default of `GlobalBaOptions::time_budget_s`, after being told it is only the
+default: a library user sets any positive value or +infinity, and the apps
+override it with `--gba_time_budget=S` (`inf` = unbounded). Plan 03-06 set it
+in code (pinned by `GlobalBaOptionsTest.SpecDefaults`); this plan changed no
+behaviour. Rejected: 20 s (+23.7 % chi2 on the
+heavy-iteration-0 stereo run), 45 s (rescues no mono run).
+
+**Confirmation of the default (plan 03-06, 2026-11-24).** One full corridor1
+stereo run with `--loop_closing` and no budget flag (so the library default of
+30 s; label `budget_stereo`, Release apps from the commit that sets it, one
+run, no suspend overlapped it, the machine held awake by `systemd-inhibit`): exit
+0, one map, 4 loops corrected, 0 rejected, ATE SE3 0.1038 m (1038 of 5956
+poses; the unbounded runs `gba_stereo` gave 0.1057 / 0.1130 m), peak RSS
+2881188 kB (baseline 2.87-2.92 GB), `Slam::Stop()` 1.4 ms. Four global BA
+runs of 4.9, 17.3, 28.4 and 32.7 s (537, 1162, 1477, 1516 Frames), none
+interrupted, one budget reached (the largest, 1516 Frames: nine iterations,
+chi2 538453, the cut landed in the linear solve of iteration 10, 32.1 s after
+the start, published with the last finished iteration and merged). The largest
+total, 32.7 s, is inside the bound budget + setup + one iteration: 30 + 0.36 s
+(its setup) + 3.23 s (its longest iteration) = 33.6 s, and inside the 39 s the
+candidate table gives. This machine's steady stereo iterations of about 1500
+Frames took 2.6-3.2 s here against 5.2-5.6 s in plan 03-04's runs (same code
+path, no explanation measured, run-to-run spread of the machine), so the run
+reached its budget later in the map's life than those runs would have; the
+unbounded 03-04 runs remain the evidence for the choice.
+
+**Memory split with loop closing (Phase 3, M3).** Plan 03-05 measured where
+the extra peak memory of loop closing goes (D-07). Nothing here changes
+behaviour; the memory budget and the reductions are the user's decision
+(plan 03-05 Task 3), taken from this section.
+
+*Setup.*
+- Code: branch `feat/phase3-gba-atlas` at `d83e95c` (the Release apps of plan
+  03-04; later commits are documentation only). Corridor1 full sequence, one run
+  at a time, `--rate=0`, via `tools/corridor1_runs.sh`; no global BA budget
+  (`time_budget_s` +infinity: the 30 s default of D-03 is not in the code yet).
+- Configurations and run labels (two runs each, under
+  `~/data/voyahslam-runs/phase3/`): no loop closing `mem_base_{mono,stereo}`;
+  `--loop_closing --loop_dry_run` `mem_dry_*`; `--loop_closing --no_global_ba`
+  `mem_nogba_*`; full `--loop_closing` = plan 03-04's `gba_mono`, `gba_stereo`
+  (same code). Per-run table: `03-05-memory.tsv` in that directory (script
+  `extract_mem.py`; the global BA marks `gba_marks.py`, the arithmetic
+  `analyze_split.py`, all next to it, outside the repository).
+- A mark is the whole process's heap or RSS at that moment (decimal MB), not a
+  component's own size. `max_rss_kb` is KiB: MB = `max_rss_kb` x 1.024 / 1000.
+- Wall times of three runs are not usable, the laptop was suspended during them
+  (journalctl `PM: suspend`): `mem_base_stereo` run 1 (14:32:53-14:36:30),
+  `mem_dry_mono` run 2 (15:07:20-15:16:10), `mem_dry_stereo` run 1
+  (15:25:29-15:46:54). Their memory figures stand (peak RSS is not changed by a
+  suspend). Unaffected wall times: base mono 532 / 534 s, base stereo run 2
+  1117 s, dry mono run 1 538 s, dry stereo run 2 1076 s, no-global-BA mono 593 /
+  595 s, no-global-BA stereo 1093 / 1085 s, full mono 671 / 621 s, full stereo
+  1203 / 1166 s (stereo run 1 overlapped a `check_all`, 03-04).
+
+*Table 1. Peak RSS per configuration* (`max_rss_kb` of run 1 / run 2; GB =
+kB / 1e6, the unit of the Phase 2 record; atlas Frames at the end in
+brackets; Phase 2 anchors in the last column).
+
+| Mode | no loop closing | `--loop_dry_run` | `--no_global_ba` | full | Phase 2 anchors (base / dry / full) |
+|---|---|---|---|---|---|
+| mono | 769780 / 777804 kB = 0.77 / 0.78 GB (1277 / 1297) | 1159932 / 1161472 = 1.16 / 1.16 (1186 / 1143) | 1289916 / 1289624 = 1.29 / 1.29 (1463 / 1487) | 2358892 / 2358744 = 2.36 / 2.36 (1454 / 1450) | 0.88-0.99 / 1.52-1.54 / 2.39-2.43 |
+| stereo | 1438536 / 1475140 = 1.44 / 1.48 (1719 / 1779) | 2126588 / 2080032 = 2.13 / 2.08 (1749 / 1710) | 1733036 / 1703036 = 1.73 / 1.70 (1585 / 1582) | 2871568 / 2920176 = 2.87 / 2.92 (1573 / 1576) | 1.46-1.49 / 2.08-2.10 / 2.93-2.97 |
+
+Full over baseline, means in MB: mono 792 to 2415 (3.05x), stereo 1492 to 2965
+(1.99x). The mono baseline is 12 % below the Phase 2 record (not
+investigated); the other anchors agree within 4 %.
+
+*What the peak is made of.* In every configuration the peak RSS is the live
+heap at the largest Mapper work copy plus that copy, because the process holds
+no allocator slack at that moment: no-global-BA stereo, before-copy heap 1576-1582
+MB + copy 178-182 MB = 1759 (peak 1744-1775); dry stereo 2001-2010 + 194-197 =
+2200 (peak 2130-2178); full stereo run 2 at its peak, heap 3022 MB, RSS 2948,
+peak 2958; full mono run 2, heap 2392, RSS 2383. In the full runs the peak is
+reached while a global BA run is in progress (its g2o problem alive) and the
+next loop's work copy is made (`gba_stereo` run 1: epoch 5 setup heap 2315 MB,
+then the copy at 2967 MB heap, peak 2940 MB).
+
+*Table 2. The extra memory over the baseline, by component* (MB, means of the
+two runs of each configuration; "share" is of full minus baseline: mono 1623,
+stereo 1474 MB).
+
+| Component | mono | stereo | How it is derived |
+|---|---|---|---|
+| (a) GlobalBA, total | 1095 (67 %) | 1206 (82 %) | full minus no-global-BA peak RSS (`gba_*` minus `mem_nogba_*`; the two have the same map size, Frames 1450-1454 against 1463-1487 mono, 1573-1576 against 1582-1585 stereo) |
+| (b) of which the g2o problem | 482 (30 %) | 545 (37 %) | 'memory setup' heap minus 'memory start' heap of the largest global BA runs: mono 497 / 467 (1391 Frames, 83k points), stereo 541 / 549 (1482-1491 Frames, 90-92k points); about 5.5-6 KB per point |
+| (a)-(b) the rest of the GlobalBA | 613 (38 %) | 661 (45 %) | subtraction: its replica, the iterations' working memory (Schur / Cholesky), the map's growth during the run, allocator slack; not separable by the marks |
+| (c) Phase 2 verification work copy | 125 (8 %) | 180 (12 %) | largest 'copied' heap minus 'before' heap of the Mapper's 'Loop work copy memory' marks: full mono 128.0 / 122.6, no-global-BA mono 128.7 / 125.7, dry mono 107.4 / 99.3; full stereo 176.1 / 179.0, no-global-BA 182.1 / 178.0, dry 196.5 / 193.9 |
+| (d) LoopCloser replica | 401 (25 %) | 87 raw, 467 from the dry runs | no-global-BA minus baseline minus (c). Stereo: the no-global-BA map has 8 % fewer Frames than the baseline (1584 against 1749), so the raw difference understates it; the dry-run map is the baseline's map (no correction): dry minus baseline minus (c) is 467. Mono: dry-based 293, Frame-normalised 302-358. About 270 KB per Frame per replica in both modes (401 / 1475, 467 / 1730) |
+| (e) duplicated BowVector + FeatureVector | 64 (4 %) | 69 (5 %) | computed, not measured: 2 extra replica copies (LoopCloser, GlobalBA) x about 22 KB per Frame per copy x Frames (1450 / 1575). Part of (a)-(b) and (d), not additional |
+
+Sums: mono (a) 1095 + (c) 125 + (d) 401 = 1621 (1623); stereo 1206 + 180 + 87 =
+1473 (1474), by construction of (d). If the GlobalBA's replica costs what the
+LoopCloser's does (both are an `AtlasReplica`, about 270 KB per Frame), the
+GlobalBA splits into the g2o problem 482 / 545, its replica about 390 / 425 and
+about 220 / 235 of iteration working memory and slack (an inference, not a
+mark).
+
+*Why the stereo dry-run peak (2.08-2.13 GB) is above the no-global-BA peak
+(1.70-1.73 GB).* Not a negative cost of correcting: the two runs hold different
+maps. Without global BA the loop corrections are applied; the map then keeps
+fewer Frames (1582-1585 at the end) and has about 1.0 MB of live heap per Frame
+at the last loop (before-copy heap 1576-1582 MB), the dry run applies no
+correction, so the map keeps drifting and carries more Frames (1710-1749) and
+more live heap per Frame (about 1.1 MB; before-copy heap 1901-2010 MB). At the
+same loop (Frame 1929-1955, the revisit of the start room) the live heap is
+1580 MB corrected against 1905 MB uncorrected, a 325 MB difference, about 140
+MB of it from the 130-160 extra Frames and the rest from the points and
+observations of the uncorrected revisit. The baseline (no correction either) has
+the dry run's Frame count (1719-1779), so dry minus baseline (662 MB = replica
+467 + copy 195) is the clean figure for the LoopCloser's cost in stereo. The
+dry runs also make 36-37 verification copies (the corrected runs 3-5), each
+dropped after its verdict.
+
+*What the marks cannot separate.* A mark is process-wide: replica growth over
+the run, a transient copy and allocator slack all add into one figure; the
+GlobalBA's own replica is not marked at all (it is the 'start' heap, shared with
+everything else); the corrected, drifted and baseline maps differ in size, so a
+difference of configurations carries the Frame-count difference (normalised
+values are given where it matters). Run to run, the same configuration varied
+by 1-3 % (stereo base 2.5 %).
+
+*Retained memory after a global BA run (RESEARCH Pitfall 9).* RSS stays above
+the heap after the g2o problem is freed: at the end of the largest runs RSS
+minus heap is 858 (mono) / 844 (stereo) MB against about 100-110 MB at the first
+start (vocabulary, libraries), so about 750 MB of freed memory stays resident in
+both modes (end marks, `gba_marks.py`: mono 762-858, stereo 830-844 for the
+largest maps). The next run reuses it (RSS barely moves from 'start' to 'setup'
+while the heap rises 450-550 MB), and at the peak RSS is not above the live heap,
+so returning it would lower the RSS between runs, not the peak.
+
+**Reductions worth a decision (D-08).** Each saving is for the full
+configuration on corridor1, from the per-copy sizes: 22 KB per Frame per copy
+for a BowVector plus FeatureVector (the plan's figure; structurally about 1340
+left features give up to 21 KB of BowVector entries (16 bytes each) and about 6
+KB of FeatureVector, so 22 KB may be low by up to 20 %), about 21 KB for the
+FrameDatabase's own BowVector; Frames 1450 (mono) / 1575 (stereo). Replicas
+holding both: Mapper (BoW and FeatureVector in its map state, no database),
+Tracker, LoopCloser, GlobalBA, MapFollower (the last four are `AtlasReplica`s
+with a FrameDatabase); the work copy copies the Mapper's map. All are computed
+estimates, no reduction was built or measured.
+
+| | Saving mono / stereo (MB) | What it changes | Risk |
+|---|---|---|---|
+| R1: FrameDatabase keeps no second BowVector per Frame (it refers to the replica's own keyframe BoW, within current rules) | about 122 / 132 (4 replicas x 21 KB x Frames); loop closing's own part (LoopCloser, GlobalBA) about 61 / 66; the same saving exists without loop closing (Tracker, MapFollower) | `FrameDatabase` and `MapReplica` internals; no event or public API change | Query must look the BoW up by Frame id (a map lookup per hit, in the place recogniser's hot path); the database must never outlive or disagree with the keyframes; its tests and `TrackerTest`/`LoopCloserTest` cover it |
+| R2: BoW and FeatureVector shared read-only between replicas through `MapTransaction`, as measurements already are | about 128 / 139 (5 copies to 1: 4 x 22 KB x Frames) plus the transient work copy's about 32 / 35 at the peak = about 160 / 174 | `NewFrame::bow` / `features` become `shared_ptr<const>` (an event ABI change inside the 0.11.0 bump, binding note for voyah_jni); `ReplicaKeyFrame` fields; every user of `keyframe.bow` | Read-only sharing only (each component still owns its replica, the rule holds); touching a shared object from a second thread is safe because it is immutable; wide mechanical edit, many tests |
+| R3: return freed allocator memory after a global BA run (`malloc_trim`) | about 750 / 745 of RSS between runs; about 0 at the peak (RSS is not above the live heap there) | one call in the GlobalBA thread after a run | glibc-specific (Android's allocator has its own purge call, unchecked); the next run pays page faults for the memory it takes back; does not change the peak that the budget bars |
+
+R1 and R2 are different objects (the database's copy and the replicas' copies):
+together about 282 / 306 MB, 12 % / 10 % of the full peak (2415 / 2965 MB).
+
+Other components of the extra memory above 10 %, not in R1-R3 and with no
+design here (listed with their size, to be planned in a follow-up or Phase 5):
+- The g2o problem of a full BA, 482 / 545 MB (30 % / 37 %), about 5.5-6 KB per
+  point, grows with the map; the largest single item.
+- The GlobalBA's replica, about 390 / 425 MB (inferred), and the LoopCloser's,
+  401 / 467 MB: a full `AtlasReplica` each, about 270 KB per Frame; only their
+  BoW and database parts (R1, R2) are addressed above.
+- The global BA's iteration working memory and allocator slack, about 220 / 235
+  MB (inferred).
+- The Phase 2 verification work copy, 125 / 180 MB (8 % / 12 %): reported as
+  part of the split only (D-09 stands).
+- The FrameDatabase's word index (an `unordered_map` of word to Frame list over
+  a 1M-word vocabulary): not measured, not in the split.
+
+*Proposed memory budget* (peak RSS with loop closing and global BA on
+corridor1, `max_rss_kb` / 1e6 as in table 1): without reductions the measured
+full peak 2.36 GB mono, 2.87-2.92 GB stereo plus about 10 % margin, **mono 2.6
+GB, stereo 3.2 GB**; with R1 and R2 done (estimated 0.28 / 0.31 GB less: 2.08 /
+2.61 GB), **mono 2.3 GB, stereo 2.9 GB**. The 30 s time budget (D-03) is not in
+these runs; it ends global BA runs earlier but not the g2o setup, which sets
+the peak, so the peak is not expected to move, to be confirmed in plan 03-14.
+The bar is measured on desktop corridor1 runs; device memory is Phase 5 (PLAT-01,
+MEM-01).
+
+**User decision, 2026-11-24: no memory budget in Phase 3; the measured peaks
+are a regression baseline (D-07, D-08).** The proposed budget above is not
+adopted. The binding memory limit is the device's, and device memory is
+Phase 5 (PLAT-01, MEM-01); a desktop bar set now would be a number nobody
+needs and that the Phase 5 work would replace. The corridor1 peaks of this
+section stay as the reference: full configuration (`--loop_closing`, global BA
+on, no time budget), `max_rss_kb` run 1 / run 2: **mono 2358892 / 2358744 kB
+(2.36 GB), stereo 2871568 / 2920176 kB (2.87 / 2.92 GB)**, labels `gba_mono`,
+`gba_stereo` (commit `d83e95c`). Plan 03-14's acceptance bar becomes "peak RSS
+no higher than this baseline plus about 10 % noise" (mono about 2.59 GB,
+stereo about 3.21 GB, taking the larger run of each mode), instead of a
+budget the user states. None of R1, R2, R3 is done in Phase 3: all three go to
+Phase 5 together with the real targets (the g2o problem and the two map
+replicas, about 1.3-1.4 GB); plan 03-06 recorded each as an open item in
+`docs/TODO.md` under "Phase 5 (Android memory)" with its saving above. `AtlasOptions::max_old_maps` (plan 03-07 default
+4) is no longer derived from a budget: plan 03-14 derived 1 from the measured
+memory per kept map (about 270 KB per Frame per replica, about 1 MB of live
+process heap per Frame in total, both from the split above) so that an atlas
+of corridor1 size stays at or below the baseline peak, never below 1; the user
+then kept 4 (2026-12-03), and the measured memory per kept map stays here as
+data (decisions log, 2026-12-03).
+
+**Acceptance, multi-map and global BA (Phase 3, 0.11.0).** The acceptance of
+plan 03-14 on full corridor1. It is **not a clean pass**: every bar holds
+except the stereo ATE, which is above its Phase 2 bar in 3 of the 5 runs of
+M4 and the no-loop-closing guard (and was accepted by the user on the grounds
+below, not because the bar was met). Setup:
+- corridor1 1024, the full sequence of 5990 frames; Release, ORB 1500,
+  `--vocabulary ORBvoc.bin`, `--rate=0`, debug logs, headless, one run at a
+  time with nothing else running, on AC power and without suspend, by
+  `tools/corridor1_runs.sh`; 2026-12-03, outputs under
+  `~/data/voyahslam-runs/phase3/<label>/run<N>` (command line and revision in
+  `cmd.txt`), reports by `tools/loop_report.py` with the Phase 2 stereo
+  baseline run 1 as the reference;
+- the labels cited here: `m4_{mono,stereo}` (3 runs each, `--loop_closing`,
+  the default 30 s budget), `m5_merge_{mono,stereo}` (2 runs each,
+  `--loop_closing --drop_frames 1500:1700`), `m5_atlas_{mono,stereo}` and
+  `m5_atlas2_{mono,stereo}` (2 runs each, no loop closing, `--keep_lost_maps
+  --drop_frames 1500:1700 --drop_frames 5500:5539`, the second blackout in the
+  start-room return), `base3_{mono,stereo}` (2 runs each, the default
+  configuration, no loop closing); 18 runs in all plus the 4 reruns `m5_atlas2_*` (below);
+- code revisions: `m5_merge_*` and `m5_atlas_*` ran at `db11d6b` (defaults
+  `max_candidates` 10, `max_old_maps` 4); `m5_atlas2_*`, `m4_*` and `base3_*`
+  at `58b16b1` (`max_candidates` 16, `max_old_maps` 1, the plan 03-14 values
+  before the user's decision); the final defaults are 16 and 4 (decisions log,
+  2026-12-03). Neither cap bound in any run: no `old-map cap` eviction in any
+  `app.log`, and the largest candidate count before the cap was 8, so the
+  caps do not change these results. `m5_atlas2_*` is a rerun of `m5_atlas_*`
+  with the plan 03-14 code, started after the cap defaults changed;
+- nothing was tuned on these runs, no default was changed to make a run pass,
+  and **no run was added or dropped after the first result**; the
+  `summary.tsv` of the two merge labels was written before the merges-column
+  fix of `58b16b1` and reads 3 merges per run for the one merge each run made
+  (the Tracker's two extra log lines were counted; each log holds exactly one
+  `[Mapper] Map 2 merged into map 1` line), so the tables below give the
+  Mapper's count of 1.
+
+**What the user sees, first.**
+- **The stereo global BA no longer takes up to 85 s.** The longest global BA
+  in the 6 loop-closing runs of M4 took 30.5-32.2 s in mono and 32.7-35.3 s in
+  stereo (the 30 s default budget, a g2o setup of about 0.4 s and the iteration
+  that was running), against up to 85 s in stereo and 28 s in mono before
+  (2026-10-10 smoke); none is above the bound of 39 s (budget, setup and one
+  iteration, plan 03-04). Every global BA that finished was merged into the
+  map; no `BA failed` appeared.
+- **`Slam::Stop()` returned within 1.1-172.5 ms in 9 of the 10 loop-closing
+  runs and took 2.9 s in the tenth** (`m4_mono` run 1, the only run with an
+  interrupted global BA), against 6-8 s before.
+- **Memory with loop closing is as before, not lower.** Peak RSS 2.18-2.29 GB
+  mono and 2.84-2.99 GB stereo, no higher than the 2026-11-24 baseline plus
+  10 % (2.59 / 3.21 GB; baseline 2.36 / 2.87-2.92 GB), but still 2.3-2.4x (mono)
+  and 1.9-2.0x (stereo) of the same sequence without loop closing (`base3_*`:
+  0.94-0.97 GB and 1.47-1.48 GB). By the user's decision of 2026-11-24 there
+  is no memory budget in Phase 3 and the reductions R1-R3 go to Phase 5; this
+  acceptance does not change the symptom, it shows that the Phase 3 changes
+  did not make it worse.
+- **A lost Tracker rejoining an old map was not demonstrated on corridor1.**
+  In the 8 `m5_atlas*` runs the Tracker never reactivated an old map (the
+  `reactivations` column is 0 in all). That is the designed behaviour, not a
+  defect: the second blackout lies in the start-room return, where the
+  active map 2 already holds the start-room entry, so the Tracker relocalized
+  into map 2 (5 of the 8 runs, 53-67 inliers), and with loop closing map 2 is
+  merged into map 1 anyway (`m5_merge_*`). In the other 3 runs (the first
+  batch: mono run 2, stereo runs 1 and 2) the second blackout was not
+  recovered at all (101 attempts, candidates in 62 of them, none verified,
+  at most 9 inliers) and a map 3 of 41-65 Frames was started; that is the
+  short-blackout failure already in `docs/TODO.md` ("Relocalization after a
+  short blackout fails about half the time on corridor1"), not a failure of
+  the atlas. The rejoin itself is shown by the synthetic scenes only
+  (`SlamTest.{Mono,Stereo}RelocalizesIntoInactiveMap`, plan 03-11); a
+  real-data demonstration would need a blackout that covers the whole room
+  entry, and is not made until real use needs it (TODO).
+- **Stereo ATE missed its bar of 0.1336 m in 3 of the 5 runs of M4 and
+  `base3_stereo`**, 0.1559 and 0.1487 m (M4 runs 1 and 3) and 0.1581 m (base3
+  run 2); the other two (0.0959 and 0.1092 m) and both stereo merge runs
+  (0.1160, 0.1171 m) are inside it, so 3 of 7 stereo runs are above. **This is
+  not claimed as met.** The user's decision (2026-12-03) is to take it as the
+  run-to-run spread of stereo and to measure no further: stereo without loop
+  closing has ranged 0.076-0.188 m over the 7 runs on record (Phase 2
+  baseline 0.1076, 0.0763, 0.1336; `mem_base_stereo` 0.1334, 0.1876;
+  `base3_stereo` 0.1092, 0.1581), and the bar is the worst of the first three.
+  Mono is inside its bar everywhere (0.0999-0.1150 m with loop closing against
+  0.5845 m; `base3_mono` 0.5079 and 0.4371 m without it).
+  *Open observation, not a finding:* the two M4 stereo runs above the bar are
+  the two where global BAs were cut by the budget after only 1 to 3
+  iterations (run 1: 1 iteration at epoch 5; run 3: 2 and 3 iterations at
+  epochs 5 and 7); the run inside the bar (run 2) had a full 10 iterations at
+  epoch 5 and 8 at epoch 7. The pattern is
+  not clean: `m5_merge_stereo` run 2 was cut after 2 and 1 iterations and
+  ended at 0.1171 m, and `base3_stereo` run 2 (no global BA) is above the bar
+  too. The iteration time varies 3-5x at about 1480 Frames (0.5-14.5 s, the
+  same map size) and thermal-throttle messages were present in all runs
+  (42-58 per run), so they do not separate good from bad runs. Recorded in
+  `docs/TODO.md` ("Stereo accuracy").
+
+**Decision record (user, 2026-12-03).** "Since we do not have real world data,
+I would like to stop here and adapt our library to the real world problems and
+come to these problems later iff they arise. E.g., maybe the memory budget is
+not needed at all." and "1. close Phase 3, max_old_maps 4." Consequences:
+Phase 3 is closed with the stereo ATE bar missed and recorded as such; no
+stereo re-measurement and no bar change; `max_old_maps` stays 4; open
+questions are parked in `docs/TODO.md` until real use shows a problem.
+
+M4 (`--loop_closing`, default budget; "Loops" = corrected loops, classes by
+`tools/loop_report.py`: none is class false, the stereo ones with ref 1.10-1.85
+m are class between; "GBA" = runs / budget reached / interrupted).
+
+| Run | Maps | Loops | GBA | Longest GBA | Stop wait | Peak RSS | ATE against the bar |
+|---|---|---|---|---|---|---|---|
+| m4_mono 1 | 1 | 3 | 2 / 1 / 1 | 30 510 ms | 2 914 ms | 2 285 376 kB | Sim3 0.1054 m, bar 0.5845 |
+| m4_mono 2 | 1 | 2 | 2 / 2 / 0 | 32 206 ms | 1.2 ms | 2 213 532 kB | Sim3 0.1120 m, bar 0.5845 |
+| m4_mono 3 | 1 | 2 | 2 / 2 / 0 | 30 708 ms | 1.1 ms | 2 182 176 kB | Sim3 0.1150 m, bar 0.5845 |
+| m4_stereo 1 | 1 | 3 | 3 / 2 / 0 | 32 717 ms | 1.2 ms | 2 837 844 kB | SE3 **0.1559 m, above** 0.1336 |
+| m4_stereo 2 | 1 | 4 | 4 / 1 / 0 | 33 067 ms | 172.5 ms | 2 934 848 kB | SE3 0.0959 m, bar 0.1336 |
+| m4_stereo 3 | 1 | 4 | 4 / 2 / 0 | 35 304 ms | 1.2 ms | 2 987 660 kB | SE3 **0.1487 m, above** 0.1336 |
+
+The GBA column is `gba_runs / gba_budget / gba_interrupted` of `summary.tsv`;
+wall times 545-551 s mono and 1139-1172 s stereo. Peak RSS bars: mono at most 2.59 GB, stereo at most
+3.21 GB; all six hold.
+
+M5 merge (`--loop_closing --drop_frames 1500:1700`): in every run map 1 was
+lost and kept, map 2 started at the end of the blackout and was merged into
+map 1 once (class true, weld share 0.001-0.002), and no false merge or false
+loop was applied.
+
+| Run | Maps | Merges | Merge (query→match image, ref) and class | ATE against the bar |
+|---|---|---|---|---|
+| m5_merge_mono 1 | 1 | 1 | 1780→1426 (0.88 m), true | Sim3 0.1100 m, bar 0.5845 |
+| m5_merge_mono 2 | 1 | 1 | 1780→1423 (0.92 m), true | Sim3 0.0999 m, bar 0.5845 |
+| m5_merge_stereo 1 | 1 | 1 | 1784→1426 (0.67 m), true | SE3 0.1160 m, bar 0.1336 |
+| m5_merge_stereo 2 | 1 | 1 | 1784→1418 (0.83 m), true | SE3 0.1171 m, bar 0.1336 |
+
+M5 atlas (no loop closing, `--keep_lost_maps`, blackouts 1500:1700 and
+5500:5539). "Reactivations" is the Mapper's count of old maps made active
+again. The ATE is over the poses of the map active at the end that the
+reference matches ("matched"), not over the full sequence, so it is **not
+comparable to the bars**.
+
+| Run | Maps | Reactivations | Start-room outcome (second blackout) | ATE (matched poses) |
+|---|---|---|---|---|
+| m5_atlas_mono 1 | 2 | 0 | relocalized into map 2 (Frame 1748, 67 inliers) | 0.0336 m (417) |
+| m5_atlas_mono 2 | 3 | 0 | not recovered, map 2 set aside (1123 Frames), map 3 started | 0.0023 m (13) |
+| m5_atlas_stereo 1 | 3 | 0 | not recovered, map 2 set aside (1322 Frames), map 3 started | 0.0041 m (13) |
+| m5_atlas_stereo 2 | 3 | 0 | not recovered, map 2 set aside (1314 Frames), map 3 started | 0.0047 m (13) |
+| m5_atlas2_mono 1 | 2 | 0 | relocalized into map 2 (Frame 1716, 53 inliers) | 0.0332 m (427) |
+| m5_atlas2_mono 2 | 2 | 0 | relocalized into map 2 (Frame 1744, 58 inliers) | 0.0329 m (428) |
+| m5_atlas2_stereo 1 | 2 | 0 | relocalized into map 2 (Frame 2158, 64 inliers) | 0.0452 m (421) |
+| m5_atlas2_stereo 2 | 2 | 0 | relocalized into map 2 (Frame 2086, 62 inliers) | 0.0724 m (421) |
+
+In all 8 runs the first blackout went the same way: no candidate in 101
+attempts, map 1 set aside with 339-366 Frames and kept, map 2 started. The `m5_atlas_*` and `m5_atlas2_*` rows differ only
+in the revision and in run-to-run variation; no cause for the 3 unrecovered
+runs was looked for (no extra measurement, per the decision above).
+
+base3 (the default configuration: no loop closing, no `--keep_lost_maps`; the
+regression guard of the cap, the scale gate and the solver decision):
+
+| Run | ATE against the bar | Peak RSS |
+|---|---|---|
+| base3_mono 1 | Sim3 0.5079 m, bar 0.5845 | 966 836 kB |
+| base3_mono 2 | Sim3 0.4371 m, bar 0.5845 | 938 504 kB |
+| base3_stereo 1 | SE3 0.1092 m, bar 0.1336 | 1 466 668 kB |
+| base3_stereo 2 | SE3 **0.1581 m, above** 0.1336 | 1 480 316 kB |
+
+**Conclusions.**
+1. Global BA is bounded (longest 35.3 s, bound 39 s) and `Stop()` no longer
+   waits for it (at most 2.9 s, 1.2 ms in most runs); every finished global BA
+   was merged and every loop-closing run ends with one map.
+2. The merge smoke is unchanged: one true merge per run in 4 of 4, no false
+   merge, ATE inside the bars.
+3. Memory is not reduced; it did not grow past the baseline plus 10 %.
+4. The rejoin of an old map is built, unit- and Slam-tested, and not
+   demonstrated on real data; corridor1 never needed it.
+5. Stereo accuracy is **not shown to be within the Phase 2 bars**: 3 of 7
+   stereo runs are above. It is accepted as stereo run-to-run spread by the
+   user's decision, with the open observation about budget cuts above; GBA-01
+   and ATLAS-01 are closed on that basis and on the user's decision to stop
+   measuring, not on a clean pass of every bar.
+6. Loop closing stays off by default (DEC-2026-10-10-1); every loop-closing
+   run here set `--loop_closing`.
 
 ## 7. Coding Conventions
 
@@ -4052,7 +5064,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-10-11 | (Map merging Task 4, fix round 2) **`DetectNBestCandidates` group scoring counts only filtered hits**: a hit's group score adds its top-10 covisible Frames' scores only for Frames that passed the int(0.8 · max) common-words filter. ORB-SLAM3 adds every word-sharing KeyFrame's `mPlaceRecognitionScore` (set only for filtered ones, so possibly stale from an earlier query). Also: `LoopDetected::matched_points` drops a self-pair (equal ids) only for a loop; a merge's pairs span two maps whose point ids restart per map, so equal ids are two points (`KeepsPairsWithCollidingIds`). | The filtered form is ORB-SLAM2's and what the old `RelocalizationCandidates` path did; it avoids the stale-score dependence. The id filter dropped every true merge pair whose ids collided, which Task 5 fuses from. |
 | 2026-10-11 | (Map merging Task 6, spec section 4) **The Tracker follows a merge instead of adopting N.** A transaction whose `absorbed_map` is the Tracker's active map and whose `active_map` is the target keeps the Tracker's state, velocity and reference Frame, shifts `last_frame_` through the loop-correction anchors (reference Frame, else the Frames observing its matches; taken in M before the transaction, looked up in N after) and translates its matches with `AtlasReplica::TranslatePoint`. Any other change of the active map still resets (`AdoptMap`). | A merge moves the Tracker's own Frames, so the 4b epoch path applies unchanged; a reset would lose tracking at every merge (spec: no tracking loss across a merge). |
 | 2026-10-11 | (Map merging Task 6, fix round 1; controller ruling) **A Lost Tracker re-announces its loss after a merge.** When a merge of its map lands while the Tracker is Lost, it publishes a final `TrackingLost(N)` (timestamp of its last final loss); the Mapper needs no change. Tests: `TrackerMergeTest.LostTrackerReannouncesLossAfterMerge`, `MapperMergeTest.ReannouncedLossAfterMergeDeactivatesTarget`; a merge while Tracking or RecentlyLost publishes no loss. | Without it the race (the merge applied before the stale `TrackingLost(M)`) leaves the Mapper Mapping in N and the Tracker Lost forwarding `InitializationMeasurement`s the Mapper ignores, with nothing to end it. The Tracker-side fix is always correct: it only sees such a merge when the Mapper read its loss after the merge. |
-| 2026-10-10 | (Map merging, roadmap step 5; user decisions in the design conversation, spec `2026-10-10-map-merging-design.md`) **Scope A, ORB-SLAM3 parity**: keep lost maps of at least 10 Frames inactive, detect revisits of inactive maps in the LoopCloser and merge the active map into the inactive one (`MergeLocal`, visual path); relocalization stays active-map-only (into inactive maps: TODO). **Every replica mirrors the whole Atlas**, with each Frame's measurement created once and shared read-only. **The target map survives**: the inactive map keeps its id and world and absorbs the active map, whose points take new ids appended to the target's (the id rule) and which is retired; the active map is named explicitly (`active_map`), never "the newest id". Merging is part of loop closing (opt-in). | ORB-SLAM3's Atlas behaviour with the project's rules (one writer, lock-free replicas, ids never reused); sharing measurements keeps every replica holding every map affordable. |
+| 2026-10-10 | (Map merging, roadmap step 5; user decisions in the design conversation, spec `2026-10-10-map-merging-design.md`) **Scope A, ORB-SLAM3 parity**: keep lost maps of at least 10 Frames inactive, detect revisits of inactive maps in the LoopCloser and merge the active map into the inactive one (`MergeLocal`, visual path); relocalization stays active-map-only (into inactive maps: TODO; Phase 3, ATLAS-01, changes this: see the 2026-11-24 rows "Lost maps can be kept without loop closing (D-13)" and "One cap on old maps"). **Every replica mirrors the whole Atlas**, with each Frame's measurement created once and shared read-only. **The target map survives**: the inactive map keeps its id and world and absorbs the active map, whose points take new ids appended to the target's (the id rule) and which is retired; the active map is named explicitly (`active_map`), never "the newest id". Merging is part of loop closing (opt-in). | ORB-SLAM3's Atlas behaviour with the project's rules (one writer, lock-free replicas, ids never reused); sharing measurements keeps every replica holding every map affordable. |
 | 2026-10-10 | (Map merging, controller rulings not recorded above) Task 5 produces `AtlasReplica::TranslatePoint(absorbed, old)` (the id rule's owner) and Task 6 consumes it. Task 1: a pooled event releases its measurement when its slot is reused (`Reset()` on `Create`), not on recycle: no pool change, the delay is bounded by the pool size; `Mapper::KeyFrame(FrameId) const` is a Mapper-thread accessor added for the shared-measurement test. Task 2: `AtlasReplica::active_or_empty()` serves holders that work on the active map only. Task 3: the review's cheap minors were taken at once (a bounded hook in the inactive-map GlobalBA test, both orders of the deactivation test). | Small, local choices; recorded so the decisions log holds every ruling of the plan. |
 | 2026-10-11 | (Map merging Task 5; controller ruling) **"A correction or merge is running" is read as queue order.** The Mapper handles one event at a time, so a merge or loop queued behind a merge is rejected because it names the removed map; a merge queued behind a *loop correction* of M is accepted: its `S_query_match` is camera to camera, so the corrected query pose S·T_match does not depend on M's world. Rejecting it would need an epoch on `LoopDetected` (TODO). | No running state exists to test; the accepted case is geometrically sound. |
 | 2026-10-11 | (Map merging Task 7) **Integration and harness.** `SlamTest.{Mono,Stereo}MergesMaps` run MonoClosesLoop's loop extended to 600° (401 frames) with a blackout over frames 140–165 and `recently_lost_seconds` 1 s (the default 5 s is 150° of this 20 s run: map 2 would not reach the LoopCloser's 12 Frames before leaving map 1's area); baseline: the same run without the blackout. The whole-run error is the RMS of every final-map Frame's centre against truth under one Umeyama alignment (similarity for mono, rigid for stereo): tracked poses before a merge are in another map's world, the final map's Frames are in one. The lock-step harness now waits for the Tracker to have processed each frame (`Tracker::num_processed()`) and for the Mapper to have handled every `InitializationMeasurement` (`Mapper::num_initialization_measurements()`): without it, a Lost Tracker forwarded the whole blackout tail and the Mapper's new mono map started far behind the camera (lost at once, maps 2..6). `Mapper::other_map_skipped()` counts `FrameTracked` of a map that is not active (in flight across a merge or a loss) so the gate accounts for them. Tracker: a merge of the active map that leaves no map active falls back to `AdoptMap(target)` (a reset) instead of keeping M's ids in the last frame (the Mapper never sends that shape). The apps print the Atlas (live maps, active, merges); the merge log names both Frames' timestamps and the weld time; `tools/ate.py --map ID` evaluates one map. | The spec's integration bars on a scene where both maps reach the Atlas thresholds at their default values; counters rather than sleeps keep the harness deterministic. |
@@ -4123,6 +5135,39 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-11-06 | **Phase 2 acceptance on corridor1 (plan 02-12): defaults unchanged, loop closing stays off.** 10 runs at the plan 02-10 defaults (3 mono + 3 stereo `--loop_closing`; 2 + 2 with `--drop_frames 1500:1700`): no documented look-alike corrected, every run one map, every applied merge class true, mono ATE 0.057–0.127 m (bar 0.5845), stereo 0.108–0.116 m (bar 0.1336); the start-room return is corrected in mono wherever it is detected (4 of 5 runs) and never detected in stereo (RANSAC, place recogniser; not a gate). | The acceptance is the outcome of LOOP-01 on real data; the numbers go to the user, who decides about switching loop closing on (DEC-2026-10-10-1). No default was tuned on these runs; the thin mono margins held (share 2.1x, `\|log s\|` 4.5x, rotation 4.6x above the largest true value). |
 | 2026-11-06 | **User decisions after the Phase 2 acceptance.** (1) The merge integration ratio bar stays 1.5x; the 1.25x target of D-16 is dropped (not fitted to five seeds). (2) `check_all` keeps all five merge seeds and takes about 140 s (CLAUDE.md updated). (3) LOOP-01, LOOP-03, LOOP-04 and MERGE-01 are complete under the reading "the start-room return is corrected wherever it is detected"; the stereo return is not detected (place recogniser, TODO). (4) Loop closing stays off by default (DEC-2026-10-10-1 unchanged). | (1) a bar fitted to the seeds would hide the one-seam drift rather than fix it; (2) the per-seed coverage is the point of D-16 and 140 s is acceptable at the end of a task; (3) every acceptance criterion holds where the gates can act, and detection is outside Phase 2; (4) peak RSS roughly doubles (matters on Android) and stereo cannot close the start-room return yet. |
 | 2026-11-06 | **Package version 0.10.0** (`conanfile.py`, `project()`; SOVERSION 0.10). The minor reserved by user decision (D-19, see 0.9.2); closes Phase 2 (look-alike rejection of loop closing and merging, LOOP-01, LOOP-03, LOOP-04, MERGE-01). API additions for consumers (the voyah_jni binding): `EventType::LoopRejected` and `EventType::LoopCandidates`, both inserted **before `TrackingLost`, so `TrackingLost`'s numeric value changes** (5 to 7 counting from `MapTransaction` = 0; compare against the enumerator, never a stored number); `events::LoopRejected` (plain data), `LoopKind { Loop, Merge }`, `LoopRejectionReason`, `events::LoopCandidates`, `LoopCandidateRecord`, `LoopCandidateSite`, `LoopGate`; `LoopCloserOptions::monocular_drift` / `binocular_drift` (`DriftBounds`, defaults: translation 0.05 of the path, rotation 5 degrees, `|log scale|` 0.5 mono / 0.05 stereo), `publish_candidates` (false), `max_rejected_regions` (256); `LoopCorrectionOptions::max_outlier_share` (0.13, loops and merges), `min_verification_observations` (2000), `dry_run` (false), `max_recent_rejections` (64); `Mapper::num_corrections_rejected()`; `loop_closing::QueryStats` gains `rejections_received` and `suppressed_candidates`; the drift types and functions of `common_region.h` (`DriftBounds`, `PathMeasure`, `DriftResidual`, `DriftRejection`, `MeasurePath`, `MeasureDrift`, `ExceedsDrift`). Behaviour changes: with loop closing on, a loop correction or a merge can now be **rejected**: the LoopCloser drops candidates whose Sim3 disagrees with the odometry path (drift gate), and the Mapper verifies every correction on a copy of the map before it publishes the `MapTransaction` (outlier share above 0.13, or too few or unevaluable observations, drops it and announces `LoopRejected`); rejected places are remembered and suppressed. `BundleAdjust` returns failure instead of aborting when no active edge touches a free pose. Unchanged: loop closing is still **off by default** (`LoopCloserOptions::enabled = false`, DEC-2026-10-10-1); no other default changed; the voyah_jni marshaller's `default: break;` ignores the two new event types until it chooses to marshal them. Known limit, stated plainly: the stereo start-room return is never detected (place recogniser, RANSAC; TODO), so loop closing cannot correct it in stereo; mono detects and corrects it in 4 of 5 acceptance runs. | A new event type, an enumerator inserted before `TrackingLost` and new option fields change the ABI (a binary built against 0.9 reads a shifted `TrackingLost`), so the reserved minor is used and the SOVERSION moves to 0.10: a 0.9 binding cannot load the 0.10 library by soname (T-02-28). The release is built and verified on branch `feat/phase2-loop-rejection`; merged to master as 1fbe99c on the user's "merge and push" (2026-11-06). |
+| 2026-11-17 | **Global BA is bounded by a time budget (D-01).** `GlobalBaOptions::time_budget_s`, default +infinity until the user picks the value from measured corridor1 data (D-03). | The corridor1 stereo global BA takes up to 85 s and mono runs interrupted after 20-40 s lose all their work. Alternative not chosen: an iteration cap by map size (it does not bound wall time, which is what the Mapper's merge latency depends on). |
+| 2026-11-17 | **A budget-reached run keeps its partial result (D-02).** It publishes the estimates of its last finished iteration as a normal `GlobalBAFinished` (merged unchanged), counted by `num_runs_budget_reached()`; a stopped or superseded run still publishes nothing, whether or not its budget was also reached. | Every LM iteration is a valid, lower-cost estimate; discarding it loses the work for nothing. The precedence stop > superseded > budget keeps an out-of-date map from reaching the Mapper. |
+| 2026-11-17 | **At least one iteration completes under the budget (D-05).** The budget is evaluated after a finished iteration, never before the first. | A result needs one step to improve on the input; a zero-iteration "result" would republish the input as an optimization. |
+| 2026-11-17 | **The budget clock starts at the start of `Run()` (D-19).** Problem and graph construction count against it (user decision 2026-11-07). | A wall-clock promise to the user is one that includes everything the run does, not only the LM iterations. |
+| 2026-11-17 | **The stop request and the budget cut an LM iteration (D-04, D-06).** `BundleAdjustmentOptions::abort_poll_edges` polls them every N edge evaluations and before each linear solve; a trigger raises g2o's force-stop flag on the optimizer's thread and the linear-solver decorator fails the trial, so g2o stops through its own check; the result is the snapshot of the last finished iteration. | `Slam::Stop()` waited 6-8 s for the running iteration and a budget overshot by a whole one. Alternatives not chosen: patching g2o (vendored pristine, no local edits); a `bool*` shared with another thread as g2o's force-stop flag (a data race); throwing out of an edge (an exception through g2o frames). |
+| 2026-11-17 | **The local BA keeps iteration-granular stops.** `abort_poll_edges` defaults to 0 and only `RunGlobalBa` sets it. | The Mapper's local BA iterations are milliseconds; the polls and the snapshot copy would cost more than the wait they save. |
+| 2026-11-18 | **Default global BA time budget: 30 s (D-03).** [USER DECISION] 2026-11-18 ("Pick 30"). `GlobalBaOptions::time_budget_s` defaults to 30 s since plan 03-06, pinned by `GlobalBaOptionsTest.SpecDefaults` (+infinity stays valid; apps override with `--gba_time_budget=S`). Chosen from the measured corridor1 table ("Global BA time-budget measurement (Phase 3, M1/M2)", "Candidate budgets") over 20 s and 45 s. | 30 s bounds the largest stereo run at <= 39 s (78.5 s before), rescues 2 of 3 cut mono runs and keeps the published chi2 within about 0.7 % of a full run. 20 s was rejected for +23.7 % chi2 on a heavy first iteration, 45 s rescues no mono run. Measured on corridor1, two runs per mode; plan 03-14 checks ATE against the Phase 2 bars. |
+| 2026-11-24 | **Memory reductions decided (D-08).** [USER DECISION] 2026-11-24: no memory budget in Phase 3 (D-07); the measured corridor1 peaks are a regression baseline; none of R1, R2, R3 is implemented in Phase 3, all three are deferred to Phase 5 (open items in `docs/TODO.md` under "Phase 5 (Android memory)"). Baseline (full configuration, `max_rss_kb`): mono 2.36 GB, stereo 2.87-2.92 GB (plan 03-05 split). Plan 03-14's bar is peak RSS no higher than the baseline plus about 10 %; `AtlasOptions::max_old_maps` is derived from the measured memory per kept map so that a corridor1-size atlas stays at or below the baseline peak, never below 1. (Superseded 2026-12-03: the default stays 4, see the 2026-12-03 row.) | The binding limit is device memory, which is Phase 5; a desktop budget now would be replaced then. The user: "I don't think we need budgeting the memory now. Don't you think?" then "go. No budget". R1 (FrameDatabase's second BowVector), R2 (read-only sharing through `MapTransaction`) and R3 (`malloc_trim`) are decided together with the real targets (the g2o problem, two map replicas, about 1.3-1.4 GB). |
+| 2026-11-24 | **Lost maps can be kept without loop closing (D-13).** `AtlasOptions::keep_lost_maps` (appended after `merge_window`, default false): a lost map of at least `min_frames_to_keep` Frames stays inactive also without a LoopCloser, so a lost Tracker can relocalize into it (ATLAS-01); `Slam`'s `MapperOptionsFor` forces `min_frames_to_keep = SIZE_MAX` only when there is no loop closer and the option is off. Off (default): behaviour and memory are those of 0.10.0 (`SlamTest.LostMapsDiscardedWithoutLoopClosing` unchanged); on: `SlamTest.LostMapsKeptWithKeepLostMapsOption`. The keep-or-discard step of `OnTrackingLost` is now the private `Mapper::SetAsideActive()`. | Relocalization into old maps needs them to exist; without loop closing they were discarded (2026-10-11 row). Opt-in, because every kept map stays in every replica. |
+| 2026-11-24 | **One cap on old maps; the base map is protected and passes its protection to a merge target (D-14).** `AtlasOptions::max_old_maps` (default 4; plan 03-14 measured 1 and the user kept 4, see the 2026-12-03 row; 0 throws `std::invalid_argument`): above it, in both modes, the inactive map with the fewest Frames other than the base map is discarded in the loss's own transaction (ties: the lowest `MapId`); exactly the cap evicts nothing. The base map (`Mapper::base_map_`) is the session's first map; a merge that absorbs it makes the merge target the base map, one that targets it leaves it. `MapperAtlasTest` cap, base map, boundary and tie cases, `MapperAtlasMergeTest.MergeIntoBaseMapKeepsIt`. | Unbounded old maps grow every replica without limit (T-03-16); the place the user returns to must outlast newer, smaller maps; the eviction travels in `removed_maps`, which `AtlasReplica::Apply` already honours, so replicas stay equal. The case "the base map itself absorbed" needs a reactivated base map and is tested in plan 03-08. |
+| 2026-11-24 | **The map just set aside can be evicted; a discarded base map leaves no map protected (D-18).** [USER DECISION] 2026-11-07. The map just set aside is an eviction candidate like any other non-base map; when the 10-Frame rule discards the base map, no map is protected for the rest of the session (`base_map_` stays empty: the second map never becomes the base). `MapperAtlasTest.JustSetAsideMapIsEvictionCandidate`, `.BaseMapDiscardedLeavesNoProtection`. | A uniform rule is simpler to state and to test than a special case for the newest map, and a base map that no longer exists has nothing to protect. |
+| 2026-12-02 | **A lost Tracker that relocalized in an old map asks the Mapper with a new event (D-17).** [USER DECISION] 2026-11-07. `events::RelocalizedInMap` (`relocalized_in_map.h`; `map_id` the map the Tracker was lost in, `target_map`, `frame`, `timestamp`, `num_inliers`) is published by the Tracker; `EventType::RelocalizedInMap` sits before `TrackingLost`, which stays last. Every exhaustive switch names it (`MapReplica::Apply`, `SceneState::Apply` as no-ops; the Mapper as a real case). **ABI change:** `TrackingLost`'s numeric value shifts, released as 0.11.0 with a SOVERSION bump and a voyah_jni note (plan 03-15). Alternative rejected: reuse `FrameTracked`, which overloads a heavy event (a full measurement) for a request that carries five numbers. `EventSystemTest.RelocalizedInMapTypeTag`, `SceneStateTest.CountsRelocalizedInMap`. | The Mapper is the only map writer (DEC-2026-10-10-6), so the Tracker can only ask. A dedicated plain-data event keeps the heavy `FrameTracked` unchanged and crosses a process boundary like the other events; the staleness convention of `TrackingLost` (`map_id`) lets the Mapper drop a request the world has moved past (T-03-19). |
+| 2026-12-02 | **On a match in an old map that map becomes active; the lost one is set aside by today's rule (D-12).** The Mapper's side (plan 03-08): `OnRelocalizedInMap` honours only `map_id` == the active map and a live inactive target, sets the active map aside through `SetAsideActive()` (kept with at least `min_frames_to_keep` Frames, else discarded; the old-map cap applies, the target is never evicted), activates the target and publishes one ordinary `MapTransaction` (`active_map` = the target, `removed_maps` = the maps dropped). Reversibility: costly (the event ABI; the Tracker side of plan 03-10 follows it). `MapperReactivationTest.*`. | One transaction with an existing field means every replica, the viewer and the JNI binding follow with no new rule; reusing the set-aside rule keeps a lost map's fate the same however it was left. |
+| 2026-12-02 | **Slots of a reactivated map are padded.** `AddKeyFrame` resizes the active map's slot vector with empty slots up to the new Frame's id (RESEARCH Pitfall 4); the assert stays for a lower id. `MapperReactivationTest.NewFrameInReactivatedMapGetsItsSlot`. | Frame ids are global and never reused, so the first Frame of a reactivated map has an id above the ids other maps took in between; without padding the slot assert fires, or in a Release build the Frame is stored at the wrong slot (T-03-20). Empty slots already mean "culled or not brought by a merge", so no reader changes. |
+| 2026-12-02 | **Relocalization searches every given map together; only the top max_candidates groups are verified (D-11).** `Relocalize(const std::vector<RelocalizationMap<FE>>&, ...)` queries each map's Frame database with the same `BowVector` (each with its own 0.8 × best threshold), groups per map, cuts against the best group score over all maps, ranks all groups by score and verifies the first `RelocalizationOptions::max_candidates` (default 10 when decided, 16 since plan 03-14, see the 2026-12-03 row; 0 throws `std::invalid_argument` in the Tracker constructor); equal scores keep the list's order, so the caller decides the tie; BoW scores compare across databases because each is a sum of `bow::Score` of the same query against Frames' own `BowVector`s. `RelocalizationResult` gains `map_id` and `num_candidates_before_cap`; the single-replica form delegates with one map. | A lost Tracker can relocalize into an old map, and the cost per attempt stays bounded however many maps there are. The Tracker passes old maps in plan 03-10. |
+| 2026-12-02 | **`SearchFromFrame` has ORB-SLAM3's scale-distance gate (D-15).** A projected point whose distance from the camera centre is outside [(1 − `scale_slack`) · min, (1 + `scale_slack`) · max] (max = reference distance · 1.2^reference level, min = max / 1.2^`max_level`, inclusive) is skipped, as in `FuseMatches` and `SearchBySim3Projection`; ORB-SLAM3's `SearchByProjection(Frame&, KeyFrame*)` has it (`MinDistanceInvariance` / `MaxDistanceInvariance`, 0.8 / 1.2). | Implausible projections no longer feed the relocalization verification; closes the TODO item and the "Deviations from ORB-SLAM3" entry. |
+| 2026-12-02 | **Old maps are searched during the recently-lost window, never after a new map started (D-10).** While `RecentlyLost` the Tracker relocalizes over its active map and every inactive map of its `AtlasReplica` with more than `min_map_frames_to_relocalize` Frames, in one list `Relocalize` (active map first, then the others by ascending `MapId`); once `Lost` (final) no old map is searched and a new map starts as today. A map with exactly `min_map_frames_to_relocalize` Frames is not searchable, one with one more is. ORB-SLAM3 relocalizes in the current map only. `TrackerAtlasTest.RelocalizesIntoInactiveMap`, `.MapAtExactlyMinFramesNotSearchable`. | A lost Tracker can rejoin an older map, the user's symptom (ATLAS-01); stopping at the end of the window keeps the "no search after a new map has started" rule and the cost bounded. |
+| 2026-12-02 | **A young active map opens the window when an old map is searchable (D-16).** [USER DECISION] 2026-11-07. `TrackMeasurement` enters `RecentlyLost` when relocalization is possible and the active map has more than `min_map_frames_to_relocalize` Frames **or** `AnySearchableOldMap()` is true; the young active map is not in `SearchableMaps()`. Without such an old map a young map goes straight to `Lost` (unchanged). Reversibility: costly for behaviour (when `TrackingLost(final = false)` is published changes with several maps). `TrackerAtlasTest.YoungActiveMapOpensWindowWhenOldMapSearchable` (real default of 10, RESEARCH Pitfall 6), `.YoungActiveMapWithoutOldMapGoesLost`. | The commonest loss after a blackout is a young map 2; without this it went straight to `Lost`, old maps were never searched and D-10 would have helped only a Tracker lost in a map of more than 10 Frames. |
+| 2026-12-02 | **The Tracker waits for the Mapper's answer before relocalizing again (handshake).** After a `RelocalizedInMap` the Tracker is `RecentlyLost` with `awaiting_reactivation_` set and makes no relocalization attempt, only the timeout check; the flag clears when the replica's active map changes (to the awaited map: adopted, the next measurement relocalizes inside it; to another map: attempts resume), when the awaited map leaves the Atlas, or at the timeout (final `TrackingLost`, flag cleared). `TrackerAtlasTest.NoAttemptsWhileAwaitingReactivation`, `.TimeoutWhileAwaitingGoesLost`, `.OtherActiveMapChangeResumesAttempts`, `.AwaitedMapRemovedResumesAttempts`. | A stale or in-flight request must not race a recovery elsewhere (RESEARCH Pitfall 5, T-03-24); the existing timeout bounds the wait (T-03-25); events only, so no data race (T-03-26). |
+| 2026-12-02 | **No local-map check before the reactivation request (Open Question 5).** The Tracker sends the request on the relocalizer's own verification (at least `min_inliers` inliers in the old map); the local-map step with its post-relocalization gate runs after the reactivation, inside the reactivated map, before `Tracking`. A weak match costs at most one set-aside of the lost map, kept if it has at least `min_frames_to_keep` Frames. Alternative rejected: a local-map check in the old map's replica before asking (would need `BuildLocalMap` and `OptimizeAndDropOutliers` over a non-active replica). | The 50-inlier verification already makes a wrong request rare, and the normal path inside the reactivated map needs no new code; the cost of a wrong request is bounded and visible in the log. |
+| 2026-12-02 | **The Slam-level ATLAS-01 scenario needs the second blackout to end where the old map is densely covered (plan 03-11).** `SlamTest.{Mono,Stereo}RelocalizesIntoInactiveMap` (merge scene, `keep_lost_maps`, no loop closer, default `min_map_frames_to_relocalize`, `MergeTrackerOptions`' 1 s window): mono second blackout frames 300-307, stereo 242-249, bounds 1.5x the largest of three runs (0.1454 m / 0.0148 m). In mono a short blackout starting before about frame 276 ends in map 2 (the active map has the higher-scoring recent Frames; map 1 holds only its two initial Frames for the first 30 frames of the first lap), which is the designed behaviour, not a defect; the Tracker then reaches map 1 after a natural second loss. Apps gain `--keep_lost_maps`, `--max_old_maps=N`, `--reloc_max_candidates=N` and a repeatable `--drop_frames`; `tools/corridor1_runs.sh` a `reactivations` column. | A test whose premise (the active map knows nothing of the post-blackout view) does not hold at 1.5 deg/frame and a 20-frame window would pass only by luck; choosing the position from measured outcomes (every start tried is recorded in the test comment) keeps it meaningful. The flags give the corridor1 gates of plans 03-13 and 03-14 their knobs without code changes. |
+| 2026-12-02 | **MLPnP is implemented from the paper as an option; P3P stays the default pending the corridor1 study (D-15).** `geometry::SolveMlpnp` and `BearingCovariance` (`mlpnp.h`), `PnpSolver { LambdaTwistP3P, Mlpnp }`, `PnpOptions::solver` and `RelocalizationOptions::pnp_solver` (both appended, default P3P: every existing result is unchanged); the Tracker's two relocalization debug lines end with `in X ms`. Written from Urban et al. 2016 only, no ORB-SLAM3 code (GPLv3), so the licence position is unchanged (RESEARCH A4, T-03-29). Alternative rejected: porting ORB-SLAM3's `MLPnPsolver` (licence, and the package licence is still undecided, PLAT-01). Reversibility: reversible (an appended option). `MlpnpTest.*`, `RelocalizationMlpnpTest.*`. | The study asks whether MLPnP relocalizes more often or faster than Lambda Twist P3P plus `OptimizePose`; it needs a working solver to measure, and a user decision on real corridor1 blackouts (plan 03-13) before anything changes by default. |
+| 2026-12-02 | **P3P stays the default; MLPnP stays as an opt-in option (D-15, plan 03-13).** [USER DECISION] 2026-12-02 ("Go with your recommendation", the recommendation being keep P3P). Basis, measured on corridor1 (full sequence, no loop closing, ten blackouts of 1.5 s per run, 2 runs per mode and solver, 8 runs): blackouts recovered P3P 20 of 37, MLPnP 22 of 37, inside the run-to-run spread (the same solver disagrees with itself on 7 of 36 blackouts); ATE equal (mono 0.031 to 0.032 m, stereo 0.035 to 0.046 m); MLPnP about 3 ms (30 percent) slower per failing RANSAC attempt; the failed attempts end before the solver (1 or 2 candidates, only 15 to 24 percent reach the RANSAC). `RelocalizationOptions::pnp_solver` default unchanged (`LambdaTwistP3P`); the apps got `--pnp_solver=p3p|mlpnp` (commit `b05f539`). Alternatives rejected: MLPnP as the default (no gain, 30 percent slower per RANSAC attempt); removing MLPnP (defensible, but the option costs nothing unused and the question stays open for EuRoC in Phase 7). Reversibility: reversible (one default value). | The study asked whether MLPnP relocalizes more often or faster; on corridor1 it does neither, so the decision gate of D-15 (a study that may change nothing) ends with no change. The larger finding, that about half of the 1.5 s blackouts are not recovered because BoW finds no match among 1 or 2 candidates, is a TODO item, not part of this decision. |
+| 2026-12-03 | **max_candidates default 16 from corridor1 candidate counts (D-11).** `RelocalizationOptions::max_candidates` goes from 10 to 16, pinned by `RelocalizationOptionsTest.SpecDefaults`. Evidence (plan 03-14; the 8 M6 runs of plan 03-13 and the 8 M5 runs, one row per attempt in `03-14-caps.tsv`): the largest candidate count before the cap in any attempt was 8 (MLPnP; 7 with the P3P default; 6 and 7 in the M5 atlas runs), the mean 1.6, so the cap of 10 never bound either. An attempt with a candidate costs about 6-7 ms plus 0.8-1.1 ms per candidate plus 1.0-1.1 ms per candidate that reaches the RANSAC (least squares over 1708 mono and 1354 stereo P3P attempts: 7.44 + 0.83 c + 1.01 m ms, 6.25 + 1.06 c + 1.14 m ms; the slowest attempt seen 41.6 ms), so a full cap of 16 where every candidate runs the RANSAC costs about 37-41 ms, inside the bound of about 100 ms, and the margin over the largest count seen is 2x. No M5 label exceeded 16, so none was rerun for this change. | The cap bounds an attempt's time as the number of searched maps grows; the choice is the largest count seen with a margin, not the time bound, because the time bound is far above (about 40 ms against 100 ms). The measured fit is on attempts with at least one candidate (attempts without cost 0 ms: the Tracker skips them). |
+| 2026-12-03 | **max_old_maps default stays 4; the memory-derived 1 is data, not the default (D-14).** [USER DECISION] 2026-12-03 ("Since we do not have real world data, I would like to stop here and adapt our library to the real world problems and come to these problems later iff they arise. E.g., maybe the memory budget is not needed at all.", then "max_old_maps 4"). `AtlasOptions::max_old_maps` stays 4 (the plan 03-07 placeholder), pinned by `MapperAtlasTest.DefaultOptions` (with the other `AtlasOptions` defaults); it supersedes the measured 1 that plan 03-14 first committed (`cc38e4a`). The measurement, kept as data. Derivation under the user's rule of 2026-11-24 (no budget; a corridor1-size atlas stays at or below the baseline peak; never below 1): memory follows the Frames kept, not the number of maps (M5 atlas runs with old maps of 339-366 and 1123-1322 Frames peaked at 962352 / 960764 kB mono for 1529 / 1506 Frames and 1469868 / 1469516 kB stereo for 1748 / 1743 Frames, against 769780 / 777804 kB for 1277 / 1297 Frames and 1438536 / 1475140 kB for 1719 / 1779 Frames in `mem_base_*`: about 0.6 MB (mono) and 0.84 MB (stereo) per Frame in both, no per-map overhead); a kept Frame costs about 1.0 (mono) / 1.1 MB (stereo) of live heap in all replicas with loop closing (plan 03-05 split), so a corridor1-size old map of 1450 / 1575 Frames is 1.45 / 1.73 GB, and the baseline peaks are 2.36 / 2.92 GB (bars with 10 %: 2.59 / 3.21 GB): floor(2.36 / 1.45) = floor(2.92 / 1.73) = 1, and two such maps (2.9 / 3.46 GB) would not fit. By that rule the cap would be 1; the user does not apply it. | The user judges a memory rule premature: there is no real-world data yet, so the cap is unmeasured by choice and 4 (more old maps kept, as before plan 03-14) is the default until real use shows a memory problem. Consequence, stated so it is not a surprise: with four old maps of corridor1 size the live heap can pass the corridor1 baseline peak (about 1.45 / 1.73 GB per old map on top of 2.36 / 2.92 GB); a session with tight memory sets `AtlasOptions::max_old_maps` (the apps' `--max_old_maps=N`). `docs/TODO.md` keeps the item to revisit the cap if memory becomes a real problem. `MapperMergeTest.ChainedMergesThreeMaps` no longer sets its own cap (the default 4 holds three maps); the explicit cap 2 added in the first plan 03-14 commit is dropped. |
+| 2026-12-03 | **Package licence: GPL-3.0-or-later** [USER DECISION]. `LICENSE` (GPLv3 text) and `THIRD_PARTY_NOTICES.md` at the root; `conanfile.py` `license = "GPL-3.0-or-later"` (was the `proprietary` placeholder) and both files packaged under `licenses/`. Notices added where they were missing: ORB-SLAM3's GPLv3 notice on `features/orb/extract_node.*`, `orb/quad_tree_distributor.*` and `orb_feature_extractor.cpp`; OpenCV's BSD notice (Willow Garage) on the ORB pattern (`UMax`, `PATTERN`); DBoW2's licence on `bow/vocabulary.h` and `vocabulary_io.cpp`. Follow-ups in TODO (DBoW2 clause 3, a wider ORB-SLAM3 audit, Lambda Twist provenance, slamlab2 ownership, `ORBvoc.txt`). Alternative rejected: a proprietary or permissive licence, which would need the ORB-SLAM3-derived keypoint distribution rewritten first. | The ORB extractor's quad-tree distribution and per-level budget are a port of ORB-SLAM3's `ORBextractor.cc` (GPLv3+), so the library is a derived work; `-or-later` matches ORB-SLAM3's own terms. Every other dependency (Eigen MPL-2.0, spdlog MIT, concurrentqueue BSD, g2o BSD-2, stb, OpenCV FAST Apache-2.0) is GPLv3-compatible. |
+| 2026-12-03 | **Package version 0.11.0** (`conanfile.py`, `project()`; SOVERSION 0.11). The minor bump decided by the user (D-17, 2026-11-07); closes Phase 3 (GBA-01, ATLAS-01) and is the first release under GPL-3.0-or-later (previous row: a consumer that links the library is bound by the GPLv3; `licenses/LICENSE` and `licenses/THIRD_PARTY_NOTICES.md` are packaged). API additions for consumers (the voyah_jni binding): `EventType::RelocalizedInMap`, inserted **before `TrackingLost`, so `TrackingLost`'s numeric value changes again** (7 to 8 counting from `MapTransaction` = 0; compare against the enumerator, never a stored number); `events::RelocalizedInMap` (plain data: `map_id` the map the Tracker was lost in, `target_map`, `frame`, `timestamp`, `num_inliers`); `GlobalBaOptions::time_budget_s` (default **30 s**, was unbounded; `+infinity` stays valid and means unbounded), `GlobalBaCallbacks` (`budget_exhausted`, `on_iteration`), `GlobalBaSolution::budget_reached` / `iterations`, `GlobalBundleAdjuster::num_runs_budget_reached()`; `BundleAdjustmentOptions::budget_exhausted` / `on_iteration` / `abort_poll_edges` (default 0 = iteration-granular as before; only `RunGlobalBa` sets it, to `kGlobalBaAbortPollEdges` = 1024), `BaIterationStats`, `BaResult::budget_reached` / `iteration_stats`; `AtlasOptions::keep_lost_maps` (default false) and `AtlasOptions::max_old_maps` (default 4), both appended after `merge_window`; `RelocalizationOptions::max_candidates` (default 16) and `pnp_solver` (default `geometry::PnpSolver::LambdaTwistP3P`; `Mlpnp` is opt-in), `geometry::PnpSolver`, `PnpOptions::solver`, `geometry::SolveMlpnp` and `BearingCovariance`; `RelocalizationResult::map_id` / `num_candidates_before_cap`; the list form of `tracking::Relocalize` over `RelocalizationMap` (`map_id`, `replica`), with `RelocalizationGroup`, `RelocalizationCandidateRef`, `RelocalizationSelection`, `RelocalizationCandidateGroups` and `SelectRelocalizationCandidates` (the single-replica `Relocalize` keeps its signature); `Mapper::num_reactivations()`, `Tracker::num_reactivation_requests()` (any thread); `voyahslam::MemoryUsage`, `CurrentMemoryUsage()` and `ToString(MemoryUsage)` in `voyah_common`. New `std::invalid_argument` cases (constructors): `GlobalBundleAdjuster` for a `time_budget_s` that is NaN, zero or negative; `Mapper` for `atlas.max_old_maps` 0; `Tracker` for `relocalization.max_candidates` 0 (the apps report them and exit 1). No `MapTransaction`, `ReplicaKeyFrame` or `FrameDatabase` type changed: the memory reductions R1-R3 were not made (user decision 2026-11-24, Phase 5). The apps gained `--gba_time_budget=S`, `--keep_lost_maps`, `--max_old_maps=N`, `--reloc_max_candidates=N`, `--pnp_solver=p3p|mlpnp` and a repeatable `--drop_frames a:b`. Behaviour changes: (1) a global BA run is bounded by the time budget (30 s): it ends after the first LM iteration that finishes past the budget (one iteration always completes) and publishes its last finished iteration as a normal `GlobalBAFinished`, so a merged global BA result **may now be partial** (not converged); a stopped or superseded run still publishes nothing; (2) the stop request and the budget cut an LM iteration in progress (`abort_poll_edges`): `Slam::Stop()` returned in 1.1-172.5 ms in 9 of 10 loop-closing corridor1 runs and took 2.9 s in the tenth, against 6-8 s (measured, not promised); (3) a lost Tracker searches the inactive maps of its Atlas during the recently-lost window (active map first, then by ascending `MapId`) and, on a verified match in an old map, publishes `RelocalizedInMap`; the Mapper makes that map active in one ordinary `MapTransaction` (`active_map` changes, `removed_maps` carries the maps dropped) and the Tracker waits for the answer before relocalizing again; a young active map opens the window when an old map is searchable (D-16); (4) the old-map cap `max_old_maps` (4) now applies **also with loop closing**, where inactive maps were unbounded before: the inactive map with the fewest Frames is discarded first, the session's first map is protected; (5) at most `max_candidates` (16) relocalization candidates are verified per attempt, across all searched maps; (6) `SearchFromFrame` has ORB-SLAM3's scale-distance gate (0.8 x min, 1.2 x max), so relocalization verification skips implausible projections; (7) the first Frame added to a reactivated map takes its slot, the slots in between stay empty. Unchanged: loop closing is still **off by default** (`LoopCloserOptions::enabled = false`, DEC-2026-10-10-1); `keep_lost_maps` is off, so without loop closing a lost map is discarded and behaviour and memory are those of 0.10.0; P3P stays the default PnP solver (MLPnP opt-in, 2026-12-02); no other default changed; the voyah_jni marshaller's `default: break;` ignores the new event type until it chooses to marshal it. Known limits, stated plainly: (a) the stereo ATE bar of 0.1336 m was **missed in 3 of the 5 acceptance runs** (M4 and `base3_stereo`; 3 of 7 with the two merge-smoke runs) and was accepted by the user's decision (2026-12-03) as the run-to-run spread of stereo, with no change of the bar (TODO "Stereo accuracy", to revisit if real use shows it); (b) **loop-closing memory is not reduced**: peak RSS with loop closing is still about 2.3x (mono) and 2x (stereo) of a run without it (2.18-2.29 GB and 2.84-2.99 GB against 0.94-0.97 GB and 1.47-1.48 GB on corridor1), inside the 2026-11-24 baseline plus 10 %, and there is no memory budget by user decision; R1-R3 are deferred to Phase 5; with `max_old_maps` 4, old maps of corridor1 size (about 1.45 GB mono, 1.73 GB stereo each) can take the live heap past that baseline; (c) **relocalization directly into an old map is shown by the synthetic `Slam` tests** (`SlamTest.{Mono,Stereo}RelocalizesIntoInactiveMap`), **not on corridor1**: 0 reactivations in 8 corridor1 runs, because there the Tracker correctly stays in its active map (it holds the start-room entry) and with loop closing the maps merge; (d) about half of the 1.5 s blackouts are not recovered on corridor1 (TODO); (e) the `Stop()` wait is a measurement, not a promise. The user's rule of 2026-12-03: no speculative measurement; open questions stay in `docs/TODO.md` until real use shows a problem. | The new event type inserted before `TrackingLost`, new option fields and new default values change the ABI (a binary built against 0.10 reads a shifted `TrackingLost`), so the minor moves and the SOVERSION with it to 0.11: a 0.10 binding cannot load the 0.11 library by soname (T-03-34). The release is built on branch `feat/phase3-gba-atlas` and gated by plan 03-15 (`check_all`, ThreadSanitizer, app smokes, conan packages linux-gcc13 static and shared and android-arm64; the results are in `03-15-SUMMARY.md`); it is not merged: the merge waits for the user's "merge and push" (T-03-35). |
+| 2026-12-04 | (Phase 3 code review fix, CR-01) **A Lost Tracker re-announces its loss after a late reactivation.** When a reactivation `MapTransaction` (not a new map) makes another map active while the Tracker is `Lost`, the Tracker adopts it and publishes a final `TrackingLost` for it (timestamp of its last final loss), as after a merge. Tests: `TrackerAtlasTest.LostTrackerReannouncesLossAfterLateReactivation`, `TrackerAtlasTest.ReactivationWhileAwaitingAnnouncesNoLoss`, `MapperReactivationTest.ReannouncedLossAfterLateReactivationRestartsInitialization`. | The Tracker's wait for the Mapper's answer can time out first (the Mapper is busy with a correction, a merge copy or a local BA): the final loss of the old map is then published after the request, the Mapper reactivates the target and ignores that loss as stale, and the Tracker (`AdoptMap` does not change the state) stayed `Lost` while the Mapper stayed `Mapping`, with no `InitializationMeasurement` honoured and nothing to end it. Re-announcing is always correct: a Tracker that is `Lost` when it adopts an existing map can only have given up that request, and the Mapper reads the new loss after the reactivation. The review's alternative (no timeout while a request is open) was not taken: it would let a lost Mapper hold the Tracker indefinitely. |
+| 2026-12-04 | (Phase 3 code review fix, WR-01) **`CurrentMemoryUsage()` reports RSS and peak RSS only; the glibc heap figure is gone.** `MemoryUsage::heap_in_use_bytes` is removed and `ToString` prints "RSS X MB, peak Y MB" (was "heap X MB, RSS Y MB, peak Z MB"); the RSS comes from `/proc/self/statm` (resident pages times the page size). The callers' log lines (GlobalBA "memory start/setup/end", the Mapper's "Loop/Merge work copy memory") keep their wording and now show the two figures. Test: `MemoryUsageTest.ReportsRssOnLinux`. | `mallinfo2` locks each malloc arena in turn and walks its fast-bin and bin free lists. After a loop-correction or merge work copy the heap is fragmented, so the call stalls the Tracker's per-frame allocations in the arena being walked, and it ran three times per correction, merge and global BA run on threads that run beside the real-time Tracker. The RSS and peak RSS are what the memory attribution of D-07 and the corridor tool use; the heap figure was only a cross-check. `MemoryUsage` is new in the unreleased 0.11.0 (branch not merged), so removing the field breaks no released consumer. |
+| 2026-12-04 | (Phase 3 code review fix, IN-03) **`--gba_time_budget=S` is parsed strictly in the apps.** `ParseTimeBudget` (`examples/full_slam/full_slam_common.h`) requires the whole text to be a number above zero (`inf` stays valid); `10s`, `0`, `-1` and `nan` print the usage and exit 1 at the command line, instead of `std::stod` ignoring trailing text and a bad value reaching the library only if loop closing and global BA are both on. | The sibling flags already use the strict `ParseCount`; a typo such as `--gba_time_budget=10s` was silently accepted as 10, and a zero or negative budget was ignored without a message when no `GlobalBundleAdjuster` was built. The `Slam` constructor is unchanged (the budget is validated where the adjuster is built, and the apps are the only source of an unvalidated value). |
+| 2026-12-04 | (Phase 3 code review fix, IN-04) **The free relocalization functions reject `max_candidates` 0.** `SelectRelocalizationCandidates` and the list form of `Relocalize` (hence the single-replica form) throw `std::invalid_argument` for `max_candidates == 0`, as the `Tracker` constructor already did; the header comments say so. Tests: `RelocalizationCandidatesTest.ZeroMaxCandidatesThrows`, `RelocalizationTest.ZeroMaxCandidatesThrows`. | The documented contract ("must be > 0") was enforced only by the Tracker; a direct caller got an empty candidate list and a silent failure. An exception rather than an `assert` so a release build enforces it too, in line with the constructors' `std::invalid_argument` cases; the Tracker never reaches it with 0 (its constructor throws first). |
+| 2026-12-04 | (Phase 3 code review fix, IN-02) **The BA abort token assumes single-threaded g2o, now enforced at compile time.** `libs/algs/src/optimization/bundle_adjustment.cpp` stops the build with `#error` when g2o's `G2O_OPENMP` is defined (g2o built with `G2O_USE_OPENMP=ON`), and the `AbortToken` comment states the assumption. | With OpenMP g2o evaluates the edges and builds the system in `omp parallel for` loops, so `AbortToken::Poll` would race on its counters and call the caller's `should_stop` / `budget_exhausted` (the GlobalBA's, which applies transactions to its replica) from several threads. The in-repo recipe leaves OpenMP off (upstream's default, "EXPERIMENTAL"), so nothing was wrong today; a compile error is cheaper than a silent race if the option is ever switched. The g2o conan recipe is not edited: pinning the option to its default would change the recipe revision for no change in the build. Making the token atomic and serialising the predicate was not done: no OpenMP build is wanted (upstream reports a slowdown with it). |
+| 2026-12-04 | (Phase 3 code review fix, IN-01) **A `RelocalizedInMap` supersedes earlier `FrameTracked` of its map only if the Mapper will honour it.** `Mapper::CanReactivate` (the `OnRelocalizedInMap` acceptance test: `map_id` active, target another live map) is also the test in `MarkSupersededFrameTracked`; a request that fails it supersedes nothing. Test: `MapperReactivationTest.RejectedRequestKeepsQueuedFrameTrackedOfActiveMap` (`SupersedesQueuedFrameTrackedOfLostMap` unchanged). | Before, every request counted like a final loss, so a request the Mapper then rejected (unknown or removed target) left the map active with its queued `FrameTracked`, urgent keyframe candidates among them, dropped. The check uses the Mapper's state at the start of the batch; an earlier event of the same batch that changes it (a cap eviction of the target, a merge) can still make a request that passed the check be rejected, and then its earlier frames are dropped as before: accepted, the window is a batch and the Tracker publishes no `FrameTracked` while it waits. |
 
 ## 9. Open Questions
 
@@ -4391,7 +5436,7 @@ branch → review → merge to `master`. Update this document at the end.
   (2026-10-11).
 - Tracker measurement policy (19).
 - Roadmap (`docs/ROADMAP.md`): TUM-VI tuning (step 6); relocalization into
-  inactive maps is TODO ("Map merging follow-ups").
+  inactive maps is done (Phase 3, 0.11.0: "Relocalization into inactive maps (ATLAS-01, Phase 3)").
 - Ownership audit (`docs/TODO.md`): #3 + #2 done (0.4.0, branch
   `refactor/event-ownership`, merged and pushed); #5 done (0.5.0, branch
   `refactor/thread-affinity`, merged and pushed); #6 done (0.6.0, branch
@@ -4403,6 +5448,22 @@ branch → review → merge to `master`. Update this document at the end.
   `Stop()` in every state, private `ProcessPending()`, example followers drained
   every frame, ORB extractor and `Image` argument validation (review CR-01, CR-02,
   WR-01, WR-06, IN-07).
+- Phase 3 (multi-map and global BA hardening, GBA-01 and ATLAS-01), package version 0.11.0 (branch
+  `feat/phase3-gba-atlas`, built and gated by plan 03-15; merge waits for the user's "merge and push"): global BA bounded
+  by a 30 s time budget with partial results and a stop inside an LM iteration; relocalization into inactive maps
+  (`RelocalizedInMap`, opt-in `keep_lost_maps`, `max_old_maps` 4, `max_candidates` 16); MLPnP as an opt-in solver. Memory
+  is measured, not reduced (no budget by user decision; R1-R3 in Phase 5). Acceptance on corridor1: DESIGN "Acceptance,
+  multi-map and global BA (Phase 3, 0.11.0)" (stereo ATE bar missed in 3 of 5 runs and accepted by the user).
+- Test suite (Phase 3, 0.11.0): 981 tests (937 `unit`, 43 `integration`, 1 `vocabulary`, skipped
+  without ORBvoc); `check_all` about 139 s. 71 new tests since 0.10.0 (68 `unit`, 3 `integration`): `BundleAdjustTest`
+  (budget, in-iteration stop, iteration stats), `GlobalBundleAdjusterTest` and `GlobalBaProblemTest` (the budget, partial
+  results, validation), `GlobalBaOptionsTest.SpecDefaults`, `MemoryUsageTest`, `MapperAtlasTest` /
+  `MapperAtlasMergeTest` (cap, base map, `keep_lost_maps`), `MapperReactivationTest` / `MapperReactivationMergeTest`
+  (`RelocalizedInMap`, slot padding), `RelocalizationCandidatesTest` / `RelocalizationTest` (the list `Relocalize`, the cap),
+  `SearchFromFrameTest` (scale-distance gate), `TrackerAtlasTest` (searching old maps, the handshake),
+  `TrackerOptionsTest`, `MlpnpTest` / `RelocalizationMlpnpTest`, `EventSystemTest` (the new event type) and
+  `SlamTest.{Mono,Stereo}RelocalizesIntoInactiveMap` with `SlamTest.LostMapsKeptWithKeepLostMapsOption`. The known
+  load-dependent flakes of 0.10.0 still apply.
 - Phase 2 (look-alike rejection of loop closing and merging), package version 0.10.0 (branch
   `feat/phase2-loop-rejection`, built and gated by plan 02-13; merge waits for the user's "merge and push").
 - Test suite (Phase 2, 0.10.0): 910 tests (869 `unit`, 40 `integration`, 1 `vocabulary`, skipped

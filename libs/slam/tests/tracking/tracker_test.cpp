@@ -1367,5 +1367,417 @@ TEST_F(TrackerMergeTest, MergeOfAnotherMapLeavesTrackerAlone) {
     EXPECT_EQ(captured[0].map_epoch, active_epoch + 1);
 }
 
+// Relocalization into inactive maps (ATLAS-01, D-10, D-12, D-16).
+
+constexpr map::MapId kLostMap{1};  // the Mapper's map, which the Tracker tracks
+constexpr map::MapId kOldMap{5};   // injected; the Mapper never reaches this id here
+constexpr map::MapId kThirdMap{7};  // injected, for the tests that need another map
+constexpr map::FrameId kOldMapFirstFrame{1000};
+constexpr double kLostAt = 4 * kFrameInterval;  // the blackout, after frame 3
+
+// A map made of another scene, as the Mapper would publish its first
+// transaction: stereo-initialized from frame 0 of `scene` by a Mapper and a
+// Tracker of its own.
+std::shared_ptr<events::MapTransaction<Extractor>> FirstTransactionOf(
+    const test::SyntheticStereoSequence& scene) {
+    const std::shared_ptr<const TVocabulary> vocabulary = MakeRootVocabulary();
+    std::vector<events::Subscription> subscriptions;
+    TMapper mapper({}, vocabulary);
+    TTracker tracker({}, vocabulary);
+    events::AsyncObserver capture;
+    events::Listener listener = capture.GetListener();
+    subscriptions.push_back(mapper.AddObserver(tracker.inbox()));
+    subscriptions.push_back(tracker.AddObserver(mapper.inbox()));
+    subscriptions.push_back(mapper.AddObserver(capture));
+    tracker.Track(scene.frames[0].measurement);
+    bool processed = true;
+    while (processed) {
+        processed = false;
+        while (TrackerTestAccess::ProcessPending(tracker)) processed = true;
+        while (mapping::MapperTestAccess::ProcessPending(mapper)) processed = true;
+    }
+    std::shared_ptr<events::MapTransaction<Extractor>> first;
+    while (events::EventPtr event = listener.GetNextEvent()) {
+        if (event->type != events::EventType::MapTransaction || first) continue;
+        first = std::make_shared<events::MapTransaction<Extractor>>(
+            static_cast<const events::MapTransaction<Extractor>&>(*event));
+    }
+    tracker.Stop();
+    return first;
+}
+
+// Another scene than StereoSequence()'s (same size, another seed).
+test::SyntheticStereoSequence OtherScene() {
+    test::SyntheticStereoSequenceOptions options;
+    options.trajectory.num_points = 600;
+    options.trajectory.seed = 2;
+    return test::MakeSyntheticStereoSequence(options);
+}
+
+// The Tracker holds the Mapper's map 1 (A, active) and injected inactive maps.
+// Only the Tracker sees them: the Mapper ignores a request naming a map it does
+// not know. The options are the real defaults (min_map_frames_to_relocalize 10);
+// a map is made searchable by padding it with Frames that have no observations.
+class TrackerAtlasTest : public TrackerTest {
+protected:
+    TrackerAtlasTest() : TrackerTest({}, TrackerOptions{}, MakeRootVocabulary()) {}
+
+    static size_t MinFrames() { return RelocalizationOptions{}.min_map_frames_to_relocalize; }
+
+    [[nodiscard]] const AtlasReplica<Extractor>& atlas() const { return TrackerTestAccess::Atlas(tracker_); }
+
+    // Adds map `id`, stereo-initialized from `scene`'s frame 0, as an inactive
+    // map (its first Frame is `first_frame`).
+    void InjectSceneMap(const test::SyntheticStereoSequence& scene, map::MapId id,
+                        map::FrameId first_frame = kOldMapFirstFrame) {
+        const std::shared_ptr<events::MapTransaction<Extractor>> first = FirstTransactionOf(scene);
+        ASSERT_NE(first, nullptr);
+        ASSERT_EQ(first->added_frames.size(), 1u);
+        first->map_id = id;
+        first->start_frame = first_frame;
+        first->added_frames[0].id = first_frame;
+        first->active_map = atlas().active_map();  // the new map is not active
+        injector_.Notify(std::shared_ptr<const events::Event>(first));
+        Drain();
+        ASSERT_NE(atlas().map(id), nullptr);
+        ASSERT_EQ(atlas().active_map(), kLostMap);
+        ASSERT_TRUE(atlas().map(id)->CheckConsistency());
+    }
+
+    // Pads map `id` to `num_frames` Frames: copies of its first Frame without
+    // observations (they never match), the first Frame their parent.
+    void PadMap(map::MapId id, size_t num_frames) {
+        ASSERT_NE(atlas().map(id), nullptr);
+        const MapReplica<Extractor>& replica = *atlas().map(id);
+        const size_t before = replica.num_keyframes();
+        const map::FrameId first = replica.keyframe_ids().front();
+        const auto* start = replica.keyframe(first);
+        auto padding = std::make_shared<events::MapTransaction<Extractor>>();
+        padding->map_id = id;
+        padding->active_map = atlas().active_map();
+        padding->map_epoch = replica.map_epoch();
+        for (size_t i = before; i < num_frames; ++i) {
+            events::NewFrame<Extractor> frame;
+            frame.id = map::FrameId{next_padding_frame_++};
+            frame.T_cw = start->T_cw;
+            frame.measurement = start->shared_measurement;
+            frame.parent = first;
+            padding->added_frames.push_back(std::move(frame));
+        }
+        injector_.Notify(std::shared_ptr<const events::Event>(padding));
+        Drain();
+        ASSERT_EQ(atlas().map(id)->num_keyframes(), std::max(num_frames, before));
+    }
+
+    // The Mapper's answer to a request for map `id`: one transaction of `id`
+    // (empty parts, its epoch) that makes it the active map.
+    void InjectReactivation(map::MapId id) {
+        ASSERT_NE(atlas().map(id), nullptr);
+        auto answer = std::make_shared<events::MapTransaction<Extractor>>();
+        answer->map_id = id;
+        answer->map_epoch = atlas().map(id)->map_epoch();
+        answer->active_map = id;
+        injector_.Notify(std::shared_ptr<const events::Event>(answer));
+        Drain();
+    }
+
+    // A transaction of map `map` that removes map `removed` and leaves `map`
+    // active, as the Mapper's cap does.
+    void InjectRemoval(map::MapId map, map::MapId removed) {
+        ASSERT_NE(atlas().map(map), nullptr);
+        auto transaction = std::make_shared<events::MapTransaction<Extractor>>();
+        transaction->map_id = map;
+        transaction->map_epoch = atlas().map(map)->map_epoch();
+        transaction->active_map = map;
+        transaction->removed_maps.push_back(removed);
+        injector_.Notify(std::shared_ptr<const events::Event>(transaction));
+        Drain();
+        ASSERT_EQ(atlas().map(removed), nullptr);
+    }
+
+    // Scene 1 tracked in map A up to frame 3, the old map B made of scene 2,
+    // both padded to the given sizes; then the blackout at kLostAt.
+    void LoseWithOldMap(size_t lost_map_frames, size_t old_map_frames) {
+        TrackUpTo(sequence_, 3);
+        ASSERT_FALSE(HasFatalFailure());
+        InjectSceneMap(other_, kOldMap);
+        ASSERT_FALSE(HasFatalFailure());
+        PadMap(kLostMap, lost_map_frames);
+        PadMap(kOldMap, old_map_frames);
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_EQ(tracker_.current_map_id(), kLostMap);
+        const auto lost = LoseAt(kLostAt);
+        ASSERT_EQ(lost.size(), 1u);
+        ASSERT_EQ(lost[0].type, events::EventType::TrackingLost);
+        ASSERT_FALSE(lost[0].final);
+        ASSERT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    }
+
+    // A measurement of the old map's scene: the request for map B.
+    void RequestOldMap() {
+        const auto requested = Feed(other_.frames[5].measurement);
+        ASSERT_EQ(requested.size(), 1u);
+        ASSERT_EQ(requested[0].type, events::EventType::RelocalizedInMap);
+        ASSERT_EQ(TrackerTestAccess::AwaitingReactivation(tracker_), kOldMap);
+        ASSERT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    }
+
+    // Tracks scene `sequence`'s frame 0 (a stereo map), then frames 1..last.
+    void TrackUpTo(const test::SyntheticStereoSequence& sequence, size_t last) {
+        ASSERT_EQ(InitializeStereo(sequence, 0), 0u);
+        for (size_t k = 1; k <= last; ++k) {
+            const auto captured = Feed(sequence.frames[k].measurement);
+            ASSERT_EQ(captured.size(), 1u) << "frame " << k;
+            ASSERT_EQ(captured[0].type, events::EventType::FrameTracked) << "frame " << k;
+        }
+    }
+
+    // An empty frame: tracking fails.
+    std::vector<Captured> LoseAt(double timestamp) { return Feed(test::MakeBinocular(0, timestamp)); }
+
+    uint32_t next_padding_frame_ = 2000;
+    const test::SyntheticStereoSequence sequence_ = StereoSequence();  // map A's scene
+    const test::SyntheticStereoSequence other_ = OtherScene();         // map B's scene
+};
+
+TEST_F(TrackerAtlasTest, RelocalizesIntoInactiveMap) {
+    // Both maps are above min_map_frames_to_relocalize: the loss enters
+    // RecentlyLost by the ordinary rule, and the old map is searchable.
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    const auto& other = other_;
+
+    // A measurement of the old map's scene: one request, no pose.
+    const auto requested = Feed(other.frames[5].measurement);
+    ASSERT_EQ(requested.size(), 1u);
+    EXPECT_EQ(requested[0].type, events::EventType::RelocalizedInMap);
+    EXPECT_EQ(requested[0].map_id, kLostMap);
+    EXPECT_EQ(requested[0].target_map, kOldMap);
+    EXPECT_EQ(requested[0].frame_id, kOldMapFirstFrame);
+    EXPECT_GE(requested[0].num_inliers, RelocalizationOptions{}.min_inliers);
+    EXPECT_DOUBLE_EQ(requested[0].timestamp, 5 * kFrameInterval);
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    EXPECT_EQ(tracker_.current_map_id(), kLostMap);  // the Tracker switches nothing itself
+    EXPECT_EQ(atlas().active_map(), kLostMap);
+    EXPECT_EQ(tracker_.num_reactivation_requests(), 1u);
+
+    // The Mapper's answer: the old map is active, the Tracker follows and
+    // tracks the next measurement of that scene inside it.
+    InjectReactivation(kOldMap);
+    EXPECT_EQ(tracker_.current_map_id(), kOldMap);
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    EXPECT_TRUE(TakeCaptured().empty());
+    const auto tracked = Feed(other.frames[6].measurement);
+    ASSERT_EQ(tracked.size(), 1u);
+    ASSERT_EQ(tracked[0].type, events::EventType::FrameTracked);
+    EXPECT_EQ(tracked[0].map_id, kOldMap);
+    EXPECT_EQ(tracked[0].stage, events::TrackingStage::Relocalization);
+    EXPECT_EQ(tracker_.state(), TrackerState::Tracking);
+    for (const map::MapPointId point : tracked[0].observed_points) {
+        EXPECT_TRUE(TrackerTestAccess::MapReplica(tracker_).IsAlive(point)) << point.value;
+    }
+}
+
+// D-16: the real default min_map_frames_to_relocalize (10); a map of A's scene
+// that is young (one Frame) and an old map that is not.
+TEST_F(TrackerAtlasTest, YoungActiveMapOpensWindowWhenOldMapSearchable) {
+    LoseWithOldMap(1, MinFrames() + 1);  // the loss itself is the assertion in the helper
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_LE(atlas().map(kLostMap)->num_keyframes(), MinFrames());
+    // The young active map is not a search target; the old map is.
+    EXPECT_EQ(TrackerTestAccess::SearchableMapIds(tracker_), (std::vector<map::MapId>{kOldMap}));
+
+    // The window is open: the attempt finds the old map's place.
+    const auto requested = Feed(other_.frames[5].measurement);
+    ASSERT_EQ(requested.size(), 1u);
+    EXPECT_EQ(requested[0].type, events::EventType::RelocalizedInMap);
+    EXPECT_EQ(requested[0].map_id, kLostMap);
+    EXPECT_EQ(requested[0].target_map, kOldMap);
+    EXPECT_EQ(TrackerTestAccess::NumRelocalizationAttempts(tracker_), 1u);
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+}
+
+TEST_F(TrackerAtlasTest, YoungActiveMapWithoutOldMapGoesLost) {
+    TrackUpTo(sequence_, 3);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_LE(atlas().map(kLostMap)->num_keyframes(), MinFrames());
+    ASSERT_EQ(atlas().map_ids().size(), 1u);
+
+    const auto lost = LoseAt(kLostAt);
+
+    ASSERT_EQ(lost.size(), 1u);
+    EXPECT_EQ(lost[0].type, events::EventType::TrackingLost);
+    EXPECT_TRUE(lost[0].final);
+    EXPECT_EQ(tracker_.state(), TrackerState::Lost);
+    EXPECT_EQ(TrackerTestAccess::NumRelocalizationAttempts(tracker_), 0u);
+}
+
+TEST_F(TrackerAtlasTest, MapAtExactlyMinFramesNotSearchable) {
+    TrackUpTo(sequence_, 3);
+    ASSERT_FALSE(HasFatalFailure());
+    InjectSceneMap(other_, kOldMap);
+    ASSERT_FALSE(HasFatalFailure());
+
+    // Exactly min_map_frames_to_relocalize Frames: searchable in neither role.
+    PadMap(kLostMap, MinFrames());
+    PadMap(kOldMap, MinFrames());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(atlas().map(kLostMap)->num_keyframes(), MinFrames());
+    ASSERT_EQ(atlas().map(kOldMap)->num_keyframes(), MinFrames());
+    EXPECT_TRUE(TrackerTestAccess::SearchableMapIds(tracker_).empty());
+
+    // One more Frame: the inactive map is searchable, the active one is not yet.
+    PadMap(kOldMap, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(TrackerTestAccess::SearchableMapIds(tracker_), (std::vector<map::MapId>{kOldMap}));
+
+    // One more Frame in the active map: both, the active one first.
+    PadMap(kLostMap, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(TrackerTestAccess::SearchableMapIds(tracker_), (std::vector<map::MapId>{kLostMap, kOldMap}));
+}
+
+TEST_F(TrackerAtlasTest, NoAttemptsWhileAwaitingReactivation) {
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    RequestOldMap();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(TrackerTestAccess::NumRelocalizationAttempts(tracker_), 1u);
+
+    // No answer yet: measurements that would relocalize (or would not) make no
+    // attempt and publish nothing.
+    EXPECT_TRUE(Feed(other_.frames[6].measurement).empty());
+    EXPECT_TRUE(Feed(sequence_.frames[7].measurement).empty());
+    EXPECT_TRUE(LoseAt(8 * kFrameInterval).empty());
+    EXPECT_EQ(TrackerTestAccess::NumRelocalizationAttempts(tracker_), 1u);
+    EXPECT_EQ(tracker_.num_reactivation_requests(), 1u);
+    EXPECT_EQ(TrackerTestAccess::AwaitingReactivation(tracker_), kOldMap);
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    EXPECT_EQ(tracker_.current_map_id(), kLostMap);
+}
+
+TEST_F(TrackerAtlasTest, TimeoutWhileAwaitingGoesLost) {
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    RequestOldMap();
+    ASSERT_FALSE(HasFatalFailure());
+    const double timeout = RelocalizationOptions{}.recently_lost_seconds;
+
+    // Just under recently_lost_seconds from the loss: still waiting.
+    EXPECT_TRUE(LoseAt(kLostAt + timeout - 0.01).empty());
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    EXPECT_EQ(TrackerTestAccess::AwaitingReactivation(tracker_), kOldMap);
+
+    const auto lost = LoseAt(kLostAt + timeout);
+    ASSERT_EQ(lost.size(), 1u);
+    EXPECT_EQ(lost[0].type, events::EventType::TrackingLost);
+    EXPECT_TRUE(lost[0].final);
+    EXPECT_EQ(lost[0].map_id, kLostMap);
+    EXPECT_DOUBLE_EQ(lost[0].timestamp, kLostAt + timeout);
+    EXPECT_EQ(tracker_.state(), TrackerState::Lost);
+    EXPECT_FALSE(TrackerTestAccess::AwaitingReactivation(tracker_).has_value());
+    EXPECT_EQ(tracker_.num_reactivation_requests(), 1u);
+}
+
+// CR-01 of the Phase 3 review: the wait timed out (the final loss of map A was
+// published) and the Mapper's answer, which it sent before it read that loss,
+// arrives afterwards. The Mapper ignored the loss as stale (A was no longer
+// active); the Tracker, Lost, adopts B and must announce the loss again for B,
+// or the Mapper stays Mapping and nothing ends the loss.
+TEST_F(TrackerAtlasTest, LostTrackerReannouncesLossAfterLateReactivation) {
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    RequestOldMap();
+    ASSERT_FALSE(HasFatalFailure());
+    const double timeout = RelocalizationOptions{}.recently_lost_seconds;
+    const auto lost = LoseAt(kLostAt + timeout);
+    ASSERT_EQ(lost.size(), 1u);
+    ASSERT_TRUE(lost[0].final);
+    ASSERT_EQ(lost[0].map_id, kLostMap);
+    ASSERT_EQ(tracker_.state(), TrackerState::Lost);
+    ASSERT_TRUE(TakeCaptured().empty());
+
+    InjectReactivation(kOldMap);
+
+    EXPECT_EQ(tracker_.current_map_id(), kOldMap);
+    EXPECT_EQ(tracker_.state(), TrackerState::Lost);
+    const std::vector<Captured> announced = TakeCaptured();
+    ASSERT_EQ(announced.size(), 1u);
+    EXPECT_EQ(announced[0].type, events::EventType::TrackingLost);
+    EXPECT_TRUE(announced[0].final);
+    EXPECT_EQ(announced[0].map_id, kOldMap);
+    EXPECT_DOUBLE_EQ(announced[0].timestamp, kLostAt + timeout);
+}
+
+// The reactivation arrives while the Tracker still waits (the ordinary
+// answer): no loss is announced.
+TEST_F(TrackerAtlasTest, ReactivationWhileAwaitingAnnouncesNoLoss) {
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    RequestOldMap();
+    ASSERT_FALSE(HasFatalFailure());
+    InjectReactivation(kOldMap);
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    EXPECT_TRUE(TakeCaptured().empty());
+}
+
+TEST_F(TrackerAtlasTest, OtherActiveMapChangeResumesAttempts) {
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    RequestOldMap();
+    ASSERT_FALSE(HasFatalFailure());
+    // A third map appears: the wait goes on while the active map is the same.
+    InjectSceneMap(sequence_, kThirdMap, map::FrameId{1500});
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(TrackerTestAccess::AwaitingReactivation(tracker_), kOldMap);
+
+    // The Mapper makes the third map active instead (not the awaited one).
+    InjectReactivation(kThirdMap);
+    EXPECT_EQ(tracker_.current_map_id(), kThirdMap);
+    EXPECT_FALSE(TrackerTestAccess::AwaitingReactivation(tracker_).has_value());
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+
+    // The next measurement attempts relocalization again (the third map is
+    // young, so only A and B are searched).
+    EXPECT_EQ(TrackerTestAccess::SearchableMapIds(tracker_), (std::vector<map::MapId>{kLostMap, kOldMap}));
+    EXPECT_TRUE(LoseAt(8 * kFrameInterval).empty());
+    EXPECT_EQ(TrackerTestAccess::NumRelocalizationAttempts(tracker_), 2u);
+}
+
+TEST_F(TrackerAtlasTest, AwaitedMapRemovedResumesAttempts) {
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    RequestOldMap();
+    ASSERT_FALSE(HasFatalFailure());
+
+    InjectRemoval(kLostMap, kOldMap);  // the Mapper's cap drops B
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_FALSE(TrackerTestAccess::AwaitingReactivation(tracker_).has_value());
+    EXPECT_EQ(tracker_.current_map_id(), kLostMap);
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+
+    EXPECT_TRUE(LoseAt(8 * kFrameInterval).empty());
+    EXPECT_EQ(TrackerTestAccess::NumRelocalizationAttempts(tracker_), 2u);
+    // B is gone: its scene no longer relocalizes anywhere.
+    EXPECT_TRUE(Feed(other_.frames[9].measurement).empty());
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+}
+
+TEST_F(TrackerAtlasTest, WinnerInActiveMapUnchanged) {
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+
+    // The measurement matches the active map (A's scene) although an old map
+    // is searched too: recovered in A, no request.
+    const auto captured = Feed(sequence_.frames[5].measurement);
+    ASSERT_EQ(captured.size(), 1u);
+    ASSERT_EQ(captured[0].type, events::EventType::FrameTracked);
+    EXPECT_EQ(captured[0].map_id, kLostMap);
+    EXPECT_EQ(captured[0].stage, events::TrackingStage::Relocalization);
+    EXPECT_EQ(tracker_.state(), TrackerState::Tracking);
+    EXPECT_EQ(tracker_.num_reactivation_requests(), 0u);
+    EXPECT_FALSE(TrackerTestAccess::AwaitingReactivation(tracker_).has_value());
+}
+
 } // namespace
 } // namespace voyahslam::tracking

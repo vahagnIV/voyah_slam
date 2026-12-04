@@ -10,11 +10,11 @@ namespace voyahslam::slam {
 
 namespace {
 
-// Lost maps are kept only to be merged, and merging needs the LoopCloser: with
-// none (loop closing off, or no vocabulary) they are discarded as before the
-// Atlas.
+// Lost maps are kept to be merged (needs the LoopCloser) or, with
+// atlas.keep_lost_maps, to be relocalized into: with neither (loop closing off,
+// or no vocabulary, and the option off) they are discarded as before the Atlas.
 mapping::MapperOptions MapperOptionsFor(mapping::MapperOptions options, bool has_loop_closer) {
-    if (!has_loop_closer) options.atlas.min_frames_to_keep = SIZE_MAX;
+    if (!has_loop_closer && !options.atlas.keep_lost_maps) options.atlas.min_frames_to_keep = SIZE_MAX;
     return options;
 }
 

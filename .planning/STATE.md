@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 3
-current_phase_name: Multi-Map and Global BA Hardening
-status: executing
-stopped_at: Phase 3 context gathered
-last_updated: "2026-11-06T20:44:00.044Z"
-last_activity: 2026-11-06
-last_activity_desc: Phase 02 complete, transitioned to Phase 3
-state_head: 85161b19964eefd7cc74da8f6e6dacb366c28cab
+current_phase: "3.1"
+current_phase_name: Feature Mask
+status: planning
+stopped_at: Phase 03 complete, ready to plan Phase 4
+last_updated: "2026-12-04T05:55:04.462Z"
+last_activity: 2026-12-04
+last_activity_desc: Phase 03 complete; Phase 3.1 Feature Mask inserted
+state_head: 9fea118a2757685f54dfeed13f74cf0ff53c694d
 progress:
-  total_phases: 7
-  completed_phases: 2
+  total_phases: 8
+  completed_phases: 3
   total_plans: 51
-  completed_plans: 36
-  percent: 29
+  completed_plans: 51
+  percent: 38
 ---
 
 # Project State
@@ -23,21 +23,21 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-06)
 
 **Core value:** ORB-SLAM3-class accuracy on real sequences (TUM-VI corridor, mono and stereo) delivered through a lock-free, replica-per-thread, event-only architecture.
-**Current focus:** Phase 03 — Multi-Map and Global BA Hardening
+**Current focus:** Phase 03.1 — Feature Mask
 
 ## Current Position
 
-Phase: 3 (Multi-Map and Global BA Hardening) — READY TO EXECUTE
+Phase: 3.1 — Feature Mask
 Plan: Not started
-Status: Ready to execute
-Last activity: 2026-11-06 — Phase 02 complete, transitioned to Phase 3
+Status: Ready to plan
+Last activity: 2026-12-04 — Phase 03 complete; Phase 3.1 Feature Mask inserted
 
-Progress: [███░░░░░░░] 29%
+Progress: [████░░░░░░] 38%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 36
+- Total plans completed: 51
 - Average duration: -
 - Total execution time: 0.0 hours
 
@@ -47,6 +47,7 @@ Progress: [███░░░░░░░] 29%
 |-------|-------|-------|----------|
 | 01 | 23 | - | - |
 | 02 | 13 | - | - |
+| 03 | 15 | - | - |
 
 **Recent Trend:**
 - Last 5 plans: -
@@ -93,6 +94,21 @@ Progress: [███░░░░░░░] 29%
 | Phase 02 P11 | 2h | 3 tasks | 3 files |
 | Phase 02 P12 | 3.3h (runs 2.3h) | 3 tasks | 3 files |
 | Phase 02 P13 | gates 1.5h | 2 tasks | 7 files |
+| Phase 03 P01 | 20 min | 2 tasks | 11 files |
+| Phase 03 P02 | 38 min | 2 tasks | 8 files |
+| Phase 03 P03 | 53 min | 3 tasks | 15 files |
+| Phase 03 P04 | 1h 40m active (13h wall incl. decision wait) | 3 tasks | 2 files |
+| Phase 03 P05 | about 4h (+ wait for decision) | 3 tasks | 2 files |
+| Phase 03 P06 | 87 min | 3 tasks | 4 files |
+| Phase 03 P07 | 20 min | 3 tasks | 10 files |
+| Phase 03 P08 | 18 min | 3 tasks | 13 files |
+| Phase 03 P09 | 13 min | 3 tasks | 9 files |
+| Phase 03 P10 | 53 min | 3 tasks | 7 files |
+| Phase 03 P11 | 53 min | 3 tasks | 8 files |
+| Phase 03 P12 | 15 min | 3 tasks | 13 files |
+| Phase 03 P13 | 181 min | 3 tasks | 6 files |
+| Phase 03 P14 | 9h 20m | 3 tasks | 7 files |
+| Phase 03 P15 | 1h 20m active (7h 54m wall incl. a 6.6h suspend) | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -142,6 +158,30 @@ Recent decisions affecting current work:
 - [Phase 02]: Measured defaults: drift translation 5% of path, rotation 5 deg, scale mono 0.5 / stereo 0.05; outlier share 0.13, min 2000 observations; merge ratio bar stays 1.5
 - [Phase 02]: Acceptance on corridor1 (10 runs): no look-alike corrected, 4 of 4 merges true, ATE inside the bars; LOOP-01/03/04 and MERGE-01 complete under "start-room return corrected wherever detected" (stereo never detects it, place recogniser, `docs/TODO.md`) (user 2026-11-06)
 - [Phase 02]: Loop closing stays off by default (user 2026-11-06; peak RSS about 2x with it); 0.10.0 (SOVERSION 0.10, `TrackingLost` enumerator 5 to 7); full log in PROJECT.md Key Decisions
+- [Phase 03]: D-01/D-02/D-05/D-19: global BA time budget (GlobalBaOptions::time_budget_s, default unbounded) keeps its partial result; clock starts at Run(); one iteration always completes; stop > superseded > budget
+- [Phase 03]: D-04/D-06: stop request and budget cut an LM iteration via abort_poll_edges (edges + LinearSolver decorator raise g2o's force-stop flag); result = last finished iteration snapshot; g2o unpatched
+- [Phase 03]: Local BA keeps iteration-granular stops: abort_poll_edges defaults to 0, only RunGlobalBa sets it (1024)
+- [Phase 03]: 03-03: --gba_time_budget is std::optional<double> in the apps (explicit inf stays distinct from 'not given'); memory marks are process-wide readings, attribution by subtraction in plan 03-05
+- [Phase 03]: D-03: default GlobalBaOptions::time_budget_s = 30 s (user: 'Pick 30', 2026-11-18); set in code by plan 03-06
+- [Phase 03]: D-07: no memory budget in Phase 3; corridor1 peaks (mono 2.36 GB, stereo 2.87-2.92 GB) are a regression baseline, plan 03-14 bar = baseline + about 10 % (user, 2026-11-24)
+- [Phase 03]: D-08: R1, R2, R3 (memory reductions) all deferred to Phase 5; max_old_maps derived from memory per kept map in 03-14, never below 1 (user, 2026-11-24)
+- [Phase 03]: D-03 implemented: GlobalBaOptions::time_budget_s default 30 s in code (plan 03-06), pinned by SpecDefaults; corridor1 stereo run with the default: one map, largest global BA 32.7 s
+- [Phase 03]: 03-06: no memory reduction implemented (user D-07/D-08, 2026-11-24); R1, R2, R3 recorded as open Phase 5 (Android memory) TODO items with measured savings
+- [Phase 03]: D-13/D-14/D-18 implemented: AtlasOptions::keep_lost_maps (opt-in, off = 0.10.0) and max_old_maps (default 4, unmeasured placeholder, 0 throws); smallest non-base map evicted, ties lowest MapId; base map protected, inherited by a merge target; discarded base map leaves none protected
+- [Phase 03]: D-17 (user, 2026-11-07): dedicated plain-data RelocalizedInMap event before TrackingLost; ABI change released as 0.11.0 with SOVERSION bump
+- [Phase 03]: D-12 (Mapper side): lost map set aside by today's rule via SetAsideActive(incoming); the target counts as active for the cap and is never evicted
+- [Phase 03]: Slot padding in AddKeyFrame: a Frame of a reactivated map gets its slot, ids in between stay empty (Pitfall 4)
+- [Phase 03]: D-11: relocalization groups of all maps are cut and ranked globally; only the first max_candidates (10, unmeasured until 03-14) are verified; equal scores keep the list order
+- [Phase 03]: D-15: SearchFromFrame has ORB-SLAM3's scale-distance gate (scale_slack, inclusive bounds)
+- [Phase 03]: D-16 [USER DECISION 2026-11-07]: a young active map opens the RecentlyLost window when an inactive map is searchable (strictly more than min_map_frames_to_relocalize Frames); the young map is not searched
+- [Phase 03]: Tracker handshake (plan 03-10): after RelocalizedInMap no relocalization attempt until the active map changes, the awaited map leaves the Atlas, or recently_lost_seconds elapse; no local-map check before the request (Open Question 5)
+- [Phase 03]: 03-11: mono second blackout frames 300-307, stereo 242-249; a short blackout starting before about mono frame 276 ends in the active map 2 (designed: higher-scoring recent Frames), so the position is chosen from measurements
+- [Phase 03]: 03-11: app flags --keep_lost_maps, --max_old_maps=N, --reloc_max_candidates=N, repeatable --drop_frames; corridor1_runs.sh column reactivations (21 columns); smoke atlas_smoke_stereo discarded an 8-Frame map 1, no reactivation (plan 03-14 needs a later first blackout)
+- [Phase 03]: 03-12 D-15: MLPnP written from the paper (no ported code) as geometry::SolveMlpnp; PnpOptions::solver and RelocalizationOptions::pnp_solver appended, P3P stays the default until the 03-13 corridor1 study and the user decide; Tracker relocalization debug lines end with 'in X ms'
+- [Phase 03]: D-15 [USER DECISION] 2026-12-02: keep P3P as the default PnP solver; MLPnP stays as an opt-in option (RelocalizationOptions::pnp_solver, apps' --pnp_solver). Measured on corridor1: recoveries P3P 20/37, MLPnP 22/37 (equal within run-to-run spread), MLPnP ~3 ms slower per failing RANSAC attempt, ATE equal. — No gain from MLPnP on corridor1; the failures happen before the solver (1-2 candidates, no BoW match). Plan 03-14 acceptance runs use P3P.
+- [Phase 03]: [USER DECISION] 2026-12-03: close Phase 3 with the stereo ATE bar missed in 3 of 7 stereo runs (accepted as stereo run-to-run spread, no further measurement, no bar change); max_old_maps stays 4; max_candidates 16
+- [Phase 03]: No speculative measurement: open questions are parked in docs/TODO.md until real use shows a problem (user, 2026-12-03)
+- [Phase 03]: 0.11.0 (SOVERSION 0.11) is the first release under GPL-3.0-or-later; EventType::RelocalizedInMap before TrackingLost (7 to 8) — ABI change for voyah_jni; licence from the user's commit e0dae1c; branch ready, no merge or push until the user's literal merge and push
 
 ### Pending Todos
 
@@ -160,6 +200,11 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 - [All] Flaky tests on record: `GeometryTest.SquaredSampsonErrorScaleIndependent` (unseeded random matrix), `GlobalBundleAdjusterTest.StopInterruptsRunningBa` (test-only hang, now has 5 s deadlines). ASan runs abort in g2o (PLAT-01).
 - [All] No `.planning/config.json` existed: standard granularity and sequential phase ids were assumed.
 - 02-10: SlamTest.StereoGlobalBaRefinesLoop (synthetic stereo seed 3) fails at the default share bar 0.13 (true loop share 0.139-0.171); user decision needed on bar or scene (deferred-items.md)
+- 03-15 gate (resolved 2026-12-03): SlamTest.StereoRelocalizesAfterBlackout failed in 4 full check_all runs right after a 6.5 h suspend; a quiet re-run at 4623d9d passed 981 of 981. Timing sensitivity stays a TODO item.
+
+### Roadmap Evolution
+
+- Phase 3.1 inserted after Phase 3: Feature mask for real-world projects (lawnmower grass, other cars); real-world-first priority (URGENT)
 
 ## Deferred Items
 
@@ -171,6 +216,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-06T19:29:51.236Z
-Stopped at: Phase 3 context gathered
-Resume file: .planning/phases/03-multi-map-and-global-ba-hardening/03-CONTEXT.md
+Last session: 2026-12-03T14:25:01.127Z
+Stopped at: Phase 03 complete, ready to plan Phase 4
+Resume file: None

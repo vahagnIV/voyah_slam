@@ -454,6 +454,28 @@ protected:
         return matches;
     }
 
+    // The scale-distance gate (D-15). The point's reference is 5 away at
+    // level 0, so max_distance = 5 and min_distance = 5 / 1.2^7; a projected
+    // point at a distance outside [0.8 min_distance, 1.2 max_distance] is
+    // skipped. The camera moves along the optical axis (the point stays at the
+    // principal point), so its distance is the camera-frame depth 5 + tz; the
+    // matching feature sits at the level the distance predicts (the clamp at 7
+    // for a near point).
+    static constexpr double kMaxDistance = 5.0;
+    static double MinDistance() { return 5.0 / std::pow(1.2, 7); }
+
+    // Matches a feature at the point's pixel, descriptor and `level`, seen
+    // from distance `distance`, with `options`.
+    size_t MatchesAt(double distance, int level, const ProjectionMatcherOptions& options = {}) const {
+        const geometry::RigidTransformation T_cw(geometry::TMatrix33F::Identity(),
+                                                 geometry::TVector3DF(0.0, 0.0, distance - 5.0));
+        const Measurement current = MakeMeasurement({{projection_, MakeDescriptor(1), level}});
+        std::vector<int64_t> matches(static_cast<size_t>(current.points().cols()), -1);
+        const std::vector<std::pair<uint32_t, map::MapPointId>> observations = {{0, {0}}};
+        return SearchFromFrame<TestExtractor>(current, T_cw, frame_, observations, replica_, matches, 10.0,
+                                              100.0, options);
+    }
+
     TReplica replica_;
     const Measurement frame_ = MakeLastFrame({0});
     const geometry::TPoint2DF projection_ = Project({0.0, 0.0, 5.0});
@@ -508,6 +530,41 @@ TEST_F(SearchFromFrameTest, SkipsAlreadyMatchedPointsAndFeatures) {
     EXPECT_EQ(SearchFromFrame<TestExtractor>(current, kIdentity, frame_, observations, replica_, matches, 10.0,
                                              100.0, ProjectionMatcherOptions{}),
               0u);
+}
+
+TEST_F(SearchFromFrameTest, ScaleGateRejectsTooNearPoint) {
+    // 1.0 is below 0.8 x min_distance (about 1.116). The feature and the
+    // pixel match: without the gate (a huge slack) the point is found.
+    ASSERT_LT(1.0, 0.8 * MinDistance());
+    ProjectionMatcherOptions no_gate;
+    no_gate.scale_slack = 100.0;
+    EXPECT_EQ(MatchesAt(1.0, 7, no_gate), 1u);
+    EXPECT_EQ(MatchesAt(1.0, 7), 0u);
+}
+
+TEST_F(SearchFromFrameTest, ScaleGateRejectsTooFarPoint) {
+    // 6.5 is beyond 1.2 x max_distance (6.0).
+    ProjectionMatcherOptions no_gate;
+    no_gate.scale_slack = 100.0;
+    EXPECT_EQ(MatchesAt(6.5, 0, no_gate), 1u);
+    EXPECT_EQ(MatchesAt(6.5, 0), 0u);
+    // A tighter slack rejects what the default accepts.
+    ProjectionMatcherOptions tight;
+    tight.scale_slack = 0.0;
+    EXPECT_EQ(MatchesAt(5.5, 0), 1u);
+    EXPECT_EQ(MatchesAt(5.5, 0, tight), 0u);
+}
+
+TEST_F(SearchFromFrameTest, ScaleGateAcceptsAtBounds) {
+    // The bounds are inclusive: a distance 1e-9 (relative) inside each bound
+    // is matched, 1e-9 outside is not (the computed distance carries a few
+    // ulps of rounding, so exact equality cannot be set up).
+    const double near_bound = 0.8 * MinDistance();
+    const double far_bound = 1.2 * kMaxDistance;
+    EXPECT_EQ(MatchesAt(near_bound * (1.0 + 1e-9), 7), 1u);
+    EXPECT_EQ(MatchesAt(near_bound * (1.0 - 1e-9), 7), 0u);
+    EXPECT_EQ(MatchesAt(far_bound * (1.0 - 1e-9), 0), 1u);
+    EXPECT_EQ(MatchesAt(far_bound * (1.0 + 1e-9), 0), 0u);
 }
 
 TEST(ProjectionMatcherTest, FisheyePeripheralPointsMatch) {

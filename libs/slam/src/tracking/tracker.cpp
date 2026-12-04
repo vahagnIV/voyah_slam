@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -124,10 +125,28 @@ void Tracker<TFeatureExtractor>::ApplyEvent(const events::Event& event) {
         return;  // an unknown or removed map's
     }
     const std::optional<map::MapId> active = atlas_.active_map();
+    // The answer to a reactivation request: whatever the active map became, or
+    // the awaited map is gone, the wait is over (the Tracker acts on the new
+    // active map below, or attempts relocalization again).
+    if (awaiting_reactivation_ && (active != previous || atlas_.map(*awaiting_reactivation_) == nullptr)) {
+        log_->info("Reactivation of map {} no longer awaited: active map is {}", awaiting_reactivation_->value,
+                   active ? static_cast<int64_t>(active->value) : -1);
+        awaiting_reactivation_.reset();
+    }
     if (merge && active == transaction.map_id) {
         FollowMerge(*previous);
     } else if (active && active != previous) {
+        const bool reactivation = !transaction.new_map && state() == TrackerState::Lost;
         AdoptMap(*active);
+        if (reactivation) {
+            // The reactivation overtook the final TrackingLost of the map this
+            // Tracker gave up (its wait for the answer timed out): the Mapper
+            // read the request first, made the target active, and ignored
+            // that loss as stale. It is announced again for the map adopted
+            // now, as after a merge, or nothing would end the loss.
+            log_->info("Lost when map {} was reactivated: final loss announced again", active->value);
+            PublishTrackingLost(final_lost_at_, /*final=*/true);
+        }
     } else if (merge) {
         // A merge of the active map that leaves no map active (the Mapper
         // never sends one): nothing is followed; the last frame's ids are M's,
@@ -323,8 +342,12 @@ void Tracker<TFeatureExtractor>::TrackMeasurement(TMeasurement& measurement) {
     velocity_.reset();
     const double timestamp = TimestampOf(measurement);
     // State first: whoever observes TrackingLost also observes the new state.
+    // RecentlyLost when the active map is worth searching, or (D-16) when it is
+    // young but an old map is: the young map then waits, unsearched, for the
+    // old one to be found.
     if (vocabulary_ && options_.relocalization.enabled &&
-        map_replica().num_keyframes() > options_.relocalization.min_map_frames_to_relocalize) {
+        (map_replica().num_keyframes() > options_.relocalization.min_map_frames_to_relocalize ||
+         AnySearchableOldMap())) {
         recently_lost_since_ = timestamp;
         SetState(TrackerState::RecentlyLost);
         PublishTrackingLost(timestamp, /*final=*/false);
@@ -336,15 +359,20 @@ void Tracker<TFeatureExtractor>::TrackMeasurement(TMeasurement& measurement) {
 
 template <typename TFeatureExtractor>
 void Tracker<TFeatureExtractor>::ProcessRecentlyLost(TMeasurement& measurement) {
-    if (std::optional<PoseResult> pose = TryRelocalize(measurement)) {
-        relocalized_at_ = TimestampOf(measurement);
-        velocity_.reset();
-        SetState(TrackerState::Tracking);
-        AcceptPose(measurement, std::move(*pose));
-        return;
+    // While the Mapper's answer to a request is awaited, no attempt: it could
+    // relocalize elsewhere and race the reactivation (RESEARCH Pitfall 5).
+    if (!awaiting_reactivation_) {
+        if (std::optional<PoseResult> pose = TryRelocalize(measurement)) {
+            relocalized_at_ = TimestampOf(measurement);
+            velocity_.reset();
+            SetState(TrackerState::Tracking);
+            AcceptPose(measurement, std::move(*pose));
+            return;
+        }
     }
     const double timestamp = TimestampOf(measurement);
     if (timestamp - recently_lost_since_ >= options_.relocalization.recently_lost_seconds) {
+        awaiting_reactivation_.reset();
         SetState(TrackerState::Lost);
         PublishTrackingLost(timestamp, /*final=*/true);
     }
@@ -498,20 +526,74 @@ auto Tracker<TFeatureExtractor>::TrackReferenceFrame(const TMeasurement& measure
 }
 
 template <typename TFeatureExtractor>
+auto Tracker<TFeatureExtractor>::SearchableMaps() const -> std::vector<RelocalizationMap<TFeatureExtractor>> {
+    const size_t min_frames = options_.relocalization.min_map_frames_to_relocalize;
+    std::vector<RelocalizationMap<TFeatureExtractor>> maps;
+    const std::optional<map::MapId> active = atlas_.active_map();
+    if (active && atlas_.map(*active)->num_keyframes() > min_frames) {
+        maps.push_back({*active, atlas_.map(*active)});
+    }
+    for (const map::MapId id : atlas_.map_ids()) {  // ascending
+        if (id != active && atlas_.map(id)->num_keyframes() > min_frames) {
+            maps.push_back({id, atlas_.map(id)});
+        }
+    }
+    return maps;
+}
+
+template <typename TFeatureExtractor>
+bool Tracker<TFeatureExtractor>::AnySearchableOldMap() const {
+    const size_t min_frames = options_.relocalization.min_map_frames_to_relocalize;
+    for (const map::MapId id : atlas_.map_ids()) {
+        if (id != atlas_.active_map() && atlas_.map(id)->num_keyframes() > min_frames) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename TFeatureExtractor>
 auto Tracker<TFeatureExtractor>::TryRelocalize(const TMeasurement& measurement)
     -> std::optional<PoseResult> {
     if (!vocabulary_ || !options_.relocalization.enabled) {
         return std::nullopt;
     }
-    RelocalizationResult relocalized = Relocalize(map_replica(), measurement, *vocabulary_,
-                                                  options_.relocalization, Refinement(), options_.matcher);
-    if (!relocalized.success) {
-        log_->debug("relocalization failed: {} candidates, {} with BoW matches, {} hypotheses, best {} inliers",
-                    relocalized.num_candidates, relocalized.num_matched_candidates,
-                    relocalized.num_hypotheses, relocalized.best_verified_inliers);
+    const std::vector<RelocalizationMap<TFeatureExtractor>> maps = SearchableMaps();
+    if (maps.empty()) {
         return std::nullopt;
     }
-    log_->debug("relocalization: Frame {}, {} inliers", relocalized.frame.value, relocalized.inliers);
+    ++num_relocalization_attempts_;
+    const auto attempt_start = std::chrono::steady_clock::now();
+    RelocalizationResult relocalized = Relocalize(maps, measurement, *vocabulary_, options_.relocalization,
+                                                  Refinement(), options_.matcher);
+    // Wall time of the whole attempt (candidates, matching, RANSAC, verification), the
+    // time-per-attempt input of the PnP solver comparison (D-15, plan 03-13).
+    const double attempt_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attempt_start).count();
+    // The counts before and after the max_candidates cap are what plan 03-14
+    // derives the cap from.
+    if (!relocalized.success) {
+        log_->debug("relocalization failed: {} candidates ({} before the cap), {} with BoW matches, "
+                    "{} hypotheses, best {} inliers in {:.2f} ms",
+                    relocalized.num_candidates, relocalized.num_candidates_before_cap,
+                    relocalized.num_matched_candidates, relocalized.num_hypotheses,
+                    relocalized.best_verified_inliers, attempt_ms);
+        return std::nullopt;
+    }
+    log_->debug("relocalization: map {} Frame {}, {} inliers ({} candidates, {} before the cap) in {:.2f} ms",
+                relocalized.map_id.value, relocalized.frame.value, relocalized.inliers,
+                relocalized.num_candidates, relocalized.num_candidates_before_cap, attempt_ms);
+    if (relocalized.map_id != atlas_.active_map()) {
+        // The place is in an old map: only the Mapper makes it active again. The
+        // local-map check runs after the reactivation, inside that map.
+        log_->info("Relocalized in map {} (Frame {}, {} inliers) while lost in map {}: asked the Mapper to "
+                   "reactivate it",
+                   relocalized.map_id.value, relocalized.frame.value, relocalized.inliers,
+                   current_map_id().value);
+        PublishRelocalizedInMap(relocalized, TimestampOf(measurement));
+        awaiting_reactivation_ = relocalized.map_id;
+        return std::nullopt;
+    }
     PoseResult pose;
     pose.T_cw = relocalized.T_cw;
     pose.matches = std::move(relocalized.matches);
@@ -624,6 +706,20 @@ void Tracker<TFeatureExtractor>::PublishTrackingLost(double timestamp, bool fina
     event->timestamp = timestamp;
     event->final = final;
     if (final) final_lost_at_ = timestamp;
+    observable_.Notify(std::move(event));
+}
+
+template <typename TFeatureExtractor>
+void Tracker<TFeatureExtractor>::PublishRelocalizedInMap(const RelocalizationResult& relocalized,
+                                                         double timestamp) {
+    auto event = std::make_shared<events::RelocalizedInMap>();
+    event->map_id = current_map_id();
+    event->priority = false;
+    event->target_map = relocalized.map_id;
+    event->frame = relocalized.frame;
+    event->timestamp = timestamp;
+    event->num_inliers = static_cast<uint32_t>(relocalized.inliers);
+    num_reactivation_requests_.fetch_add(1, std::memory_order_acq_rel);
     observable_.Notify(std::move(event));
 }
 

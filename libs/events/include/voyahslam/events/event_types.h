@@ -15,6 +15,7 @@ enum class EventType : uint8_t {
     GlobalBAFinished,
     LoopRejected,    // the Mapper dropped a correction (loop_rejected.h)
     LoopCandidates,  // opt-in per-query diagnosis records of the LoopCloser (loop_candidates.h)
+    RelocalizedInMap,  // the Tracker asks the Mapper to reactivate an old map (relocalized_in_map.h)
     TrackingLost,  // keep last: consumers size per-type tables by it
 };
 

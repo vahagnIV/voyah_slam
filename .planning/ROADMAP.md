@@ -33,7 +33,8 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: API Ownership and Lifetime Contracts** - Finish the voyah_jni ownership audit: self-owning `shared_ptr<const T>` events (pools removed) and RAII observer subscriptions first, then thread affinity, lifecycle, extractor, logger and image fixes (ROADMAP "API hardening", inserted 2026-10-12) (completed 2026-10-27)
 - [x] **Phase 2: Loop-Closing False-Positive Rejection** - Reject same-heading look-alike loops and false merges so loop closing and merging stop worsening corridor1 (ROADMAP step 6, first item) (completed 2026-11-06)
-- [ ] **Phase 3: Multi-Map and Global BA Hardening** - Bound global BA time and memory and let a lost Tracker relocalize into inactive maps
+- [x] **Phase 3: Multi-Map and Global BA Hardening** - Bound global BA time and memory and let a lost Tracker relocalize into inactive maps (completed 2026-12-04)
+- [ ] **Phase 3.1: Feature Mask** (INSERTED) - Per-frame caller mask per camera drops masked keypoints (lawnmower grass, other cars)
 - [ ] **Phase 4: Feature Front-End and Geometry Robustness** - Per-level FAST extractor, 5-point solver and full-FOV rays, descriptor-traits layering, own vocabulary
 - [ ] **Phase 5: Consumer Runtime and Platform Readiness** - Lossy delivery for display observers, storage and pool sizing, Tracker measurement policy, arm64/Android validation
 - [ ] **Phase 6: Remote Components and Mixed-Camera Maps** - Serialization and remote viewer, component late joining, mono and stereo keyframes in one map
@@ -200,53 +201,69 @@ Plans:
   3. ~~A dropped `GlobalBAFinished` is retried~~ — moot since 2026-10-13: Phase 1 (D-25) publishes it unbounded, so it is never dropped (a Phase 1 test shows a result delivered while an earlier one is held).
   4. After a blackout, a Tracker lost in the active map relocalizes into an inactive Atlas map in a synthetic scenario, and the corridor1 `--drop_frames` smoke is unchanged otherwise.
 
-**Plans**: 15 plans (sequential: shared DESIGN/TODO and machine-exclusive corridor1 runs; one release, voyahslam 0.11.0 on branch `feat/phase3-gba-atlas`, merged only on the user's "merge and push")
+**Plans**: 15/15 plans complete (sequential: shared DESIGN/TODO and machine-exclusive corridor1 runs; one release, voyahslam 0.11.0 on branch `feat/phase3-gba-atlas`, merged only on the user's "merge and push")
 
 Plans:
 **Wave 1**
-- [ ] 03-01-PLAN.md — tracer: global BA time budget keeps its partial result (D-01, D-02, D-05, D-19); branch created
+- [x] 03-01-PLAN.md — tracer: global BA time budget keeps its partial result (D-01, D-02, D-05, D-19); branch created
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 03-02-PLAN.md — cut an LM iteration on stop or budget through g2o's force-stop flag, g2o unpatched (D-04, D-06)
+- [x] 03-02-PLAN.md — cut an LM iteration on stop or budget through g2o's force-stop flag, g2o unpatched (D-04, D-06)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 03-03-PLAN.md — measurement lines: memory marks, setup, stop wait, per-iteration solve time; app budget flag; run tool columns
+- [x] 03-03-PLAN.md — measurement lines: memory marks, setup, stop wait, per-iteration solve time; app budget flag; run tool columns
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 03-04-PLAN.md — M1/M2 corridor1 runs; user picks the default budget (D-03); stop wait recorded (D-06)
+- [x] 03-04-PLAN.md — M1/M2 corridor1 runs; user picks the default budget (D-03); stop wait recorded (D-06)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 03-05-PLAN.md — M3 memory split; user sets the memory budget and the reductions (D-07, D-08)
+- [x] 03-05-PLAN.md — M3 memory split; user sets the memory budget and the reductions (D-07, D-08)
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 03-06-PLAN.md — default budget set and confirmed; approved memory reductions, the rest to Phase 5
+- [x] 03-06-PLAN.md — default budget set and confirmed; approved memory reductions, the rest to Phase 5
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 03-07-PLAN.md — keep_lost_maps without loop closing, old-map cap, protected base map (D-13, D-14, D-18)
+- [x] 03-07-PLAN.md — keep_lost_maps without loop closing, old-map cap, protected base map (D-13, D-14, D-18)
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 03-08-PLAN.md — RelocalizedInMap event; the Mapper reactivates a kept map, slot padding (D-12, D-17)
+- [x] 03-08-PLAN.md — RelocalizedInMap event; the Mapper reactivates a kept map, slot padding (D-12, D-17)
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 03-09-PLAN.md — relocalization over several maps with a global cut and candidate cap; scale-distance gate (D-11, D-15)
+- [x] 03-09-PLAN.md — relocalization over several maps with a global cut and candidate cap; scale-distance gate (D-11, D-15)
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 03-10-PLAN.md — the Tracker searches old maps while recently lost, asks and waits (D-10, D-12, D-16)
+- [x] 03-10-PLAN.md — the Tracker searches old maps while recently lost, asks and waits (D-10, D-12, D-16)
 
 **Wave 11** *(blocked on Wave 10 completion)*
-- [ ] 03-11-PLAN.md — Slam-level relocalization into an inactive map (criterion 4); app Atlas flags, repeatable blackouts
+- [x] 03-11-PLAN.md — Slam-level relocalization into an inactive map (criterion 4); app Atlas flags, repeatable blackouts
 
 **Wave 12** *(blocked on Wave 11 completion)*
-- [ ] 03-12-PLAN.md — MLPnP from the paper as a relocalization solver option; attempt timing (D-15)
+- [x] 03-12-PLAN.md — MLPnP from the paper as a relocalization solver option; attempt timing (D-15)
 
 **Wave 13** *(blocked on Wave 12 completion)*
-- [ ] 03-13-PLAN.md — M6 MLPnP against P3P on corridor1 blackouts; user decides (D-15)
+- [x] 03-13-PLAN.md — M6 MLPnP against P3P on corridor1 blackouts; user decides (D-15)
 
 **Wave 14** *(blocked on Wave 13 completion)*
-- [ ] 03-14-PLAN.md — measured cap defaults; M4/M5 acceptance on corridor1, symptom first
+- [x] 03-14-PLAN.md — measured cap defaults; M4/M5 acceptance on corridor1, symptom first
 
 **Wave 15** *(blocked on Wave 14 completion)*
-- [ ] 03-15-PLAN.md — version 0.11.0 (D-17), release docs and gates (check_all, TSan, apps, conan)
+- [x] 03-15-PLAN.md — version 0.11.0 (D-17), release docs and gates (check_all, TSan, apps, conan)
+
+### Phase 03.1: Feature Mask (INSERTED)
+
+**Goal:** The caller can hand a per-frame mask with every image (one per camera for stereo) and no keypoint whose centre lies in the masked area reaches tracking or mapping, so a lawnmower can ignore grass and a car can ignore other cars.
+**Depends on:** Phase 3
+**Requirements**: TBD
+**Success Criteria** (what must be TRUE):
+  1. A frame passed with a mask yields no keypoints whose centre lies in the masked area; an optional margin also drops keypoints whose descriptor patch overlaps the mask.
+  2. Stereo takes one mask per camera (left and right); a frame without a mask behaves exactly as today (ORB golden digests unchanged).
+  3. The mask is supplied by the caller (the app runs its own segmentation); the library does not segment, and no keypoint budget is redistributed.
+  4. `check_all` is green.
+**Plans:** 0 plans
+**Notes**: Real-world-first priority (lawnmower, car projects), agreed 2026-12-03; answers in memory "feature-mask".
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 03.1 to break down)
 
 ### Phase 4: Feature Front-End and Geometry Robustness
 
@@ -316,7 +333,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 (decimal 
 |-------|----------------|--------|-----------|
 | 1. API Ownership and Lifetime Contracts | 23/23 | Complete    | 2026-10-27 |
 | 2. Loop-Closing False-Positive Rejection | 13/13 | Complete    | 2026-11-06 |
-| 3. Multi-Map and Global BA Hardening | 0/15 | Planned | - |
+| 3. Multi-Map and Global BA Hardening | 15/15 | Complete    | 2026-12-04 |
 | 4. Feature Front-End and Geometry Robustness | 0/TBD | Not started | - |
 | 5. Consumer Runtime and Platform Readiness | 0/TBD | Not started | - |
 | 6. Remote Components and Mixed-Camera Maps | 0/TBD | Not started | - |

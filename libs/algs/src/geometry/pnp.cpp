@@ -4,12 +4,14 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <utility>
 
 #include <Eigen/Dense>
 
 #include "geometry/ransac_support.h"
+#include "voyahslam/geometry/mlpnp.h"
 
 namespace voyahslam::geometry {
 
@@ -23,6 +25,8 @@ constexpr double kMaxOrthonormalityError = 1e-6;
 constexpr int kCubicNewtonIterations = 50;
 constexpr int kMinCubicNewtonIterations = 7;
 constexpr int kLambdaRefinementIterations = 5;
+// Points per MLPnP sample: the minimum for the 12-unknown linear system of non-planar scenes.
+constexpr size_t kMlpnpSampleSize = 6;
 
 // Real roots of x² + b x + c = 0 without cancellation; false when they are complex.
 bool SolveQuadratic(double b, double c, double& out_r1, double& out_r2) {
@@ -236,7 +240,12 @@ PnpResult SolvePnPRansac(const Camera& camera, const std::vector<TPoint3DF>& wor
                          const PnpOptions& options) {
     PnpResult result;
     const size_t n = world.size();
-    if (pixels.size() != n || sigmas.size() != n || n < 4) return result;
+    const bool mlpnp = options.solver == PnpSolver::Mlpnp;
+    // Points drawn per iteration: P3P takes 3 plus a 4th to pick among its candidates, MLPnP takes
+    // its 6-point minimum; the model size drives the adaptive iteration count.
+    const size_t draws = mlpnp ? kMlpnpSampleSize : 4;
+    const int model_size = mlpnp ? static_cast<int>(kMlpnpSampleSize) : 3;
+    if (pixels.size() != n || sigmas.size() != n || n < draws) return result;
     result.inlier.assign(n, false);
 
     std::vector<TPoint3DF> bearings(n);
@@ -244,6 +253,11 @@ PnpResult SolvePnPRansac(const Camera& camera, const std::vector<TPoint3DF>& wor
     for (size_t i = 0; i < n; ++i) {
         bearings[i] = camera.Unproject(pixels[i]).normalized();
         inv_sigma2[i] = 1.0 / (sigmas[i] * sigmas[i]);
+    }
+    std::vector<Eigen::Matrix3d> covariances;
+    if (mlpnp) {
+        covariances.reserve(n);
+        for (size_t i = 0; i < n; ++i) covariances.push_back(BearingCovariance(camera, pixels[i], sigmas[i]));
     }
 
     std::mt19937_64 rng(options.seed);
@@ -257,28 +271,45 @@ PnpResult SolvePnPRansac(const Camera& camera, const std::vector<TPoint3DF>& wor
     while (result.iterations < required) {
         ++result.iterations;
 
-        // Partial Fisher-Yates: the first 4 entries are a uniform distinct sample.
-        for (size_t i = 0; i < 4; ++i) {
+        // Partial Fisher-Yates: the first `draws` entries are a uniform distinct sample.
+        for (size_t i = 0; i < draws; ++i) {
             std::uniform_int_distribution<size_t> pick(i, n - 1);
             std::swap(indices[i], indices[pick(rng)]);
         }
-        const std::array<TPoint3DF, 3> sample_world{world[indices[0]], world[indices[1]], world[indices[2]]};
-        const std::array<TPoint3DF, 3> sample_bearings{bearings[indices[0]], bearings[indices[1]],
-                                                       bearings[indices[2]]};
-        if (!(sample_bearings[0].allFinite() && sample_bearings[1].allFinite() && sample_bearings[2].allFinite())) {
-            continue;
-        }
 
-        // The 4th point picks among the candidates.
-        const size_t check = indices[3];
+        std::optional<RigidTransformation> mlpnp_pose;
+        std::vector<RigidTransformation> candidates;
         const RigidTransformation* hypothesis = nullptr;
         double hypothesis_chi2 = std::numeric_limits<double>::infinity();
-        const std::vector<RigidTransformation> candidates = SolveP3P(sample_world, sample_bearings);
-        for (const RigidTransformation& T_cw : candidates) {
-            const double chi2 = PixelChi2(camera, T_cw, world[check], pixels[check], inv_sigma2[check]);
-            if (chi2 < hypothesis_chi2) {
-                hypothesis_chi2 = chi2;
-                hypothesis = &T_cw;
+        if (mlpnp) {
+            std::vector<TPoint3DF> sample_world;
+            std::vector<TPoint3DF> sample_bearings;
+            std::vector<Eigen::Matrix3d> sample_covariances;
+            for (size_t i = 0; i < draws; ++i) {
+                sample_world.push_back(world[indices[i]]);
+                sample_bearings.push_back(bearings[indices[i]]);
+                sample_covariances.push_back(covariances[indices[i]]);
+            }
+            mlpnp_pose = SolveMlpnp(sample_world, sample_bearings, sample_covariances);
+            if (mlpnp_pose.has_value()) hypothesis = &*mlpnp_pose;
+        } else {
+            const std::array<TPoint3DF, 3> sample_world{world[indices[0]], world[indices[1]], world[indices[2]]};
+            const std::array<TPoint3DF, 3> sample_bearings{bearings[indices[0]], bearings[indices[1]],
+                                                           bearings[indices[2]]};
+            if (!(sample_bearings[0].allFinite() && sample_bearings[1].allFinite() &&
+                  sample_bearings[2].allFinite())) {
+                continue;
+            }
+
+            // The 4th point picks among the candidates.
+            const size_t check = indices[3];
+            candidates = SolveP3P(sample_world, sample_bearings);
+            for (const RigidTransformation& T_cw : candidates) {
+                const double chi2 = PixelChi2(camera, T_cw, world[check], pixels[check], inv_sigma2[check]);
+                if (chi2 < hypothesis_chi2) {
+                    hypothesis_chi2 = chi2;
+                    hypothesis = &T_cw;
+                }
             }
         }
         if (hypothesis == nullptr) continue;
@@ -296,7 +327,8 @@ PnpResult SolvePnPRansac(const Camera& camera, const std::vector<TPoint3DF>& wor
             best_T_cw = *hypothesis;
             best_inliers = num_inliers;
             best_chi2 = total_chi2;
-            required = detail::AdaptiveIterations(best_inliers, n, 3, options.confidence, options.max_iterations);
+            required = detail::AdaptiveIterations(best_inliers, n, model_size, options.confidence,
+                                                  options.max_iterations);
         }
     }
 

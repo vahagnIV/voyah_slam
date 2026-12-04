@@ -13,7 +13,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -564,7 +567,7 @@ TEST(GlobalBundleAdjusterTest, RunReleasesTransactionsAtEachPoll) {
 }
 
 // A newer correction that arrives after the BA started iterating (at its
-// second poll) interrupts it too.
+// second poll, inside the first iteration since D-04) interrupts it too.
 TEST(GlobalBundleAdjusterTest, NewerCorrectionInterruptsBetweenIterations) {
     Harness harness;
     harness.SendMap(kMap);
@@ -621,6 +624,163 @@ TEST(GlobalBundleAdjusterTest, ChangesDuringRunDoNotAffectResult) {
     }
     EXPECT_EQ(results[0].point_positions, undisturbed[0].point_positions);
     EXPECT_EQ(GlobalBundleAdjusterTestAccess::MapReplica(harness.global_ba()).num_keyframes(), kNumFrames - 1);
+}
+
+// D-04, D-06: the run's should_stop (here the poll hook, the stop atomic and the inbox drain) is
+// also polled inside the LM iterations (before each linear solve and every
+// kGlobalBaAbortPollEdges edge evaluations). With 2 iterations the between-iteration polls
+// alone are 3 (before the start, after each iteration); the run still publishes its full result,
+// equal to RunGlobalBa's on the same replica.
+TEST(GlobalBundleAdjusterTest, PollsInsideIterations) {
+    const GlobalBaOptions options{.iterations = 2};
+    Harness harness(options);
+    harness.SendMap(kMap);
+    harness.SendCorrection(kMap, 1);
+    size_t polls = 0;
+    harness.global_ba().set_poll_hook([&] { ++polls; });
+    const std::vector<Result> results = harness.Run();
+    harness.global_ba().set_poll_hook({});
+
+    EXPECT_GT(polls, 3u);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(harness.global_ba().num_runs_interrupted(), 0u);
+    EXPECT_EQ(harness.global_ba().num_runs_budget_reached(), 0u);
+
+    const std::optional<GlobalBaSolution> reference =
+        RunGlobalBa(GlobalBundleAdjusterTestAccess::MapReplica(harness.global_ba()), options,
+                    [] { return false; });
+    ASSERT_TRUE(reference.has_value());
+    ASSERT_EQ(results[0].frame_poses.size(), reference->frame_poses.size());
+    for (size_t i = 0; i < results[0].frame_poses.size(); ++i) {
+        EXPECT_EQ(results[0].frame_poses[i].first, reference->frame_poses[i].first);
+        EXPECT_EQ(results[0].frame_poses[i].second.rotation(), reference->frame_poses[i].second.rotation());
+        EXPECT_EQ(results[0].frame_poses[i].second.translation(), reference->frame_poses[i].second.translation());
+    }
+    ASSERT_EQ(results[0].point_positions.size(), reference->point_positions.size());
+    for (size_t i = 0; i < results[0].point_positions.size(); ++i) {
+        EXPECT_EQ(results[0].point_positions[i].first, reference->point_positions[i].first);
+        EXPECT_EQ(results[0].point_positions[i].second, reference->point_positions[i].second);
+    }
+}
+
+// GBA-01 tracer (D-01, D-02, D-05): a run whose time budget is reached keeps the
+// poses and points of its last finished LM iteration and publishes them as a
+// normal GlobalBAFinished. A budget of 1e-9 s is reached after the first
+// iteration (at least one always completes), so the result is bitwise the
+// solution of a one-iteration run without a budget (same input, one thread, same
+// LM path); it is counted as budget reached, never as interrupted.
+TEST(GlobalBundleAdjusterTest, BudgetReachedPublishesFirstIteration) {
+    Harness harness(GlobalBaOptions{.time_budget_s = 1e-9});
+    harness.SendMap(kMap);
+    harness.SendCorrection(kMap, 1);
+    const std::vector<Result> results = harness.Run();
+
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].map_id, kMap);
+    EXPECT_EQ(results[0].map_epoch, 1u);
+    EXPECT_TRUE(results[0].priority);
+    EXPECT_EQ(harness.global_ba().num_runs_started(), 1u);
+    EXPECT_EQ(harness.global_ba().num_runs_budget_reached(), 1u);
+    EXPECT_EQ(harness.global_ba().num_runs_interrupted(), 0u);
+
+    const std::optional<GlobalBaSolution> reference =
+        RunGlobalBa(GlobalBundleAdjusterTestAccess::MapReplica(harness.global_ba()), GlobalBaOptions{.iterations = 1},
+                    [] { return false; });
+    ASSERT_TRUE(reference.has_value());
+    ASSERT_EQ(results[0].frame_poses.size(), reference->frame_poses.size());
+    for (size_t i = 0; i < results[0].frame_poses.size(); ++i) {
+        EXPECT_EQ(results[0].frame_poses[i].first, reference->frame_poses[i].first);
+        EXPECT_EQ(results[0].frame_poses[i].second.rotation(), reference->frame_poses[i].second.rotation());
+        EXPECT_EQ(results[0].frame_poses[i].second.translation(), reference->frame_poses[i].second.translation());
+    }
+    ASSERT_EQ(results[0].point_positions.size(), reference->point_positions.size());
+    for (size_t i = 0; i < results[0].point_positions.size(); ++i) {
+        EXPECT_EQ(results[0].point_positions[i].first, reference->point_positions[i].first);
+        EXPECT_EQ(results[0].point_positions[i].second, reference->point_positions[i].second);
+    }
+}
+
+// Precedence stop > superseded > budget (T-03-01): a run whose budget is reached at the poll
+// that also finds its map replaced by a new map in the inbox publishes nothing and is counted
+// as interrupted only, and no run follows. The new map arrives at poll 2 (before the first
+// linear solve, since D-04); the 1e-9 s budget cannot fire before an iteration has finished.
+TEST(GlobalBundleAdjusterTest, SupersededRunWithBudgetPublishesNothing) {
+    Harness harness(GlobalBaOptions{.time_budget_s = 1e-9});
+    harness.SendMap(kMap);
+    harness.SendCorrection(kMap, 1);
+    size_t polls = 0;
+    harness.global_ba().set_poll_hook([&] {
+        if (++polls == 2) harness.SendMap(map::MapId{2});
+    });
+    const std::vector<Result> results = harness.Run();
+    harness.global_ba().set_poll_hook({});
+
+    EXPECT_TRUE(results.empty());
+    EXPECT_EQ(polls, 2u);
+    EXPECT_EQ(harness.global_ba().num_runs_started(), 1u);
+    EXPECT_EQ(harness.global_ba().num_runs_interrupted(), 1u);
+    EXPECT_EQ(harness.global_ba().num_runs_budget_reached(), 0u);
+}
+
+// The same with a newer correction of the run's map: the run of epoch 1 is superseded (nothing
+// for it); the run it starts next, epoch 2, reaches its budget after its first iteration and
+// publishes that.
+TEST(GlobalBundleAdjusterTest, NewerCorrectionSupersedesBudgetRun) {
+    Harness harness(GlobalBaOptions{.time_budget_s = 1e-9});
+    harness.SendMap(kMap);
+    harness.SendCorrection(kMap, 1);
+    size_t polls = 0;
+    harness.global_ba().set_poll_hook([&] {
+        if (++polls == 2) harness.SendCorrection(kMap, 2, 1, 4);
+    });
+    const std::vector<Result> results = harness.Run();
+    harness.global_ba().set_poll_hook({});
+
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].map_epoch, 2u);
+    EXPECT_EQ(harness.global_ba().num_runs_started(), 2u);
+    EXPECT_EQ(harness.global_ba().num_runs_interrupted(), 1u);
+    EXPECT_EQ(harness.global_ba().num_runs_budget_reached(), 1u);
+}
+
+// A stop at the publish step discards a budget-reached run as well, and it is not counted as reached.
+TEST(GlobalBundleAdjusterTest, StoppedRunWithBudgetPublishesNothing) {
+    Harness harness(GlobalBaOptions{.time_budget_s = 1e-9});
+    harness.SendMap(kMap);
+    harness.SendCorrection(kMap, 1);
+    GlobalBundleAdjuster<Extractor>& global_ba = harness.global_ba();
+    global_ba.set_publish_hook([&] { global_ba.Stop(); });
+    const std::vector<Result> results = harness.Run();
+    global_ba.set_publish_hook({});
+
+    EXPECT_TRUE(results.empty());
+    EXPECT_EQ(global_ba.num_runs_interrupted(), 1u);
+    EXPECT_EQ(global_ba.num_runs_budget_reached(), 0u);
+}
+
+// An unreached budget is a full run: more than one iteration, not counted as reached.
+TEST(GlobalBundleAdjusterTest, UnreachedBudgetIsAFullRun) {
+    Harness harness(GlobalBaOptions{.time_budget_s = 3600.0});
+    harness.SendMap(kMap);
+    harness.SendCorrection(kMap, 1);
+    const std::vector<Result> results = harness.Run();
+
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(harness.global_ba().num_runs_budget_reached(), 0u);
+    EXPECT_EQ(harness.global_ba().num_runs_interrupted(), 0u);
+}
+
+TEST(GlobalBundleAdjusterTest, RejectsInvalidTimeBudget) {
+    for (const double budget : {std::numeric_limits<double>::quiet_NaN(), 0.0, -1.0,
+                                -std::numeric_limits<double>::infinity()}) {
+        SCOPED_TRACE(budget);
+        EXPECT_THROW(GlobalBundleAdjuster<Extractor>(GlobalBaOptions{.time_budget_s = budget}),
+                     std::invalid_argument);
+    }
+    EXPECT_NO_THROW(GlobalBundleAdjuster<Extractor>(GlobalBaOptions{.time_budget_s =
+                                                                        std::numeric_limits<double>::infinity()}));
+    EXPECT_NO_THROW(GlobalBundleAdjuster<Extractor>(GlobalBaOptions{.time_budget_s = 0.5}));
+    EXPECT_NO_THROW(GlobalBundleAdjuster<Extractor>{});
 }
 
 } // namespace

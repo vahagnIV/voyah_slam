@@ -15,6 +15,7 @@ add_library(voyah_algs
     src/features/orb/quad_tree_distributor.cpp
     src/features/orb_feature_extractor.cpp
     src/geometry/geometry.cpp
+    src/geometry/mlpnp.cpp
     src/geometry/pnp.cpp
     src/geometry/sim3_solver.cpp
     src/geometry/two_view_decomposition.cpp

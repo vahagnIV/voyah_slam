@@ -123,7 +123,7 @@ equivalent. Dependencies built for `gnu17` are reused (Conan's cppstd compatibil
 
 ## Install locally (Conan package)
 
-The package is `voyahslam/0.10.0` (options `shared`, default False, and `fPIC`). g2o first
+The package is `voyahslam/0.11.0` (options `shared`, default False, and `fPIC`). g2o first
 (once per profile and build type; see "One-time: package g2o with Conan"):
 
 ```
@@ -137,9 +137,9 @@ optimization. With `-o shared=True` the libraries are shared, and spdlog and fmt
 shared too (both are PUBLIC: static copies would end up in `libvoyah_common.so` and in the
 consumer). `shared=True` is rejected on Windows (no export macros) and together with
 `compiler.libcxx=c++_static` (see "Android"); shared libraries get versioned sonames
-(`libvoyah_slam.so.0.10`) and an `$ORIGIN` runpath.
+(`libvoyah_slam.so.0.11`) and an `$ORIGIN` runpath.
 
-A consumer (`conanfile.txt` with `[requires] voyahslam/0.10.0`, generators `CMakeDeps` and
+A consumer (`conanfile.txt` with `[requires] voyahslam/0.11.0`, generators `CMakeDeps` and
 `CMakeToolchain`) must also build with C++20: install its dependencies with
 `-pr profiles/linux-gcc13` (or `-s compiler.cppstd=gnu20`, or a profile of its own that sets
 `compiler.cppstd` to 20 / gnu20), otherwise `validate()` rejects the package:
@@ -200,7 +200,7 @@ concurrentqueue, stb; our g2o) build unpatched. `test_package` is cross-built bu
    after `conan create` of a new voyahslam version). From this repository:
 
    ```
-   conan install --requires=voyahslam/0.10.0 -g CMakeDeps \
+   conan install --requires=voyahslam/0.11.0 -g CMakeDeps \
          -pr:h profiles/android-arm64 -pr:b default \
          --output-folder=<app>/app/src/main/cpp/voyahslam-deps
    ```
@@ -289,11 +289,37 @@ build/build/Release/examples/full_slam/binocular_full_slam <dataset_root> [optio
   when the camera revisits it (ORB-SLAM3's Atlas); without it every lost map is discarded; the
   apps print the maps left and the merges at the end
 - `--no_global_ba`: with `--loop_closing`, correct loops by the essential graph only. By default a
-  global BA (ORB-SLAM3's, in its own thread) follows each loop correction; on a full corridor1 map
-  it takes up to about 85 s (stereo) and keeps one more copy of the map (peak memory about 4 GB
-  instead of 2.3 GB). The app prints "Global BA: on" only when it runs (it needs `--loop_closing`
-  and `--vocabulary`)
-- `--drop_frames a:b`: feed frames a..b (inclusive, 0-based) without features (a simulated blackout)
+  global BA (ORB-SLAM3's, in its own thread) follows each loop correction. Since 0.11.0 a global BA
+  run is bounded by a time budget (30 s by default, see `--gba_time_budget`): on a full corridor1
+  map the longest run took 30.5-35.3 s (up to about 85 s in stereo before), and a run cut by the
+  budget publishes its last finished iteration, which may not have converged. The global BA keeps
+  one more copy of the map: loop closing's peak memory is still about 2.3x (mono) and 2x (stereo)
+  of a run without it (about 2.2 / 2.9 GB on corridor1); there is no memory budget. The app prints
+  "Global BA: on" only when it runs (it needs `--loop_closing` and `--vocabulary`)
+- `--gba_time_budget=S`: the global BA time budget in seconds per run (S > 0, `inf` = unbounded).
+  Default: the library's (30 s). The run stops after the first LM iteration that finishes past the
+  budget; the stop request of `Slam::Stop()` also cuts an iteration in progress
+- `--drop_frames a:b`: feed frames a..b (inclusive, 0-based) without features (a simulated blackout).
+  May be given more than once: each range is dropped (two blackouts, for example)
+- `--keep_lost_maps`: keep a lost map of at least 10 Frames inactive (instead of discarding it) so a
+  lost Tracker can relocalize into it, without loop closing (ORB-SLAM3's Atlas; needs
+  `--vocabulary`). The Mapper then makes that map active again and sets the lost one aside. The
+  apps print "Map reactivations: N" and "Reactivation requests: N" at the end (the requests are
+  the Tracker's `RelocalizedInMap` events, the reactivations the ones the Mapper carried out).
+  Off by default
+- `--max_old_maps=N`: keep at most N inactive maps, with `--keep_lost_maps` and with
+  `--loop_closing` (N >= 1; the smallest is dropped first, the first map is protected). Default:
+  the library's (4); 0 is rejected ("Error: ...", exit 1). Each kept map stays in every replica:
+  on corridor1 a map of about 1450 Frames costs about 1.5 GB (mono) to 1.7 GB (stereo) with loop
+  closing, so a session with tight memory sets N lower
+- `--reloc_max_candidates=N`: relocalization verifies at most the N best-scoring candidate Frames
+  per attempt, across all searched maps (N >= 1). Default: the library's (16); 0 is rejected
+  ("Error: ...", exit 1)
+- `--pnp_solver=p3p|mlpnp`: the minimal PnP solver of relocalization's RANSAC: Lambda Twist P3P
+  (the default) or MLPnP (written from the paper; 6 points, bearing covariances). Anything else
+  prints the usage and exits with 1. Without the flag the library's default applies. The Tracker's
+  debug lines for each relocalization attempt end in `in X ms`, so the two solvers can be compared
+  on blackout runs (`--drop_frames`; `docs/DESIGN.md` "MLPnP study (Phase 3, M6)")
 - `--loop_csv <file>`: with `--loop_closing`, write the loop diagnosis as CSV: one row per loop or
   merge candidate the LoopCloser evaluated (`candidate`, with the counts of every gate it reached,
   the drift residual and the gate that rejected it), per published loop (`detected`) and per
@@ -327,10 +353,18 @@ build/build/Release/tools/convert_vocabulary/convert_vocabulary ORBvoc.txt ORBvo
 build/build/Release/examples/full_slam/monocular_full_slam <dataset_root> --vocabulary ORBvoc.bin
 ```
 
-`convert_vocabulary` reloads the binary and verifies it against the text. Its licence terms are
-not settled (`docs/TODO.md`), so do not commit or redistribute it. The DBoW2 equivalence test
+`convert_vocabulary` reloads the binary and verifies it against the text. The vocabulary's
+licence terms are not settled (`docs/TODO.md`), so do not commit or redistribute it. The DBoW2 equivalence test
 (ctest label `vocabulary`) runs only when `VOYAHSLAM_ORBVOC` points to `ORBvoc.txt`:
 
 ```
 VOYAHSLAM_ORBVOC=/path/to/ORBvoc.txt ctest --test-dir build/build/Release -L vocabulary
 ```
+
+## License
+
+voyahslam is free software under the GNU General Public License, version 3 or (at your option)
+any later version (`GPL-3.0-or-later`): see `LICENSE`. Part of the ORB extractor is derived from
+ORB-SLAM3 (GPLv3), which is why the whole library is GPL. Code derived from OpenCV, FAST and
+DBoW2 keeps its original notice; `THIRD_PARTY_NOTICES.md` lists every source and the licences of
+the linked libraries. The Conan package ships both files under `licenses/`.

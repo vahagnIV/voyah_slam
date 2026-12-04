@@ -7,6 +7,7 @@ add_library(voyah_common
     src/geometry/distortion_models/dummy_distortion_model.cpp
     src/geometry/distortion_models/kannala_brandt_distortion_model.cpp
     src/logging/logger.cpp
+    src/logging/memory_usage.cpp
     src/map/covisibility_index.cpp
 )
 

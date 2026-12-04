@@ -67,6 +67,10 @@ struct Captured {
     std::vector<map::MapPointId> visible_points;
     std::vector<map::FrameId> local_frames;
     uint32_t map_epoch = 0;
+    // RelocalizedInMap: map_id is the map the Tracker is lost in, this the map
+    // it relocalized in; frame_id is the Frame it relocalized against, num_inliers
+    // the relocalization's.
+    map::MapId target_map{0};
 };
 
 inline size_t FrameIndexOf(double timestamp) {
@@ -165,6 +169,13 @@ protected:
                 const auto& lost = static_cast<const events::TrackingLost&>(*event);
                 c.timestamp = lost.timestamp;
                 c.final = lost.final;
+            } else if (event->type == events::EventType::RelocalizedInMap) {
+                const auto& relocalized = static_cast<const events::RelocalizedInMap&>(*event);
+                c.target_map = relocalized.target_map;
+                c.frame_id = relocalized.frame;
+                c.timestamp = relocalized.timestamp;
+                c.num_inliers = relocalized.num_inliers;
+                c.priority = relocalized.priority;
             }
             captured.push_back(c);
         }

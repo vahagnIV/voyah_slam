@@ -325,6 +325,47 @@ TEST(EventSystemTest, LoopRejectedTypeTag) {
     EXPECT_FALSE(rejected.evaluated);
 }
 
+TEST(EventSystemTest, RelocalizedInMapTypeTag) {
+    static_assert(static_cast<uint8_t>(EventType::RelocalizedInMap) < static_cast<uint8_t>(EventType::TrackingLost),
+                  "TrackingLost stays the last EventType: consumers size per-type tables by it");
+    static_assert(static_cast<uint8_t>(EventType::RelocalizedInMap) > static_cast<uint8_t>(EventType::LoopCandidates),
+                  "RelocalizedInMap sits directly before TrackingLost");
+
+    const auto defaults = std::make_shared<RelocalizedInMap>();
+    EXPECT_EQ(defaults->type, EventType::RelocalizedInMap);
+    EXPECT_EQ(defaults->map_id, map::MapId{0});
+    EXPECT_EQ(defaults->target_map, map::MapId{0});
+    EXPECT_EQ(defaults->frame, map::FrameId{0});
+    EXPECT_EQ(defaults->timestamp, 0.0);
+    EXPECT_EQ(defaults->num_inliers, 0u);
+    EXPECT_FALSE(defaults->priority);
+
+    auto event = std::make_shared<RelocalizedInMap>();
+    event->map_id = map::MapId{2};
+    event->target_map = map::MapId{1};
+    event->frame = map::FrameId{37};
+    event->timestamp = 12.5;
+    event->num_inliers = 64;
+    const Event* const sent = event.get();
+
+    Observable observable;
+    AsyncObserver observer;
+    auto subscription = observable.ConnectAsync(observer);
+    observable.Notify(std::move(event));
+
+    auto listener = observer.GetListener();
+    const EventPtr got = listener.GetNextEvent();
+    ASSERT_NE(got, nullptr);
+    EXPECT_EQ(got.get(), sent);
+    ASSERT_EQ(got->type, EventType::RelocalizedInMap);
+    const auto& relocalized = static_cast<const RelocalizedInMap&>(*got);
+    EXPECT_EQ(relocalized.map_id, map::MapId{2});
+    EXPECT_EQ(relocalized.target_map, map::MapId{1});
+    EXPECT_EQ(relocalized.frame, map::FrameId{37});
+    EXPECT_EQ(relocalized.timestamp, 12.5);
+    EXPECT_EQ(relocalized.num_inliers, 64u);
+}
+
 TEST(EventSystemTest, FrameTrackedTypeTag) {
     const auto event = std::make_shared<OrbFrameTracked>();
     EXPECT_EQ(event->type, EventType::FrameTracked);

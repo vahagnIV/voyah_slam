@@ -53,7 +53,8 @@ public:
     // vocabulary and `loop_closer_options.enabled` (off by default). Global BA after each loop
     // correction exists only with loop closing in effect (a vocabulary and
     // `loop_closer_options.enabled`) and `global_ba_options.enabled` (on by default): otherwise
-    // no GlobalBundleAdjuster is created.
+    // no GlobalBundleAdjuster is created. Without loop closing a lost map is discarded unless
+    // `mapper_options.atlas.keep_lost_maps` keeps it (to be relocalized into).
     explicit Slam(mapping::MapperOptions mapper_options = {},
                   tracking::TrackerOptions tracker_options = {},
                   std::shared_ptr<const typename TMapper::TVocabulary> vocabulary = nullptr,

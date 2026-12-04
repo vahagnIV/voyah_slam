@@ -17,6 +17,7 @@ voyah_add_test_binary(voyah_common_tests
         geometry/sim3_test.cpp
         images/image_test.cpp
         logging/logger_test.cpp
+        logging/memory_usage_test.cpp
         map/covisibility_index_test.cpp
         map/frame_test.cpp
         map/id_types_test.cpp

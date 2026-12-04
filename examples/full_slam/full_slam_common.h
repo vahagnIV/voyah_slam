@@ -27,6 +27,7 @@
 #include <voyahslam/events/loop_candidates.h>
 #include <voyahslam/events/loop_detected.h>
 #include <voyahslam/events/loop_rejected.h>
+#include <voyahslam/geometry/pnp.h>
 #include <voyahslam/mapping/map_follower.h>
 #include <voyahslam/mapping/map_snapshot.h>
 #include <voyahslam/mapping/mapper.h>
@@ -63,9 +64,27 @@ struct Options {
     // Global BA after each loop correction (on with loop closing; the flag
     // compares the essential graph alone with it followed by global BA).
     bool global_ba = true;
+    // Time budget of one global BA run in seconds (GlobalBaOptions::time_budget_s); empty: the flag
+    // was not given and the library's default applies (infinity is a value: no budget).
+    std::optional<double> gba_time_budget_s;
     // Frames fed as measurements without features, at their own timestamps
-    // (a simulated camera blackout); empty: none.
-    std::optional<FrameRange> drop_frames;
+    // (a simulated camera blackout); one range per --drop_frames, empty: none.
+    std::vector<FrameRange> drop_frames;
+    // Atlas (ATLAS-01): keep a lost map of enough Frames inactive, so a lost
+    // Tracker can relocalize into it (AtlasOptions::keep_lost_maps; off in the
+    // library). max_old_maps and reloc_max_candidates are empty when the flag
+    // was not given: the library's defaults then apply.
+    bool keep_lost_maps = false;
+    std::optional<size_t> max_old_maps;          // AtlasOptions::max_old_maps
+    std::optional<size_t> reloc_max_candidates;  // RelocalizationOptions::max_candidates
+    // Minimal PnP solver of relocalization (D-15 comparison); empty: the library's default (P3P).
+    std::optional<geometry::PnpSolver> pnp_solver;  // RelocalizationOptions::pnp_solver
+
+    // True if `frame` lies in any of the --drop_frames ranges.
+    [[nodiscard]] bool Drops(size_t frame) const {
+        return std::any_of(drop_frames.begin(), drop_frames.end(),
+                           [frame](const FrameRange& range) { return range.Contains(frame); });
+    }
     // Loop diagnosis: every loop / merge candidate, detection and Mapper
     // rejection as one CSV row (needs loop closing); empty: none.
     std::filesystem::path loop_csv;
@@ -93,14 +112,46 @@ inline std::optional<FrameRange> ParseFrameRange(const std::string& text) {
     return range;
 }
 
+// A non-negative integer of decimal digits only; nullopt for anything else (a sign, a blank, a
+// number too large for size_t).
+inline std::optional<size_t> ParseCount(const std::string& text) {
+    if (text.empty() || !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        return std::nullopt;
+    }
+    try {
+        return std::stoul(text);
+    } catch (const std::exception&) {
+        return std::nullopt;  // out of range
+    }
+}
+
+// A time budget in seconds: the whole text must be a number above zero ("10s" and "0" are
+// rejected; "inf" is accepted and means unbounded); nullopt for anything else, NaN included.
+inline std::optional<double> ParseTimeBudget(const std::string& text) {
+    if (text.empty()) return std::nullopt;
+    size_t used = 0;
+    double value = 0.0;
+    try {
+        value = std::stod(text, &used);
+    } catch (const std::exception&) {
+        return std::nullopt;  // not a number, or out of range
+    }
+    if (used != text.size() || !(value > 0.0)) return std::nullopt;
+    return value;
+}
+
 // Usage: <program> <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]
 //                  [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]
-//                  [--no_global_ba] [--drop_frames a:b] [--loop_csv <file>] [--loop_dry_run]
+//                  [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]
+//                  [--max_old_maps=N] [--reloc_max_candidates=N] [--pnp_solver=p3p|mlpnp]
+//                  [--loop_csv <file>] [--loop_dry_run]
 inline Options ParseOptions(int argc, char** argv) {
     auto usage = [argv]() {
         std::cerr << "Usage: " << argv[0] << " <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]"
                   << " [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]"
-                  << " [--no_global_ba] [--drop_frames a:b] [--loop_csv <file>] [--loop_dry_run]\n"
+                  << " [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]"
+                  << " [--max_old_maps=N] [--reloc_max_candidates=N] [--pnp_solver=p3p|mlpnp]"
+                  << " [--loop_csv <file>] [--loop_dry_run]\n"
                   << "  --rate=R                  playback speed (1 = real time, 0 = as fast as possible)\n"
                   << "  --max-frames=N            stop after N frames\n"
                   << "  --show                    show frames with keypoints (q / Esc to quit)\n"
@@ -109,7 +160,16 @@ inline Options ParseOptions(int argc, char** argv) {
                   << "  --vocabulary <file.bin>   bag-of-words vocabulary (binary, see convert_vocabulary)\n"
                   << "  --loop_closing            enable loop closing (needs --vocabulary; off by default)\n"
                   << "  --no_global_ba            no global BA after a loop correction (essential graph only)\n"
-                  << "  --drop_frames a:b         feed frames a..b (inclusive, 0-based) without features\n"
+                  << "  --gba_time_budget=S       global BA time budget in seconds per run (default: the library's)\n"
+                  << "  --drop_frames a:b         feed frames a..b (inclusive, 0-based) without features;"
+                  << " may be given more than once\n"
+                  << "  --keep_lost_maps          keep a lost map of enough Frames inactive, so a lost Tracker can"
+                  << " relocalize into it (default: discard it)\n"
+                  << "  --max_old_maps=N          most inactive maps kept at a time, N >= 1 (default: the library's)\n"
+                  << "  --reloc_max_candidates=N  relocalization candidates verified per attempt, N >= 1"
+                  << " (default: the library's)\n"
+                  << "  --pnp_solver=p3p|mlpnp    minimal PnP solver of relocalization: Lambda Twist P3P or MLPnP"
+                  << " (default: the library's, p3p)\n"
                   << "  --loop_csv <file>         write loop candidates, detections and rejections (CSV; needs --loop_closing)\n"
                   << "  --loop_dry_run            measurement mode: attempt every loop and merge correction, measure,"
                   << " discard (needs --loop_closing)\n";
@@ -138,6 +198,9 @@ inline Options ParseOptions(int argc, char** argv) {
             options.loop_closing = true;
         } else if (arg == "--no_global_ba") {
             options.global_ba = false;
+        } else if (arg.rfind("--gba_time_budget=", 0) == 0) {
+            options.gba_time_budget_s = ParseTimeBudget(arg.substr(18));
+            if (!options.gba_time_budget_s) usage();  // not a number, trailing text, or not above zero
         } else if (arg == "--loop_csv" && i + 1 < argc) {
             options.loop_csv = argv[++i];
         } else if (arg.rfind("--loop_csv=", 0) == 0) {
@@ -146,8 +209,27 @@ inline Options ParseOptions(int argc, char** argv) {
             options.loop_dry_run = true;
         } else if (arg == "--drop_frames" || arg.rfind("--drop_frames=", 0) == 0) {
             if (arg == "--drop_frames" && i + 1 >= argc) usage();
-            options.drop_frames = ParseFrameRange(arg == "--drop_frames" ? argv[++i] : arg.substr(14));
-            if (!options.drop_frames) usage();
+            const std::optional<FrameRange> range =
+                ParseFrameRange(arg == "--drop_frames" ? argv[++i] : arg.substr(14));
+            if (!range) usage();
+            options.drop_frames.push_back(*range);
+        } else if (arg == "--keep_lost_maps") {
+            options.keep_lost_maps = true;
+        } else if (arg.rfind("--max_old_maps=", 0) == 0) {
+            options.max_old_maps = ParseCount(arg.substr(15));
+            if (!options.max_old_maps) usage();
+        } else if (arg.rfind("--reloc_max_candidates=", 0) == 0) {
+            options.reloc_max_candidates = ParseCount(arg.substr(23));
+            if (!options.reloc_max_candidates) usage();
+        } else if (arg.rfind("--pnp_solver=", 0) == 0) {
+            const std::string name = arg.substr(13);
+            if (name == "p3p") {
+                options.pnp_solver = geometry::PnpSolver::LambdaTwistP3P;
+            } else if (name == "mlpnp") {
+                options.pnp_solver = geometry::PnpSolver::Mlpnp;
+            } else {
+                usage();  // anything else
+            }
         } else if (arg.rfind("--", 0) == 0 || !options.dataset.empty()) {
             usage();
         } else {

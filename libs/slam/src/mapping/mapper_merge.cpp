@@ -19,6 +19,7 @@
 #include <vector>
 #include <voyahslam/features/instantiation.h>
 #include <voyahslam/geometry/sim3.h>
+#include <voyahslam/logging/memory_usage.h>
 #include <voyahslam/map/absorbed_point_ids.h>
 #include <voyahslam/mapping/mapper.h>
 #include <voyahslam/optimization/bundle_adjustment.h>
@@ -104,9 +105,12 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
     const size_t num_target_frames = num_keyframes(target_id);
     const size_t num_target_points = target_live.map_points.size();
     const size_t num_absorbed_points = absorbed_live.map_points.size();
+    // D-07: the process's memory before the work copy, right after it and after the verdict.
+    const MemoryUsage memory_before = CurrentMemoryUsage();
     std::optional<MergeWorkingCopy> work;
     work.emplace(*this, absorbed_id, target_id);
     const double copy_ms = work->copy_ms();
+    const MemoryUsage memory_copied = CurrentMemoryUsage();
     const std::vector<std::optional<map::MapPointId>> new_ids = AbsorbMap(work->absorbed(), work->target());
     work->SwitchToTarget();
     // Each window's own health before anything is joined (the windows share no
@@ -152,6 +156,8 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
                           FindKeyFrame(frame)->measurement());
     };
     const std::optional<events::LoopRejectionReason> verdict = Verdict(weld);
+    log_->info("Merge work copy memory: before {}, copied {}, verified {}", ToString(memory_before),
+               ToString(memory_copied), ToString(CurrentMemoryUsage()));
     const bool dry_run = options_.loop.dry_run;
     if (verdict || dry_run) {
         // Dropped, or only measured (a dry run discards whatever the verdict was).
@@ -205,6 +211,9 @@ void Mapper<TFeatureExtractor>::OnMergeDetected(const events::LoopDetected& even
     }
     FinishCorrection(*merged);
     work->Commit();  // the target copy is the target map, the absorbed map is gone
+    if (base_map_ == absorbed_id) {
+        base_map_ = target_id;  // the target inherits the protection (D-14)
+    }
     num_keyframes_.store(num_keyframes(target_id), std::memory_order_release);
     num_map_points_.store(Active().map_points.size(), std::memory_order_release);
     num_merges_.fetch_add(1, std::memory_order_acq_rel);
