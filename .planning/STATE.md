@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 4
-current_phase_name: Feature Front-End and Geometry Robustness
+current_phase: "3.1"
+current_phase_name: Feature Mask
 status: planning
 stopped_at: Phase 03 complete, ready to plan Phase 4
-last_updated: "2026-12-04T05:54:36.771Z"
+last_updated: "2026-12-04T05:55:04.462Z"
 last_activity: 2026-12-04
-last_activity_desc: Phase 03 complete, transitioned to Phase 4
-state_head: 6adc497cbd61dec2d1060c4e543b409babd52d2f
+last_activity_desc: Phase 03 complete; Phase 3.1 Feature Mask inserted
+state_head: 9fea118a2757685f54dfeed13f74cf0ff53c694d
 progress:
-  total_phases: 7
+  total_phases: 8
   completed_phases: 3
   total_plans: 51
   completed_plans: 51
-  percent: 43
+  percent: 38
 ---
 
 # Project State
@@ -23,16 +23,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-06)
 
 **Core value:** ORB-SLAM3-class accuracy on real sequences (TUM-VI corridor, mono and stereo) delivered through a lock-free, replica-per-thread, event-only architecture.
-**Current focus:** Phase 03 — Multi-Map and Global BA Hardening
+**Current focus:** Phase 03.1 — Feature Mask
 
 ## Current Position
 
-Phase: 4 — Feature Front-End and Geometry Robustness
+Phase: 3.1 — Feature Mask
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-04 — Phase 03 complete, transitioned to Phase 4
+Last activity: 2026-12-04 — Phase 03 complete; Phase 3.1 Feature Mask inserted
 
-Progress: [████░░░░░░] 43%
+Progress: [████░░░░░░] 38%
 
 ## Performance Metrics
 
@@ -201,6 +201,10 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 - [All] No `.planning/config.json` existed: standard granularity and sequential phase ids were assumed.
 - 02-10: SlamTest.StereoGlobalBaRefinesLoop (synthetic stereo seed 3) fails at the default share bar 0.13 (true loop share 0.139-0.171); user decision needed on bar or scene (deferred-items.md)
 - 03-15 gate (resolved 2026-12-03): SlamTest.StereoRelocalizesAfterBlackout failed in 4 full check_all runs right after a 6.5 h suspend; a quiet re-run at 4623d9d passed 981 of 981. Timing sensitivity stays a TODO item.
+
+### Roadmap Evolution
+
+- Phase 3.1 inserted after Phase 3: Feature mask for real-world projects (lawnmower grass, other cars); real-world-first priority (URGENT)
 
 ## Deferred Items
 
