@@ -258,3 +258,91 @@ TEST(OrbMaskTest, MarginIsClippedAtTheBorderAndCannotOverflow) {
     EXPECT_TRUE(SameFeatures(extractor.DetectAndExtract(image, kFeatures, workspace, zero, kHuge),
                              baseline));
 }
+
+TEST(OrbMaskTest, FullyMaskedFrameReturnsNoFeatures) {
+    const OrbFeatureExtractor extractor;
+    const images::TWorkingImage image = MakeNoiseImage(kSize, 7);
+    const images::TImageU8Gray all = MakeMask(kSize, kSize, 255, 0, 0, kSize, kSize);
+    const Features baseline = extractor.DetectAndExtract(image, kFeatures);
+
+    Workspace workspace;
+    for (const unsigned margin : {0u, 5u}) {
+        const Features result = extractor.DetectAndExtract(image, kFeatures, workspace, all, margin);
+        EXPECT_EQ(result.points().rows(), 2);
+        EXPECT_EQ(result.points().cols(), 0) << "margin " << margin;
+        EXPECT_EQ(result.strengths().cols(), 0);
+        EXPECT_EQ(result.angles().cols(), 0);
+        EXPECT_EQ(result.levels().cols(), 0);
+        EXPECT_EQ(result.descriptors().rows(), OrbFeatureExtractor::DescriptorSize);
+        EXPECT_EQ(result.descriptors().cols(), 0);
+    }
+    // The same workspace is still usable.
+    EXPECT_TRUE(SameFeatures(extractor.DetectAndExtract(image, kFeatures, workspace), baseline));
+}
+
+TEST(OrbMaskTest, StridedMaskViewEqualsCompactMask) {
+    const OrbFeatureExtractor extractor;
+    const images::TWorkingImage image = MakeNoiseImage(kSize, 7);
+    const images::TImageU8Gray compact = MakeBlockMask(kSize);
+
+    // A 522x522 parent: 255 outside [5, 517)^2, the compact mask inside at offset (5, 5). A read
+    // with the wrong row pitch would hit the 255 border.
+    constexpr unsigned kBorder = 5;
+    images::TImageU8Gray parent(kSize + 2 * kBorder, kSize + 2 * kBorder);
+    for (unsigned y = 0; y < parent.Height(); ++y)
+        for (unsigned x = 0; x < parent.Width(); ++x) {
+            const bool inside = x >= kBorder && x < kBorder + kSize && y >= kBorder &&
+                                y < kBorder + kSize;
+            parent.Set(y, x, 0, inside ? compact.At(y - kBorder, x - kBorder, 0) : 255);
+        }
+    const images::TImageU8Gray view(parent, kBorder, kBorder, kSize, kSize);
+    ASSERT_NE(view.Stride(), view.Width());
+
+    Workspace workspace;
+    for (const unsigned margin : {0u, 10u}) {
+        EXPECT_TRUE(SameFeatures(extractor.DetectAndExtract(image, kFeatures, workspace, view, margin),
+                                 extractor.DetectAndExtract(image, kFeatures, workspace, compact, margin)))
+            << "margin " << margin;
+    }
+}
+
+TEST(OrbMaskTest, StereoIsTwoIndependentCalls) {
+    const OrbFeatureExtractor extractor;
+    const images::TWorkingImage left = MakeNoiseImage(kSize, 11);
+    const images::TWorkingImage right = MakeNoiseImage(kSize, 12);
+    const images::TImageU8Gray left_mask = MakeMask(kSize, kSize, 255, 0, 0, kSize / 2, kSize);
+    const images::TImageU8Gray right_mask = MakeMask(kSize, kSize, 255, 0, 0, kSize, kSize / 4);
+
+    const Features left_alone = extractor.DetectAndExtract(left, kFeatures, left_mask);
+    const Features right_alone = extractor.DetectAndExtract(right, kFeatures, right_mask);
+    const Features right_baseline = extractor.DetectAndExtract(right, kFeatures);
+    ASSERT_GT(left_alone.points().cols(), 0);
+    ASSERT_GT(right_alone.points().cols(), 0);
+
+    Workspace left_workspace, right_workspace;
+    for (int round = 0; round < 2; ++round) {
+        EXPECT_TRUE(SameFeatures(
+            extractor.DetectAndExtract(left, kFeatures, left_workspace, left_mask), left_alone))
+            << "round " << round;
+        EXPECT_TRUE(SameFeatures(
+            extractor.DetectAndExtract(right, kFeatures, right_workspace, right_mask), right_alone))
+            << "round " << round;
+    }
+    // The left mask has no effect on the right camera's result.
+    EXPECT_TRUE(SameFeatures(right_alone, Expected(right_baseline, right_mask)));
+}
+
+TEST(OrbMaskTest, AnyNonzeroValueIsMasked) {
+    const OrbFeatureExtractor extractor;
+    const images::TWorkingImage image = MakeNoiseImage(kSize, 7);
+
+    Workspace workspace;
+    const Features reference =
+        extractor.DetectAndExtract(image, kFeatures, workspace, MakeBlockMask(kSize, 255));
+    for (const uint8_t value : {uint8_t{1}, uint8_t{7}, uint8_t{128}}) {
+        EXPECT_TRUE(SameFeatures(
+            extractor.DetectAndExtract(image, kFeatures, workspace, MakeBlockMask(kSize, value)),
+            reference))
+            << "value " << int{value};
+    }
+}

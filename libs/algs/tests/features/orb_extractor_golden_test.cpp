@@ -113,3 +113,25 @@ TEST(OrbExtractorGoldenTest, Corridor1OutputUnchanged) {
     EXPECT_FALSE(std::getline(actual_lines, actual_line)) << "more lines than the golden";
     EXPECT_EQ(lines, kNumFrames * extractor.num_levels());
 }
+
+// D-03 on real frames: an all-zero mask takes the masked path with nothing masked and must give
+// the unmasked result bit for bit.
+TEST(OrbExtractorGoldenTest, Corridor1AllZeroMaskEqualsNoMask) {
+    const auto frames = test::Corridor1SampleFrames(kNumFrames);
+    if (!test::Corridor1Present()) GTEST_SKIP() << "corridor1 dataset not found";
+    ASSERT_GE(frames.size(), kNumFrames)
+        << "corridor1 dataset at " << test::Corridor1Cam0Dir() << " is present but has too few frames";
+
+    OrbFeatureExtractor extractor;
+    for (const auto& path : frames) {
+        const auto image = test::ReadFrame(path);
+        images::TImageU8Gray zero_mask(image.Width(), image.Height());
+        for (unsigned y = 0; y < zero_mask.Height(); ++y)
+            for (unsigned x = 0; x < zero_mask.Width(); ++x) zero_mask.Set(y, x, 0, 0);
+        const auto plain = extractor.DetectAndExtract(image, kNumFeatures);
+        const auto masked = extractor.DetectAndExtract(image, kNumFeatures, zero_mask);
+        EXPECT_EQ(Digest(path.filename().string(), masked, extractor.num_levels()),
+                  Digest(path.filename().string(), plain, extractor.num_levels()));
+        EXPECT_EQ(masked.points().cols(), plain.points().cols());
+    }
+}
