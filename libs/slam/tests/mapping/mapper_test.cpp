@@ -3076,6 +3076,36 @@ TEST_F(MapperReactivationTest, NewFrameInReactivatedMapGetsItsSlot) {
     ExpectReplicaMirrorsAtlas();
 }
 
+// CR-01 of the Phase 3 review: the Tracker's wait timed out, so its final loss
+// of map 2 follows the request in the inbox. The Mapper reactivates map 1 and
+// ignores the stale loss of map 2; the Tracker then announces the loss again
+// for the map it adopted, and that one ends the Mapping state: nothing else
+// would, and the Tracker would stay Lost for the rest of the run.
+TEST_F(MapperReactivationTest, ReannouncedLossAfterLateReactivationRestartsInitialization) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2, active
+    ASSERT_FALSE(HasFatalFailure());
+
+    PublishRelocalizedInMap(2, 1, first.frame_id, 5.0);
+    PublishTrackingLost(2, 5.5);  // the timed-out wait's loss: stale once map 1 is active
+    Drain();
+    const std::vector<Published> answered = TakeCaptured();
+    ASSERT_EQ(answered.size(), 1u);  // the reactivation only
+    ExpectReactivation(answered[0], 1);
+    EXPECT_EQ(mapper_.state(), MapperState::Mapping);  // the stuck state
+    EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{1});
+
+    PublishTrackingLost(1, 5.5);  // the Tracker's re-announcement for the adopted map
+    Drain();
+    const std::vector<Published> lost = TakeCaptured();
+    ASSERT_EQ(lost.size(), 1u);
+    EXPECT_FALSE(lost[0].active_map.has_value());
+    EXPECT_FALSE(MapperTestAccess::ActiveMap(mapper_).has_value());
+    EXPECT_EQ(mapper_.state(), MapperState::Initializing);
+    ExpectReplicaMirrorsAtlas();
+}
+
 // A FrameTracked of the lost map that is queued behind nothing but before the
 // request in the same batch is superseded, like one before a final loss.
 TEST_F(MapperReactivationTest, SupersedesQueuedFrameTrackedOfLostMap) {

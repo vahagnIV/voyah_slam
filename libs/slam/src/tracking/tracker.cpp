@@ -136,7 +136,17 @@ void Tracker<TFeatureExtractor>::ApplyEvent(const events::Event& event) {
     if (merge && active == transaction.map_id) {
         FollowMerge(*previous);
     } else if (active && active != previous) {
+        const bool reactivation = !transaction.new_map && state() == TrackerState::Lost;
         AdoptMap(*active);
+        if (reactivation) {
+            // The reactivation overtook the final TrackingLost of the map this
+            // Tracker gave up (its wait for the answer timed out): the Mapper
+            // read the request first, made the target active, and ignored
+            // that loss as stale. It is announced again for the map adopted
+            // now, as after a merge, or nothing would end the loss.
+            log_->info("Lost when map {} was reactivated: final loss announced again", active->value);
+            PublishTrackingLost(final_lost_at_, /*final=*/true);
+        }
     } else if (merge) {
         // A merge of the active map that leaves no map active (the Mapper
         // never sends one): nothing is followed; the last frame's ids are M's,

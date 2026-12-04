@@ -1679,6 +1679,48 @@ TEST_F(TrackerAtlasTest, TimeoutWhileAwaitingGoesLost) {
     EXPECT_EQ(tracker_.num_reactivation_requests(), 1u);
 }
 
+// CR-01 of the Phase 3 review: the wait timed out (the final loss of map A was
+// published) and the Mapper's answer, which it sent before it read that loss,
+// arrives afterwards. The Mapper ignored the loss as stale (A was no longer
+// active); the Tracker, Lost, adopts B and must announce the loss again for B,
+// or the Mapper stays Mapping and nothing ends the loss.
+TEST_F(TrackerAtlasTest, LostTrackerReannouncesLossAfterLateReactivation) {
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    RequestOldMap();
+    ASSERT_FALSE(HasFatalFailure());
+    const double timeout = RelocalizationOptions{}.recently_lost_seconds;
+    const auto lost = LoseAt(kLostAt + timeout);
+    ASSERT_EQ(lost.size(), 1u);
+    ASSERT_TRUE(lost[0].final);
+    ASSERT_EQ(lost[0].map_id, kLostMap);
+    ASSERT_EQ(tracker_.state(), TrackerState::Lost);
+    ASSERT_TRUE(TakeCaptured().empty());
+
+    InjectReactivation(kOldMap);
+
+    EXPECT_EQ(tracker_.current_map_id(), kOldMap);
+    EXPECT_EQ(tracker_.state(), TrackerState::Lost);
+    const std::vector<Captured> announced = TakeCaptured();
+    ASSERT_EQ(announced.size(), 1u);
+    EXPECT_EQ(announced[0].type, events::EventType::TrackingLost);
+    EXPECT_TRUE(announced[0].final);
+    EXPECT_EQ(announced[0].map_id, kOldMap);
+    EXPECT_DOUBLE_EQ(announced[0].timestamp, kLostAt + timeout);
+}
+
+// The reactivation arrives while the Tracker still waits (the ordinary
+// answer): no loss is announced.
+TEST_F(TrackerAtlasTest, ReactivationWhileAwaitingAnnouncesNoLoss) {
+    LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
+    ASSERT_FALSE(HasFatalFailure());
+    RequestOldMap();
+    ASSERT_FALSE(HasFatalFailure());
+    InjectReactivation(kOldMap);
+    EXPECT_EQ(tracker_.state(), TrackerState::RecentlyLost);
+    EXPECT_TRUE(TakeCaptured().empty());
+}
+
 TEST_F(TrackerAtlasTest, OtherActiveMapChangeResumesAttempts) {
     LoseWithOldMap(MinFrames() + 1, MinFrames() + 1);
     ASSERT_FALSE(HasFatalFailure());
