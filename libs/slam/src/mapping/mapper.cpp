@@ -97,13 +97,18 @@ void Mapper<TFeatureExtractor>::MarkSupersededFrameTracked() {
     // Maps with a FrameTracked, final TrackingLost or RelocalizedInMap (the
     // Tracker leaves its map) later in the batch; a batch rarely spans more
     // than one or two maps. A non-final TrackingLost keeps the map, so it
-    // supersedes nothing.
+    // supersedes nothing. A RelocalizedInMap counts only if the Mapper will
+    // honour it (CanReactivate, judged on the state at the start of the
+    // batch): one it rejects leaves the map active and its earlier
+    // FrameTracked, keyframe candidates among them, are still needed.
     std::vector<map::MapId> later;
     for (size_t i = batch_.size(); i-- > 0;) {
         const events::Event& event = *batch_[i];
-        const bool final_lost = (event.type == events::EventType::TrackingLost &&
-                                 static_cast<const events::TrackingLost&>(event).final) ||
-                                event.type == events::EventType::RelocalizedInMap;
+        const bool final_lost =
+            (event.type == events::EventType::TrackingLost &&
+             static_cast<const events::TrackingLost&>(event).final) ||
+            (event.type == events::EventType::RelocalizedInMap &&
+             CanReactivate(static_cast<const events::RelocalizedInMap&>(event)));
         if (event.type != events::EventType::FrameTracked && !final_lost) {
             continue;
         }
@@ -243,6 +248,11 @@ void Mapper<TFeatureExtractor>::OnTrackingLost(const events::TrackingLost& event
     initializer_.Reset();
     SetState(MapperState::Initializing);
     observable_.Notify(std::move(transaction));
+}
+
+template <typename TFeatureExtractor>
+bool Mapper<TFeatureExtractor>::CanReactivate(const events::RelocalizedInMap& event) const {
+    return IsActive(event.map_id) && event.target_map != event.map_id && maps_.contains(event.target_map);
 }
 
 template <typename TFeatureExtractor>

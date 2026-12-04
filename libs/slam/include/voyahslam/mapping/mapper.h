@@ -535,7 +535,8 @@ private:
     };
 
     // Marks in superseded_ each FrameTracked of batch_ that is followed in the
-    // batch by a FrameTracked or a final TrackingLost of the same map.
+    // batch by a FrameTracked, a final TrackingLost or a RelocalizedInMap the
+    // Mapper will honour (CanReactivate) of the same map.
     void MarkSupersededFrameTracked();
     void ApplyEvent(const events::Event& event);
     // A superseded FrameTracked: counted in the backlog, and its visible and
@@ -560,6 +561,9 @@ private:
     // the target (active_map = target, removed_maps = the maps dropped) tells
     // every replica.
     void OnRelocalizedInMap(const events::RelocalizedInMap& event);
+    // True when OnRelocalizedInMap would act on `event` now: its map_id is the
+    // active map and the target is another live map.
+    [[nodiscard]] bool CanReactivate(const events::RelocalizedInMap& event) const;
     // Sets the active map aside: keeps it inactive when it has at least
     // atlas.min_frames_to_keep Frames, else discards it; leaves no map active.
     // Then, while more than atlas.max_old_maps maps are inactive, discards the

@@ -3137,6 +3137,30 @@ TEST_F(MapperReactivationTest, SupersedesQueuedFrameTrackedOfLostMap) {
     ExpectReplicaMirrorsAtlas();
 }
 
+// IN-01 of the Phase 3 review: a request the Mapper rejects leaves the map
+// active, so a FrameTracked of it queued before the request is not superseded
+// (it may be a keyframe candidate): it is processed as it would be alone.
+TEST_F(MapperReactivationTest, RejectedRequestKeepsQueuedFrameTrackedOfActiveMap) {
+    const PublishedFrame first = KeepStereoMapOne();
+    ASSERT_FALSE(HasFatalFailure());
+    SetUpMonoMap();  // map 2: Frames 1, 2
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(MapperTestAccess::NumKeyframes(mapper_, map::MapId{2}), 2u);
+
+    // The same FrameTracked as the control of SupersedesQueuedFrameTrackedOfLostMap,
+    // followed by a request for a map that does not exist.
+    PublishFrameTracked(2, next_ + 2, AllTrackedPairs(next_ + 2), second_.frame_id, 20, MapPose(next_ + 2));
+    PublishRelocalizedInMap(2, 99, first.frame_id, 5.0);
+    Drain();
+
+    EXPECT_EQ(MapperTestAccess::NumKeyframes(mapper_, map::MapId{2}), 3u);  // not superseded
+    EXPECT_EQ(MapperTestAccess::ActiveMap(mapper_), map::MapId{2});
+    EXPECT_EQ(mapper_.num_reactivations(), 0u);
+    EXPECT_EQ(mapper_.state(), MapperState::Mapping);
+    EXPECT_FALSE(TakeCaptured().empty());  // the Frame's transaction, no reactivation
+    ExpectReplicaMirrorsAtlas();
+}
+
 // An AtlasReplica fed the transactions follows a reactivation by the ordinary
 // rule: the target is its active map, the set-aside map stays (kept) or goes
 // (discarded).
