@@ -39,7 +39,7 @@ Source: `../voyah_jni/docs/voyah_slam_ownership_audit.md` (TODO "Ownership audit
 
 ### Feature front-end (Phase 3.1)
 
-- [ ] **MASK-01**: The caller can pass a per-frame mask (one per camera for stereo) with an image to `OrbFeatureExtractor::DetectAndExtract`; no returned keypoint whose centre (nearest level-0 pixel) lies on a masked pixel (nonzero = masked), or, with an optional margin M >= 0 (default 0, square window in level-0 pixels), has a masked pixel within M, reaches tracking or mapping. The library never segments and no keypoint budget is redistributed. A mask of another size than the image throws `std::invalid_argument` in every build. A call without a mask returns bit-identical features to before (ORB golden digests unchanged). Acceptance: `OrbMaskTest.*` and `OrbExtractorGoldenTest.*` green in `check_all`. *Source: user decision 2026-12-03 (lawnmower grass, other cars), `.planning/phases/03.1-feature-mask/03.1-CONTEXT.md` D-01..D-07.*
+- [x] **MASK-01**: The caller can pass a per-frame mask (one per camera for stereo) with an image to `OrbFeatureExtractor::DetectAndExtract`; no returned keypoint whose centre (nearest level-0 pixel) lies on a masked pixel (nonzero = masked), or, with an optional margin M >= 0 (default 0, square window in level-0 pixels), has a masked pixel within M, reaches tracking or mapping. The library never segments and no keypoint budget is redistributed. A mask of another size than the image throws `std::invalid_argument` in every build. A call without a mask returns bit-identical features to before (ORB golden digests unchanged). Acceptance: `OrbMaskTest.*` and `OrbExtractorGoldenTest.*` green in `check_all`. *Source: user decision 2026-12-03 (lawnmower grass, other cars), `.planning/phases/03.1-feature-mask/03.1-CONTEXT.md` D-01..D-07.*
 
 ### Feature front-end and geometry (Phase 4)
 
@@ -101,7 +101,7 @@ None. All 28 pending requirements are mapped to phases. The remaining open items
 | MERGE-01 | Phase 2 | Complete (2026-11-06, plan 02-12 acceptance; user decision) |
 | GBA-01 | Phase 3 | Complete |
 | ATLAS-01 | Phase 3 | Complete |
-| MASK-01 | Phase 3.1 | Pending |
+| MASK-01 | Phase 3.1 | Complete |
 | EXTR-01 | Phase 4 | Pending |
 | GEOM-01 | Phase 4 | Pending |
 | LAYR-01 | Phase 4 | Pending |

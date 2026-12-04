@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: "03.1"
 current_phase_name: Feature Mask
 status: executing
-stopped_at: Completed 03.1-01-PLAN.md
-last_updated: "2026-12-04T10:29:49.192Z"
+stopped_at: Completed 03.1-02-PLAN.md
+last_updated: "2026-12-04T10:39:41.627Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 03 complete; Phase 3.1 Feature Mask inserted
-state_head: ad6698bc2b3c6a00b7841eb2f7ad02d3e3402845
+state_head: fc8c2d7e61eb42e5ff732807f3c8f6bfb6455310
 progress:
   total_phases: 8
   completed_phases: 3
   total_plans: 53
-  completed_plans: 52
+  completed_plans: 53
   percent: 38
 ---
 
@@ -110,6 +110,7 @@ Progress: [████░░░░░░] 38%
 | Phase 03 P14 | 9h 20m | 3 tasks | 7 files |
 | Phase 03 P15 | 1h 20m active (7h 54m wall incl. a 6.6h suspend) | 3 tasks | 7 files |
 | Phase 03.1 P01 | 11 min | 3 tasks | 7 files |
+| Phase 03.1 P02 | 8 min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -185,6 +186,7 @@ Recent decisions affecting current work:
 - [Phase 03]: 0.11.0 (SOVERSION 0.11) is the first release under GPL-3.0-or-later; EventType::RelocalizedInMap before TrackingLost (7 to 8) — ABI change for voyah_jni; licence from the user's commit e0dae1c; branch ready, no merge or push until the user's literal merge and push
 - [Phase 03.1]: D-07: masked keypoints dropped per level after the quadtree distribution, before orientation and descriptors; no backfill, no redistribution — Result = unmasked result minus masked columns; accepted edge consequence logged in TODO
 - [Phase 03.1]: Mask API: two new DetectAndExtract overloads (mask, mask_margin=0), existing two unchanged; margin = square level-0 window — No mangled-name change for built consumers (voyah_jni); options struct deferred until a third mask option
+- [Phase 03.1]: Version 0.11.1 (patch, SOVERSION 0.11 unchanged): additive mask overloads keep binaries built against 0.11.0 loading
 
 ### Pending Todos
 
@@ -219,6 +221,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-04T10:29:49.123Z
-Stopped at: Completed 03.1-01-PLAN.md
+Last session: 2026-12-04T10:39:41.557Z
+Stopped at: Completed 03.1-02-PLAN.md
 Resume file: None

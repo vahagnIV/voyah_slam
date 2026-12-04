@@ -260,7 +260,7 @@ Plans:
   3. The mask is supplied by the caller (the app runs its own segmentation); the library does not segment, and no keypoint budget is redistributed.
   4. `check_all` is green.
 
-**Plans:** 1/2 plans executed (sequential; one release, voyahslam 0.11.1 on the phase's feature branch, merged only on the user's "merge and push")
+**Plans:** 2/2 plans executed (sequential; one release, voyahslam 0.11.1 on the phase's feature branch, merged only on the user's "merge and push")
 **Notes**: Real-world-first priority (lawnmower, car projects), agreed 2026-12-03; answers in memory "feature-mask".
 
 Plans:
@@ -268,7 +268,7 @@ Plans:
 - [x] 03.1-01-PLAN.md — tracer: caller's mask drops keypoints whose centre is masked (filter after the quadtree, D-07); margin as a square window (D-06); robustness tests and corridor1 zero-mask identity; DESIGN and TODO record
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 03.1-02-PLAN.md — version 0.11.1 (SOVERSION 0.11) and README mask section; MASK-01 traced; release docs; gates (check_all, apps, conan static, shared and android)
+- [x] 03.1-02-PLAN.md — version 0.11.1 (SOVERSION 0.11) and README mask section; MASK-01 traced; release docs; gates (check_all, apps, conan static, shared and android)
 
 ### Phase 4: Feature Front-End and Geometry Robustness
 
