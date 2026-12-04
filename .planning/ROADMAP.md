@@ -33,7 +33,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: API Ownership and Lifetime Contracts** - Finish the voyah_jni ownership audit: self-owning `shared_ptr<const T>` events (pools removed) and RAII observer subscriptions first, then thread affinity, lifecycle, extractor, logger and image fixes (ROADMAP "API hardening", inserted 2026-10-12) (completed 2026-10-27)
 - [x] **Phase 2: Loop-Closing False-Positive Rejection** - Reject same-heading look-alike loops and false merges so loop closing and merging stop worsening corridor1 (ROADMAP step 6, first item) (completed 2026-11-06)
-- [ ] **Phase 3: Multi-Map and Global BA Hardening** - Bound global BA time and memory and let a lost Tracker relocalize into inactive maps
+- [x] **Phase 3: Multi-Map and Global BA Hardening** - Bound global BA time and memory and let a lost Tracker relocalize into inactive maps (completed 2026-12-04)
 - [ ] **Phase 4: Feature Front-End and Geometry Robustness** - Per-level FAST extractor, 5-point solver and full-FOV rays, descriptor-traits layering, own vocabulary
 - [ ] **Phase 5: Consumer Runtime and Platform Readiness** - Lossy delivery for display observers, storage and pool sizing, Tracker measurement policy, arm64/Android validation
 - [ ] **Phase 6: Remote Components and Mixed-Camera Maps** - Serialization and remote viewer, component late joining, mono and stereo keyframes in one map
@@ -200,7 +200,7 @@ Plans:
   3. ~~A dropped `GlobalBAFinished` is retried~~ — moot since 2026-10-13: Phase 1 (D-25) publishes it unbounded, so it is never dropped (a Phase 1 test shows a result delivered while an earlier one is held).
   4. After a blackout, a Tracker lost in the active map relocalizes into an inactive Atlas map in a synthetic scenario, and the corridor1 `--drop_frames` smoke is unchanged otherwise.
 
-**Plans**: 15/15 plans executed (sequential: shared DESIGN/TODO and machine-exclusive corridor1 runs; one release, voyahslam 0.11.0 on branch `feat/phase3-gba-atlas`, merged only on the user's "merge and push")
+**Plans**: 15/15 plans complete (sequential: shared DESIGN/TODO and machine-exclusive corridor1 runs; one release, voyahslam 0.11.0 on branch `feat/phase3-gba-atlas`, merged only on the user's "merge and push")
 
 Plans:
 **Wave 1**
@@ -316,7 +316,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 (decimal 
 |-------|----------------|--------|-----------|
 | 1. API Ownership and Lifetime Contracts | 23/23 | Complete    | 2026-10-27 |
 | 2. Loop-Closing False-Positive Rejection | 13/13 | Complete    | 2026-11-06 |
-| 3. Multi-Map and Global BA Hardening | 15/15 | In Progress | - |
+| 3. Multi-Map and Global BA Hardening | 15/15 | Complete    | 2026-12-04 |
 | 4. Feature Front-End and Geometry Robustness | 0/TBD | Not started | - |
 | 5. Consumer Runtime and Platform Readiness | 0/TBD | Not started | - |
 | 6. Remote Components and Mixed-Camera Maps | 0/TBD | Not started | - |
