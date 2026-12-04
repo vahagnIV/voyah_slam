@@ -125,6 +125,21 @@ inline std::optional<size_t> ParseCount(const std::string& text) {
     }
 }
 
+// A time budget in seconds: the whole text must be a number above zero ("10s" and "0" are
+// rejected; "inf" is accepted and means unbounded); nullopt for anything else, NaN included.
+inline std::optional<double> ParseTimeBudget(const std::string& text) {
+    if (text.empty()) return std::nullopt;
+    size_t used = 0;
+    double value = 0.0;
+    try {
+        value = std::stod(text, &used);
+    } catch (const std::exception&) {
+        return std::nullopt;  // not a number, or out of range
+    }
+    if (used != text.size() || !(value > 0.0)) return std::nullopt;
+    return value;
+}
+
 // Usage: <program> <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]
 //                  [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]
 //                  [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]
@@ -184,11 +199,8 @@ inline Options ParseOptions(int argc, char** argv) {
         } else if (arg == "--no_global_ba") {
             options.global_ba = false;
         } else if (arg.rfind("--gba_time_budget=", 0) == 0) {
-            try {
-                options.gba_time_budget_s = std::stod(arg.substr(18));
-            } catch (const std::exception&) {
-                usage();  // not a number
-            }
+            options.gba_time_budget_s = ParseTimeBudget(arg.substr(18));
+            if (!options.gba_time_budget_s) usage();  // not a number, trailing text, or not above zero
         } else if (arg == "--loop_csv" && i + 1 < argc) {
             options.loop_csv = argv[++i];
         } else if (arg.rfind("--loop_csv=", 0) == 0) {
