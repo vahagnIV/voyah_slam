@@ -1,0 +1,1 @@
+No external API integration: the phase adds two overloads to the library's own `OrbFeatureExtractor::DetectAndExtract` (a caller-supplied keypoint mask) and edits in-repo code, tests and docs only; no external service, SDK or package is integrated.
