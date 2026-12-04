@@ -1033,6 +1033,64 @@ auto features2 = extractor.DetectAndExtract(image, n);             // allocates 
   The `Workspace` class is declared in `voyah_common` with the extractor
   (placement rule, §7).
 
+### Feature mask (Phase 3.1, MASK-01)
+
+The lawnmower project must ignore grass and the car project other cars: the app runs its own
+segmentation and hands the extractor a mask per camera image. The extractor takes no part in
+making the mask (D-01..D-07 in `.planning/phases/03.1-feature-mask/03.1-CONTEXT.md`).
+
+- **API.** Two new overloads next to the two existing ones, which keep their exact signatures
+  and output (same symbols, so code built against 0.11.0, the voyah_jni binding included, keeps
+  linking; a defaulted parameter on them would change their mangled names):
+  `DetectAndExtract(image, n, workspace, mask, mask_margin = 0)` and
+  `DetectAndExtract(image, n, mask, mask_margin = 0)`, both `[[nodiscard]] const`. "No mask" is
+  the overload without one. All four forward to the private `DetectAndExtractImpl(..., const
+  TImageU8Gray *mask, unsigned mask_margin)`; the two without a mask pass `nullptr`, so the
+  no-mask path never reaches the filter.
+- **No state (D-01, D-02).** The mask is taken by const reference, read only during the call
+  and never stored: no data member is added to `OrbFeatureExtractor` or `Workspace`. Stereo is
+  two independent calls, each with its own camera's mask and `Workspace` on one shared extractor;
+  one camera's mask has no effect on the other's result.
+- **Mask semantics (D-04).** `images::TImageU8Gray`, exactly the image's width and height,
+  otherwise `std::invalid_argument` in every build ("OrbFeatureExtractor: mask WxH does not match
+  image WxH"; an empty mask included), checked after the image-size check and before the
+  `Workspace` is touched, so a rejected call leaves the workspace as it was. A nonzero pixel is
+  masked, 0 keeps. Every pixel must be written (`Image(width, height)` is uninitialised). Strided
+  views are read through `Image::At`, never with the width as row pitch.
+- **Centre rule (D-05).** A keypoint is dropped when the pixel nearest to its returned level-0
+  centre (`std::lround` of x and y, half away from zero, clamped into the image) is masked.
+- **Margin (D-06).** `mask_margin` M (default 0 = centre only, user-tuned) also drops a keypoint
+  when any masked pixel lies in the square (Chebyshev) window of half-side M level-0 pixels
+  around its centre pixel, clipped at the image border. Any value up to `UINT_MAX` is accepted:
+  it is clamped to `max(width, height)` before any arithmetic (no unsigned wrap), a value beyond
+  the image covers all of it. The window is in level-0 pixels whatever the keypoint's level; at
+  level L the descriptor patch spans about 15 x 1.2^L level-0 pixels from the centre, so a fixed
+  M protects fine levels fully and coarse levels partly (scaling M by level is a TODO item).
+- **Where the filter runs (D-07).** Per pyramid level right after the ORB-SLAM3 quadtree
+  distribution (`ComputePointsPerLevel`) and before `ComputeOrientation` / `ComputeDescriptors`
+  (`DropMaskedPoints` in `orb_feature_extractor.cpp`, called from `ComputeKeyPointsOctTree`).
+  The quadtree keeps one best corner per node and subdivides until it reaches the level's
+  budget; removing masked corners before it would change which corner wins a node and how deep
+  nodes split, so unmasked areas would receive keypoints they do not receive without the mask,
+  which D-07 forbids ("never more in unmasked areas than without the mask"). Filtering the
+  quadtree's output makes the masked result exactly the unmasked result minus the masked
+  columns, same order (orientation and descriptors are per point; the level blur does not depend
+  on the point set), and skips orientation and descriptor work for dropped points. A masked
+  frame returns fewer features; nothing is added or replaced and the budget is not redistributed.
+  **Accepted consequence:** a masked corner that was the best of its node still suppresses the
+  weaker unmasked corners of that node, so unmasked area within about one quadtree node of a
+  masked keypoint can lose its feature. There is no backfill (TODO: revisit if real use shows
+  feature starvation at mask edges).
+- **Cost.** One mask lookup per kept point at margin 0; up to (2M+1)^2 reads per point with a
+  margin (one early-exit row scan per window row), no per-frame allocation besides the kept-index
+  vector, no integral image, no mask pyramid. Not measured, by the real-world-first rule.
+- **Tests.** `OrbMaskTest.*` (10, label unit) in `libs/algs/tests/features/orb_extractor_mask_test.cpp`:
+  all-zero mask equals no mask, no centre on a masked pixel, result = baseline minus masked
+  columns, wrong-size mask throws, margin oracle, margin clipping and `UINT_MAX`, fully masked
+  frame, strided view, stereo as two calls, any nonzero value; and
+  `OrbExtractorGoldenTest.Corridor1AllZeroMaskEqualsNoMask` on real frames. The ORB golden
+  digests are not re-recorded (`Corridor1OutputUnchanged` passes as before).
+
 ## Logging (ownership audit #8, 0.8.0)
 
 `voyahslam::Logger` (`voyah_common`, `logging/logger.h`) is the process-wide logging
@@ -4810,7 +4868,8 @@ voyah_jni maps `std::out_of_range` to `IndexOutOfBoundsException`,
 `IllegalStateException`. Current throw sites: `Image(width, height)`
 (`std::length_error`), `Image(parent, x, y, w, h)` (`std::out_of_range`),
 `Image::CopyTo` (`std::invalid_argument`), the `OrbFeatureExtractor` constructor
-and both `DetectAndExtract` overloads (`std::invalid_argument`), and
+and all four `DetectAndExtract` overloads (`std::invalid_argument`; the two that take a mask
+also reject a mask whose size differs from the image's), and
 `io/read_image.cpp`. The per-pixel accessors of `Image` (`At`, `Set`,
 `operator[]`, `operator T`, `operator=(float)`) stay unchecked on purpose: they
 run per pixel in a header that is compiled into the `-O0` example apps (the R2
@@ -5168,6 +5227,11 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-04 | (Phase 3 code review fix, IN-04) **The free relocalization functions reject `max_candidates` 0.** `SelectRelocalizationCandidates` and the list form of `Relocalize` (hence the single-replica form) throw `std::invalid_argument` for `max_candidates == 0`, as the `Tracker` constructor already did; the header comments say so. Tests: `RelocalizationCandidatesTest.ZeroMaxCandidatesThrows`, `RelocalizationTest.ZeroMaxCandidatesThrows`. | The documented contract ("must be > 0") was enforced only by the Tracker; a direct caller got an empty candidate list and a silent failure. An exception rather than an `assert` so a release build enforces it too, in line with the constructors' `std::invalid_argument` cases; the Tracker never reaches it with 0 (its constructor throws first). |
 | 2026-12-04 | (Phase 3 code review fix, IN-02) **The BA abort token assumes single-threaded g2o, now enforced at compile time.** `libs/algs/src/optimization/bundle_adjustment.cpp` stops the build with `#error` when g2o's `G2O_OPENMP` is defined (g2o built with `G2O_USE_OPENMP=ON`), and the `AbortToken` comment states the assumption. | With OpenMP g2o evaluates the edges and builds the system in `omp parallel for` loops, so `AbortToken::Poll` would race on its counters and call the caller's `should_stop` / `budget_exhausted` (the GlobalBA's, which applies transactions to its replica) from several threads. The in-repo recipe leaves OpenMP off (upstream's default, "EXPERIMENTAL"), so nothing was wrong today; a compile error is cheaper than a silent race if the option is ever switched. The g2o conan recipe is not edited: pinning the option to its default would change the recipe revision for no change in the build. Making the token atomic and serialising the predicate was not done: no OpenMP build is wanted (upstream reports a slowdown with it). |
 | 2026-12-04 | (Phase 3 code review fix, IN-01) **A `RelocalizedInMap` supersedes earlier `FrameTracked` of its map only if the Mapper will honour it.** `Mapper::CanReactivate` (the `OnRelocalizedInMap` acceptance test: `map_id` active, target another live map) is also the test in `MarkSupersededFrameTracked`; a request that fails it supersedes nothing. Test: `MapperReactivationTest.RejectedRequestKeepsQueuedFrameTrackedOfActiveMap` (`SupersedesQueuedFrameTrackedOfLostMap` unchanged). | Before, every request counted like a final loss, so a request the Mapper then rejected (unknown or removed target) left the map active with its queued `FrameTracked`, urgent keyframe candidates among them, dropped. The check uses the Mapper's state at the start of the batch; an earlier event of the same batch that changes it (a cap eviction of the target, a merge) can still make a request that passed the check be rejected, and then its earlier frames are dropped as before: accepted, the window is a batch and the Tracker publishes no `FrameTracked` while it waits. |
+| 2026-12-04 | **Caller-supplied per-frame feature mask (MASK-01).** [USER DECISION 2026-12-03 / 2026-12-04] (D-01..D-07). The mask is supplied by the caller per frame and per camera, optional (no mask = today's behaviour); it is an 8-bit single-channel `images::TImageU8Gray` of the image's size, nonzero = masked; a size mismatch throws `std::invalid_argument` in every build; a keypoint whose centre pixel (nearest pixel of the returned level-0 centre) is masked is dropped; an optional margin (default 0, user-tuned) also drops keypoints with a masked pixel near their centre; the dropped keypoints are not replaced and the budget is not redistributed (a masked frame returns fewer features); the extractor never segments and stores no mask; example-app mask input is deferred (TODO `--mask_dir`). | The lawnmower project must ignore grass and the car project other cars; both apps run their own segmentation and hand the extractor a mask per camera image. Features on masked regions would feed wrong map points (moving objects, vegetation) into tracking and mapping. Stereo is two calls because the two cameras' masks differ. Redistribution was declined because it would give unmasked areas keypoints they do not have without the mask. See "Feature mask (Phase 3.1, MASK-01)" in the ORB Extractor Workspace section. |
+| 2026-12-04 | **Masked keypoints are dropped after the quadtree distribution (D-07).** The filter runs per pyramid level after `ComputePointsPerLevel` and before `ComputeOrientation` / `ComputeDescriptors`. Rejected: before the quadtree (removing masked corners changes which corner wins a node and how deep nodes split, so unmasked areas gain keypoints they lack without the mask, against D-07); after the level-0 assembly (same output, but orientation and descriptors are computed for points that are then discarded). Accepted consequence: a masked best-of-node corner still suppresses the weaker unmasked corners of its node, so unmasked area within about one quadtree node of a masked keypoint can lose its feature; no backfill, TODO item to revisit if real use shows feature starvation at mask edges. | With the filter on the quadtree's output the masked result is exactly the unmasked result minus the masked columns (`OrbMaskTest.MaskedResultIsBaselineMinusMaskedColumns`), the no-mask output and the golden digests are untouched, and the work for dropped points is skipped. |
+| 2026-12-04 | **Mask API: two new overloads; the existing two unchanged.** (Planning decision of the orchestrator under Claude's discretion on API shape, 2026-12-04; the user may override.) `DetectAndExtract(image, n, workspace, mask, mask_margin = 0)` and `DetectAndExtract(image, n, mask, mask_margin = 0)` beside the two existing overloads; all four forward to `DetectAndExtractImpl`. No defaulted parameter on the existing overloads. An options struct is rejected until a third mask option appears. Reversibility: costly (public API once released). | A defaulted parameter on the existing overloads would change their mangled names and break already-built consumers such as voyah_jni for no behavioural gain. Four public overloads are accepted debt; a third mask option (for example a per-level margin) or the Phase 4 LAYR-01 / EXTR-01 extractor rework would force a single options-taking entry point. `OrbMaskTest.AllZeroMaskEqualsNoMask` and `OrbExtractorGoldenTest.Corridor1AllZeroMaskEqualsNoMask` pin that the masked path with nothing masked is the unmasked path, bit for bit. |
+| 2026-12-04 | **Mask margin: a square window in level-0 pixels; the centre is the nearest pixel.** (Claude's discretion under D-06.) With `mask_margin` M > 0 a keypoint is dropped when any masked pixel lies in the square window of half-side M around its centre pixel (`std::lround`, clamped), clipped at the image border; M is clamped to `max(width, height)` before any arithmetic, so every value up to `UINT_MAX` is accepted without overflow. The metric is in level-0 pixels whatever the keypoint's level. Scaling M by pyramid level is a TODO item. | Square because the ORB patch is a 31x31 square and the square bounds the disc; the window scan reads contiguous rows and stops at the first masked pixel. At level L the descriptor patch spans about 15 x 1.2^L level-0 pixels from the centre, so a fixed margin protects fine levels fully and coarse levels only partly: a measurement study is parked until real use shows a problem (real world first). |
+| 2026-12-04 | **Package version 0.11.1** (`conanfile.py`, `project()`; SOVERSION stays 0.11). Patch version: the orchestrator's planning decision of 2026-12-04 (precedent 0.9.1: an additive change with every default unchanged is a patch; the user may override). Closes Phase 3.1 (MASK-01). API additions for consumers (the voyah_jni binding): two overloads of `OrbFeatureExtractor::DetectAndExtract` that take a caller mask, `DetectAndExtract(const images::TWorkingImage& image, size_t number_of_features, Workspace& out_workspace, const images::TImageU8Gray& mask, unsigned mask_margin = 0) const` and `DetectAndExtract(const images::TWorkingImage& image, size_t number_of_features, const images::TImageU8Gray& mask, unsigned mask_margin = 0) const`; one new `std::invalid_argument` case: a mask whose width or height differs from the image's (an empty mask included), thrown in every build, in a call that passes a mask (a binding maps it to `IllegalArgumentException`). Unchanged: the two existing `DetectAndExtract` overloads and their output (the ORB golden digests were not re-recorded and `OrbExtractorGoldenTest.Corridor1OutputUnchanged` passes), the `Workspace` and `OrbFeatureExtractor` class layout (no data member added), every enum, event, option and default, and the example apps, which call the existing overloads and take no mask. Known limits, stated plainly: (a) a masked best-of-node corner still suppresses the weaker unmasked corners of its quadtree node, so an unmasked feature near a mask edge can be lost (no backfill, D-07); (b) the margin is a fixed number of level-0 pixels, so it covers the descriptor patch of fine levels fully and of coarse levels only partly; (c) no real grass or car footage was run (real world first), so the effect near mask edges is to be judged in real use. | Additive only: no class layout, enum, option or existing-symbol change, so a binary built against 0.11.0 keeps loading the library (SOVERSION 0.11, `libvoyah_slam.so.0.11.1` carries the soname `libvoyah_slam.so.0.11`); the lawnmower and car projects need a versioned package with the mask API. Built on branch `feat/phase3.1-feature-mask` and gated by plan 03.1-02 (`check_all`, app smokes, conan packages linux-gcc13 static and shared and android-arm64; results in `03.1-02-SUMMARY.md`); not merged: the merge waits for the user's "merge and push". |
 
 ## 9. Open Questions
 
@@ -5448,8 +5512,17 @@ branch → review → merge to `master`. Update this document at the end.
   `Stop()` in every state, private `ProcessPending()`, example followers drained
   every frame, ORB extractor and `Image` argument validation (review CR-01, CR-02,
   WR-01, WR-06, IN-07).
+- Phase 3.1 (feature mask, MASK-01), package version 0.11.1 (branch `feat/phase3.1-feature-mask`, gated by plan
+  03.1-02; merge waits for the user's "merge and push"): the caller passes a per-frame mask per camera to
+  `OrbFeatureExtractor::DetectAndExtract`; masked keypoints, and with an optional margin keypoints near the mask, are
+  dropped after the feature distribution and nothing is redistributed; no mask means unchanged output. See DESIGN
+  "Feature mask (Phase 3.1, MASK-01)". The example apps take no mask yet (TODO).
+- Test suite (Phase 3.1, 0.11.1): 998 tests (953 `unit`, 44 `integration`, 1 `vocabulary`, skipped without ORBvoc);
+  `check_all` about 152 s. New tests of Phase 3.1: `OrbMaskTest.*` (10, `unit`) and
+  `OrbExtractorGoldenTest.Corridor1AllZeroMaskEqualsNoMask` (`integration`); the difference to the 0.11.0 entry (981)
+  also includes the tests the Phase 3 code-review fixes added after it.
 - Phase 3 (multi-map and global BA hardening, GBA-01 and ATLAS-01), package version 0.11.0 (branch
-  `feat/phase3-gba-atlas`, built and gated by plan 03-15; merge waits for the user's "merge and push"): global BA bounded
+  `feat/phase3-gba-atlas`, merged to master as 234fb61): global BA bounded
   by a 30 s time budget with partial results and a stop inside an LM iteration; relocalization into inactive maps
   (`RelocalizedInMap`, opt-in `keep_lost_maps`, `max_old_maps` 4, `max_candidates` 16); MLPnP as an opt-in solver. Memory
   is measured, not reduced (no budget by user decision; R1-R3 in Phase 5). Acceptance on corridor1: DESIGN "Acceptance,

@@ -3,7 +3,7 @@
 **Defined:** 2026-10-12
 **Core Value:** ORB-SLAM3-class accuracy on real sequences (TUM-VI corridor, mono and stereo) delivered through a lock-free, replica-per-thread, event-only architecture.
 
-Brownfield intake. The 19 shipped capabilities are Validated (see `.planning/PROJECT.md` and `.planning/intel/requirements.md` Part A) and are not re-listed as work. The 27 requirements below are the pending items from `docs/ROADMAP.md` ("API hardening", the voyah_jni ownership audit, added 2026-10-12, and step 6) and the strategic open items of `docs/TODO.md`. Source names in brackets are the entries in `.planning/intel/requirements.md` Part B.
+Brownfield intake. The 19 shipped capabilities are Validated (see `.planning/PROJECT.md` and `.planning/intel/requirements.md` Part A) and are not re-listed as work. The 28 requirements below are the pending items from `docs/ROADMAP.md` ("API hardening", the voyah_jni ownership audit, added 2026-10-12, and step 6), the strategic open items of `docs/TODO.md`, and MASK-01 (inserted 2026-12-04 for the real-world projects: lawnmower grass, other cars). Source names in brackets are the entries in `.planning/intel/requirements.md` Part B.
 
 Acceptance rule: where a source states no bar, the entry says "to be specced". No numeric bar is invented. Every phase also carries the project success metric as a regression guard: ATE on TUM-VI corridor (mono + stereo) no worse than the recorded baselines (PROJECT.md "Success Metric") and `check_all` green.
 
@@ -37,9 +37,13 @@ Source: `../voyah_jni/docs/voyah_slam_ownership_audit.md` (TODO "Ownership audit
 - [x] **GBA-01**: Global BA is bounded and cheap enough to leave on: an iteration or size cap or time budget (stereo corridor1 runs took up to 85 s, interruptions land only at the next LM iteration, up to about 6 s, and `Slam::Stop()` waits 6-8 s); memory re-measured and reduced (about 1 MB per Frame; peak RSS 4.23 GB stereo with global BA against 2.28 GB without, measured before measurement sharing); ~~a dropped `GlobalBAFinished` is retried~~ (moot: Phase 1 D-25 removes the drop, 2026-10-13); map loss after loop corrections is re-measured once look-alikes are rejected. Budgets: to be specced. *[REQ-global-ba-hardening]*
 - [x] **ATLAS-01**: A Tracker lost in the active map can relocalize into an inactive Atlas map (today relocalization is active-map-only). Also in scope as TODO sub-items: MLPnP as an alternative, a candidate cap, a scale-distance gate in `SearchFromFrame`. Acceptance: to be specced. *[REQ-relocalization-into-inactive-maps]*
 
+### Feature front-end (Phase 3.1)
+
+- [x] **MASK-01**: The caller can pass a per-frame mask (one per camera for stereo) with an image to `OrbFeatureExtractor::DetectAndExtract`; no returned keypoint whose centre (nearest level-0 pixel) lies on a masked pixel (nonzero = masked), or, with an optional margin M >= 0 (default 0, square window in level-0 pixels), has a masked pixel within M, reaches tracking or mapping. The library never segments and no keypoint budget is redistributed. A mask of another size than the image throws `std::invalid_argument` in every build. A call without a mask returns bit-identical features to before (ORB golden digests unchanged). Acceptance: `OrbMaskTest.*` and `OrbExtractorGoldenTest.*` green in `check_all`. *Source: user decision 2026-12-03 (lawnmower grass, other cars), `.planning/phases/03.1-feature-mask/03.1-CONTEXT.md` D-01..D-07.*
+
 ### Feature front-end and geometry (Phase 4)
 
-- [ ] **EXTR-01**: ORB extractor rework (OQ 21): run FAST once per pyramid level and assign corners to cells (>= 20 if any, else >= 7), removing the undetectable 6-px strips at cell borders; preallocate blur and pyramid buffers so extraction allocates nothing per frame; check the 19-px border handling; extract left and right in parallel; profile 8-bit against float working images; re-record the ORB golden digests (`VOYAHSLAM_RECORD_ORB_GOLDEN=1`). Acceptance: not stated numerically; re-profile after the change. *[REQ-orb-extractor-rework]*
+- [ ] **EXTR-01**: ORB extractor rework (OQ 21): run FAST once per pyramid level and assign corners to cells (>= 20 if any, else >= 7), removing the undetectable 6-px strips at cell borders; preallocate blur and pyramid buffers so extraction allocates nothing per frame; check the 19-px border handling; extract left and right in parallel; profile 8-bit against float working images; re-record the ORB golden digests (`VOYAHSLAM_RECORD_ORB_GOLDEN=1`). The rework must keep the MASK-01 contract (the mask filters keypoints after the distribution) and re-run `OrbMaskTest`. Acceptance: not stated numerically; re-profile after the change. *[REQ-orb-extractor-rework]*
 - [ ] **GEOM-01**: Geometry robustness: 5-point essential solver (priority raised for narrow FOV); fix the refinement inlier-set lock-in; unit bearing vectors instead of z = 1 points so features beyond 85 degrees survive on fisheye (OQ 22); `rational_polynomial` distortion; per-model camera classes only if needed. Acceptance: to be specced. *[REQ-geometry-robustness]*
 - [ ] **LAYR-01**: Event, map and viewer code is templated on descriptor traits instead of the extractor class, so `voyah_common` no longer declares `OrbFeatureExtractor`. Acceptance: code linking only common that calls `DetectAndExtract` fails at compile time rather than at link time. *[REQ-descriptor-traits-refactor]*
 - [ ] **VOCAB-01**: Own vocabulary training (k-majority), a recorded position on the `ORBvoc.txt` licence, and the phantom-node difference against ORB-SLAM3 settled. Deferred by user decision earlier; acceptance: to be specced. *[REQ-vocabulary-training-and-licence]*
@@ -64,7 +68,7 @@ Source: `../voyah_jni/docs/voyah_slam_ownership_audit.md` (TODO "Ownership audit
 
 ## v2 Requirements
 
-None. All 27 pending requirements are mapped to phases. The remaining open items of `docs/TODO.md` (deferred review findings, test gaps, flaky-test notes, tuning notes; about 193 open in total) stay in that file, which remains the tracker; they are pulled into a phase at its discuss or plan step when they touch its scope. Phase 6 is the farthest-out work and the first candidate to move here if the user wants a shorter roadmap.
+None. All 28 pending requirements are mapped to phases. The remaining open items of `docs/TODO.md` (deferred review findings, test gaps, flaky-test notes, tuning notes; about 193 open in total) stay in that file, which remains the tracker; they are pulled into a phase at its discuss or plan step when they touch its scope. Phase 6 is the farthest-out work and the first candidate to move here if the user wants a shorter roadmap.
 
 ## Out of Scope
 
@@ -97,6 +101,7 @@ None. All 27 pending requirements are mapped to phases. The remaining open items
 | MERGE-01 | Phase 2 | Complete (2026-11-06, plan 02-12 acceptance; user decision) |
 | GBA-01 | Phase 3 | Complete |
 | ATLAS-01 | Phase 3 | Complete |
+| MASK-01 | Phase 3.1 | Complete |
 | EXTR-01 | Phase 4 | Pending |
 | GEOM-01 | Phase 4 | Pending |
 | LAYR-01 | Phase 4 | Pending |
@@ -112,12 +117,12 @@ None. All 27 pending requirements are mapped to phases. The remaining open items
 | DATA-01 | Phase 7 | Pending |
 
 **Coverage:**
-- v1 requirements: 27 total (7 ownership-audit items OWN-01..07, added 2026-10-12; 19 pending entries of `.planning/intel/requirements.md` Part B, plus LOOP-01, the outcome statement shared by the three competing look-alike entries)
-- Mapped to phases: 27
+- v1 requirements: 28 total (7 ownership-audit items OWN-01..07, added 2026-10-12; 19 pending entries of `.planning/intel/requirements.md` Part B, plus LOOP-01, the outcome statement shared by the three competing look-alike entries; MASK-01, added 2026-12-04)
+- Mapped to phases: 28
 - Unmapped: 0
 
 **Decided 2026-10-27** (`/gsd-discuss-phase 2`, D-01, D-02): both mechanisms are built, the drift-consistency check (LOOP-04) and verify-before-publish (LOOP-03). LOOP-04 replaces LOOP-02, which moves to Out of Scope; LOOP-01 stays the acceptance for what is built. LOOP-02 counts as mapped to Phase 2 only as a dropped entry: it is not a coverage gap.
 
 ---
 *Requirements defined: 2026-10-12*
-*Last updated: 2026-10-28: Phase 2 mechanism decided (D-01, D-02): LOOP-02 moved to Out of Scope, LOOP-03 and LOOP-04 chosen*
+*Last updated: 2026-12-04: MASK-01 added for Phase 3.1 (feature mask)*
