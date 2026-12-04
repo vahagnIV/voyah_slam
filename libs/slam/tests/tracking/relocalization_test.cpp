@@ -283,6 +283,16 @@ TEST_F(RelocalizationTest, CapVerifiesTopGroupsAcrossMaps) {
     EXPECT_EQ(capped.map_id, map::MapId{1});
 }
 
+TEST_F(RelocalizationTest, ZeroMaxCandidatesThrows) {
+    const auto sequence = LongStereoSequence();
+    MapThenBlackOut(sequence);
+    const MapReplica<Extractor>& replica = TrackerTestAccess::MapReplica(tracker_);
+    RelocalizationOptions options = RelocalizingOptions().relocalization;
+    options.max_candidates = 0;
+    EXPECT_THROW(RelocalizeIn({{map::MapId{1}, &replica}}, sequence.frames[kResumeFrame].measurement, options),
+                 std::invalid_argument);
+}
+
 // The left features of `frame` (the mapped appearance) as a monocular
 // measurement at `timestamp`: the first `num_consistent` features of scene
 // points keep their keypoints, the next `num_moved` take each other's
@@ -578,6 +588,13 @@ TEST(RelocalizationCandidatesTest, EqualScoresKeepListOrder) {
     EXPECT_EQ(selection.candidates[2].frame, map::FrameId{1});
     EXPECT_EQ(selection.candidates[2].map_index, 1u);
     EXPECT_EQ(selection.num_before_cap, 4u);
+}
+
+// IN-04 of the Phase 3 review: the free functions enforce the documented "> 0" too.
+TEST(RelocalizationCandidatesTest, ZeroMaxCandidatesThrows) {
+    const std::vector<std::vector<RelocalizationGroup>> per_map = {{{map::FrameId{1}, 1.0}}};
+    EXPECT_THROW(SelectRelocalizationCandidates(per_map, 0.75, 0), std::invalid_argument);
+    EXPECT_EQ(SelectRelocalizationCandidates(per_map, 0.75, 1).candidates.size(), 1u);
 }
 
 TEST(TrackerOptionsTest, ZeroMaxCandidatesThrows) {

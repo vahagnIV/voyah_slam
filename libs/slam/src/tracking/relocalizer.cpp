@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -158,6 +159,9 @@ std::vector<RelocalizationGroup> RelocalizationCandidateGroups(const std::vector
 
 RelocalizationSelection SelectRelocalizationCandidates(const std::vector<std::vector<RelocalizationGroup>>& per_map,
                                                        double min_group_score_ratio, size_t max_candidates) {
+    if (max_candidates == 0) {
+        throw std::invalid_argument("SelectRelocalizationCandidates: max_candidates must be at least 1");
+    }
     std::vector<RelocalizationCandidateRef> ranked;
     double best_group_score = 0.0;
     for (size_t map_index = 0; map_index < per_map.size(); ++map_index) {
@@ -217,6 +221,9 @@ RelocalizationResult Relocalize(const std::vector<RelocalizationMap<TFeatureExtr
                                 const bow::Vocabulary<TFeatureExtractor>& vocabulary,
                                 const RelocalizationOptions& options, const PoseRefinement& refinement,
                                 const features::ProjectionMatcherOptions& matcher) {
+    if (options.max_candidates == 0) {
+        throw std::invalid_argument("RelocalizationOptions::max_candidates must be at least 1");
+    }
     RelocalizationResult result;
     const auto& current = LeftOf<TFeatureExtractor>(measurement);
     const auto num_features = static_cast<size_t>(current.points().cols());

@@ -71,8 +71,9 @@ struct RelocalizationOptions {
     double second_pass_window = 3.0;
     double second_pass_max_distance = 64.0;
     // Per attempt only the best this many candidate groups over all searched
-    // maps are verified (D-11; ORB-SLAM3 has no cap). Must be > 0 (the Tracker
-    // throws std::invalid_argument for 0). 16 is twice the largest candidate
+    // maps are verified (D-11; ORB-SLAM3 has no cap). Must be > 0: the Tracker,
+    // Relocalize and SelectRelocalizationCandidates throw std::invalid_argument
+    // for 0 (it would verify nothing and fail silently). 16 is twice the largest candidate
     // count before the cap that corridor1 produced (plan 03-14: 8 in 16 runs of
     // the blackout studies, 7 with the P3P default; the mean is 1.6) so the cap
     // never binds there, and a full cap stays well inside about 100 ms per
@@ -152,7 +153,8 @@ struct RelocalizationSelection {
 // best group score over all maps (groups below min_group_score_ratio x the
 // best are dropped; a group at exactly the ratio is kept), ranked by score
 // and capped to the best `max_candidates` (a cap of exactly the number of
-// groups keeps them all). The scores are comparable across maps: each is a sum of bow::Score
+// groups keeps them all). Throws std::invalid_argument when max_candidates is 0.
+// The scores are comparable across maps: each is a sum of bow::Score
 // of the same query BowVector against Frames' BowVectors, which do not depend
 // on the database holding them.
 [[nodiscard]] RelocalizationSelection SelectRelocalizationCandidates(
