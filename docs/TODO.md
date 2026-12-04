@@ -730,7 +730,7 @@ BA" (smoke table there).
       replica plus the g2o problem of a full BA. Each replica holds every
       Frame's measurement; find what dominates (measurements, BoW,
       per-replica copies, the BA problem) before trimming. Since plan 03-03
-      (Phase 3) the processes log heap / RSS / peak marks at the GlobalBA's runs
+      (Phase 3) the processes log RSS / peak marks (the heap figure was dropped, WR-01) at the GlobalBA's runs
       (start, setup, end) and at the Mapper's loop and merge work copies
       (`voyahslam::CurrentMemoryUsage()`).
       **Split measured 2026-11-19 (plan 03-05, DESIGN "Memory split with loop

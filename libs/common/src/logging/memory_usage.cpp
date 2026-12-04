@@ -5,12 +5,33 @@
 #include <fstream>
 #include <string>
 
-#if defined(__GLIBC__)
-#include <malloc.h>
+#if defined(__unix__)
+#include <unistd.h>
 #endif
 
 namespace voyahslam {
 namespace {
+
+// The resident set in bytes from /proc/self/statm ("size resident shared ..." in pages): one
+// short line, read without sweeping the allocator (unlike glibc's mallinfo2, which locks every
+// malloc arena and walks its free lists, stalling the other threads' allocations).
+std::optional<uint64_t> ReadResidentBytes() {
+#if defined(__unix__)
+    std::ifstream statm("/proc/self/statm");
+    uint64_t size_pages = 0;
+    uint64_t resident_pages = 0;
+    if (!(statm >> size_pages >> resident_pages)) {
+        return std::nullopt;
+    }
+    const long page_bytes = sysconf(_SC_PAGESIZE);
+    if (page_bytes <= 0) {
+        return std::nullopt;
+    }
+    return resident_pages * static_cast<uint64_t>(page_bytes);
+#else
+    return std::nullopt;
+#endif
+}
 
 // The value of a "<key>:   <n> kB" line of /proc/self/status in bytes.
 std::optional<uint64_t> ReadStatusKb(const std::string& key) {
@@ -41,20 +62,13 @@ std::string Megabytes(const std::optional<uint64_t>& bytes) {
 
 MemoryUsage CurrentMemoryUsage() {
     MemoryUsage usage;
-#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
-#if __GLIBC_PREREQ(2, 33)
-    const struct mallinfo2 info = mallinfo2();
-    usage.heap_in_use_bytes = static_cast<uint64_t>(info.uordblks) + static_cast<uint64_t>(info.hblkhd);
-#endif
-#endif
-    usage.rss_bytes = ReadStatusKb("VmRSS");
+    usage.rss_bytes = ReadResidentBytes();
     usage.peak_rss_bytes = ReadStatusKb("VmHWM");
     return usage;
 }
 
 std::string ToString(const MemoryUsage& usage) {
-    return fmt::format("heap {}, RSS {}, peak {}", Megabytes(usage.heap_in_use_bytes), Megabytes(usage.rss_bytes),
-                       Megabytes(usage.peak_rss_bytes));
+    return fmt::format("RSS {}, peak {}", Megabytes(usage.rss_bytes), Megabytes(usage.peak_rss_bytes));
 }
 
 }  // namespace voyahslam
