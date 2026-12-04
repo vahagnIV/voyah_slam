@@ -123,7 +123,7 @@ equivalent. Dependencies built for `gnu17` are reused (Conan's cppstd compatibil
 
 ## Install locally (Conan package)
 
-The package is `voyahslam/0.11.0` (options `shared`, default False, and `fPIC`). g2o first
+The package is `voyahslam/0.11.1` (options `shared`, default False, and `fPIC`). g2o first
 (once per profile and build type; see "One-time: package g2o with Conan"):
 
 ```
@@ -139,7 +139,7 @@ consumer). `shared=True` is rejected on Windows (no export macros) and together 
 `compiler.libcxx=c++_static` (see "Android"); shared libraries get versioned sonames
 (`libvoyah_slam.so.0.11`) and an `$ORIGIN` runpath.
 
-A consumer (`conanfile.txt` with `[requires] voyahslam/0.11.0`, generators `CMakeDeps` and
+A consumer (`conanfile.txt` with `[requires] voyahslam/0.11.1`, generators `CMakeDeps` and
 `CMakeToolchain`) must also build with C++20: install its dependencies with
 `-pr profiles/linux-gcc13` (or `-s compiler.cppstd=gnu20`, or a profile of its own that sets
 `compiler.cppstd` to 20 / gnu20), otherwise `validate()` rejects the package:
@@ -200,7 +200,7 @@ concurrentqueue, stb; our g2o) build unpatched. `test_package` is cross-built bu
    after `conan create` of a new voyahslam version). From this repository:
 
    ```
-   conan install --requires=voyahslam/0.11.0 -g CMakeDeps \
+   conan install --requires=voyahslam/0.11.1 -g CMakeDeps \
          -pr:h profiles/android-arm64 -pr:b default \
          --output-folder=<app>/app/src/main/cpp/voyahslam-deps
    ```
@@ -360,6 +360,31 @@ licence terms are not settled (`docs/TODO.md`), so do not commit or redistribute
 ```
 VOYAHSLAM_ORBVOC=/path/to/ORBvoc.txt ctest --test-dir build/build/Release -L vocabulary
 ```
+
+## Feature mask
+
+Since 0.11.1 a caller can pass a per-frame mask with each image to
+`OrbFeatureExtractor::DetectAndExtract`, to keep keypoints off regions it does not want tracked or
+mapped (grass, other cars, the vehicle's own bonnet). The library does no segmentation: the mask
+comes from the caller's own code. One call per camera, so a stereo rig passes the left mask with
+the left image and the right mask with the right image.
+
+```cpp
+// mask: images::TImageU8Gray of exactly the image's size; nonzero = drop keypoints here, 0 = keep.
+// Every pixel must be written (an Image(width, height) is uninitialised).
+auto features = extractor.DetectAndExtract(image, number_of_features, workspace, mask);
+auto wider = extractor.DetectAndExtract(image, number_of_features, workspace, mask, /*mask_margin=*/8);
+```
+
+- A keypoint is dropped when the pixel nearest to its centre is masked. With the optional
+  `mask_margin` (default 0, in level-0 pixels, a square window) it is also dropped when any masked
+  pixel lies within the margin.
+- A masked frame returns fewer features: nothing is redistributed to the unmasked area. Apart from
+  the dropped keypoints the result equals the result without a mask; an all-zero mask gives the
+  result without a mask bit for bit.
+- A mask of another size than the image throws `std::invalid_argument` (in every build).
+- The example apps take no mask yet (planned in `docs/TODO.md`); they call the overloads without
+  one, which are unchanged.
 
 ## License
 
