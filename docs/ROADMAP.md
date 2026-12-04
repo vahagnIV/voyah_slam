@@ -256,6 +256,16 @@ version bump and new Conan packages.
 The Phase 1 verification gaps and the review findings CR-01, CR-02, WR-01, WR-06 and IN-07 are fixed in
 0.9.2 (2026-10-21, patch release on branch `fix/phase1-gaps`; the other review findings are open items in TODO).
 
+## Feature mask (Phase 3.1, real-world projects)
+
+Added 2026-12-03 by user decision (real world first: the lawnmower must ignore grass, the car
+project other cars). **Done** in 0.11.1 on branch `feat/phase3.1-feature-mask`; the merge waits for
+the user's "merge and push". The caller passes a per-frame mask per camera to
+`OrbFeatureExtractor::DetectAndExtract`; masked keypoints and, with an optional margin, keypoints
+near the mask are dropped after the feature distribution, nothing is redistributed, and no mask
+means unchanged output (the ORB golden digests did not change). The apps' mask input is a TODO
+(`--mask_dir`). See DESIGN "Feature mask (Phase 3.1, MASK-01)".
+
 ## 6. TUM-VI tuning
 
 At the very end. First item: **done** (Phase 2, 0.10.0, branch
@@ -268,8 +278,8 @@ look-alike rejection (Phase 2, 0.10.0)"). Loop closing stays opt-in and off by
 default (switching it on needs the user's approval: memory about 2x, and the
 stereo start-room return is not detected yet, see TODO).
 
-Second item: **done** (Phase 3, 0.11.0, branch `feat/phase3-gba-atlas`; merge waits
-for the user's "merge and push"): the global BA is bounded by a 30 s time budget
+Second item: **done** (Phase 3, 0.11.0, branch `feat/phase3-gba-atlas`, merged to
+master as 234fb61): the global BA is bounded by a 30 s time budget
 (it publishes its last finished iteration, and a stop request cuts an iteration in
 progress), and a lost Tracker relocalizes into inactive maps (`RelocalizedInMap`,
 opt-in `keep_lost_maps`, at most 4 old maps, at most 16 candidates; MLPnP is an

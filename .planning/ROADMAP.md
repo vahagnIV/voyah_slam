@@ -253,7 +253,7 @@ Plans:
 
 **Goal:** The caller can hand a per-frame mask with every image (one per camera for stereo) and no keypoint whose centre lies in the masked area reaches tracking or mapping, so a lawnmower can ignore grass and a car can ignore other cars.
 **Depends on:** Phase 3
-**Requirements**: TBD
+**Requirements**: MASK-01
 **Success Criteria** (what must be TRUE):
   1. A frame passed with a mask yields no keypoints whose centre lies in the masked area; an optional margin also drops keypoints whose descriptor patch overlaps the mask.
   2. Stereo takes one mask per camera (left and right); a frame without a mask behaves exactly as today (ORB golden digests unchanged).
