@@ -101,6 +101,13 @@ as soon as they come up.
       (DESIGN decisions log, "Mask API").
 - [ ] **Early return in `ComputeDescriptors` when a level has no points** (output-neutral): a
       fully masked level still pays its whole-level Gaussian blur.
+- [ ] **Image and mask arguments can be swapped silently** (review IN-01): the working image and
+      the mask are both `TImageU8Gray`, so `DetectAndExtract(mask, n, image)` compiles. A
+      distinct mask type (e.g. a thin `FeatureMask` wrapper) would catch it at compile time but
+      changes the 0.11.1 API; revisit if it bites in real use.
+- [ ] **Large `mask_margin` cost is unbounded** (review IN-02): the square-window scan reads up to
+      (2M+1)^2 mask pixels per keypoint. Fine for margins of a few pixels; if large margins are
+      needed, dilate the mask once per frame (app side or an integral image) instead.
 
 ## Dataset / preprocessing
 
