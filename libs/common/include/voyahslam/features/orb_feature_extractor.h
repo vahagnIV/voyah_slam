@@ -48,6 +48,27 @@ public:
   // Convenience: builds a temporary Workspace per call (allocates the pyramid); fine for tests
   // and one-offs. A loop over frames should reuse a Workspace instead.
   [[nodiscard]] TFeatures DetectAndExtract(const images::TWorkingImage &image, size_t number_of_features) const;
+
+  // The same extraction with a caller-supplied feature mask (Phase 3.1, MASK-01): no returned
+  // keypoint lies on a masked pixel. One mask per call and per camera (stereo: each camera's call
+  // takes its own mask and Workspace); it is read only during the call and never stored.
+  //
+  // `mask` has exactly the image's width and height, otherwise std::invalid_argument is thrown in
+  // every build, with a message containing "mask" and both sizes (an empty mask included); the
+  // check runs after the image-size check and before the Workspace is touched. A nonzero pixel is
+  // masked, 0 keeps; every pixel must be written (an Image(width, height) is uninitialised);
+  // strided views are fine.
+  //
+  // A keypoint is dropped when the pixel nearest to its returned level-0 centre (std::lround of x
+  // and y, half away from zero, clamped into the image) is masked. The result is exactly the
+  // result without a mask minus the dropped keypoints, in the same order: a masked frame returns
+  // fewer features, and nothing is added or moved elsewhere. An all-zero mask gives the result
+  // without a mask bit for bit. "No mask" is the overload without one.
+  [[nodiscard]] TFeatures DetectAndExtract(const images::TWorkingImage &image, size_t number_of_features,
+                                           Workspace &out_workspace, const images::TImageU8Gray &mask) const;
+  // Convenience: builds a temporary Workspace per call, as the overload without a mask.
+  [[nodiscard]] TFeatures DetectAndExtract(const images::TWorkingImage &image, size_t number_of_features,
+                                           const images::TImageU8Gray &mask) const;
   static TDescriptorScalarType Distance(const TDescriptor& desc1, const TDescriptor& desc2);
 
   // Smallest width and height, in pixels, of every pyramid level that DetectAndExtract accepts.
@@ -85,11 +106,17 @@ private:
   // Throws std::invalid_argument when a pyramid level of a width x height image would be below
   // MinLevelSize().
   void CheckImageSize(size_t width, size_t height) const;
+  // Throws std::invalid_argument when the mask size differs from width x height.
+  static void CheckMaskSize(unsigned width, unsigned height, const images::TImageU8Gray &mask);
+  // The one implementation behind every public overload; `mask` == nullptr means no mask.
+  TFeatures DetectAndExtractImpl(const images::TWorkingImage &image, size_t number_of_features,
+                                 Workspace &out_workspace, const images::TImageU8Gray *mask) const;
 
   void Initialize();
   static decltype(scale_factors_) ComputeScaleFactors(precision_t scale, size_t levels);
   void ComputeLevels();
-  TFeatures ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid, size_t features) const;
+  TFeatures ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid, size_t features,
+                                    const images::TImageU8Gray *mask) const;
   std::tuple<geometry::TPoints2DF, geometry::TRowVectorF>
   ComputePointsPerLevel(const orb::ImagePyramid &pyramid, size_t level, int n_features) const;
   std::vector<size_t> ComputeFeaturesPerLevel(size_t number_of_features) const;

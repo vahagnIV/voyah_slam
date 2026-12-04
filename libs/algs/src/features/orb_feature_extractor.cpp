@@ -34,6 +34,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #if defined(AVX2) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -388,25 +389,86 @@ void OrbFeatureExtractor::CheckImageSize(size_t width, size_t height) const {
   }
 }
 
+namespace {
+
+// Drops the keypoints of one pyramid level whose level-0 centre lies on a masked pixel. `scale`
+// maps level coordinates to level 0 with the same double expression as the final assembly. The
+// centre pixel is the nearest one (std::lround), clamped into the image. Every read goes through
+// Image::At, which honours the offset and stride of a view.
+void DropMaskedPoints(const images::TImageU8Gray &mask, precision_t scale,
+                      geometry::TPoints2DF &out_points,
+                      geometry::TRowVectorF &out_strengths) {
+  const long max_x = static_cast<long>(mask.Width()) - 1;
+  const long max_y = static_cast<long>(mask.Height()) - 1;
+  std::vector<Eigen::Index> kept;
+  kept.reserve(static_cast<size_t>(out_points.cols()));
+  for (Eigen::Index i = 0; i < out_points.cols(); ++i) {
+    const long px = std::clamp(std::lround(out_points(0, i) * scale), 0L, max_x);
+    const long py = std::clamp(std::lround(out_points(1, i) * scale), 0L, max_y);
+    if (mask.At(py, px, 0) == 0)
+      kept.push_back(i);
+  }
+  if (static_cast<Eigen::Index>(kept.size()) == out_points.cols())
+    return;
+  out_points = out_points(Eigen::all, kept).eval();
+  out_strengths = out_strengths(Eigen::all, kept).eval();
+}
+
+} // namespace
+
+void OrbFeatureExtractor::CheckMaskSize(unsigned width, unsigned height,
+                                        const images::TImageU8Gray &mask) {
+  if (mask.Width() != width || mask.Height() != height) {
+    throw std::invalid_argument(
+        "OrbFeatureExtractor: mask " + std::to_string(mask.Width()) + "x" +
+        std::to_string(mask.Height()) + " does not match image " +
+        std::to_string(width) + "x" + std::to_string(height));
+  }
+}
+
 double OrbFeatureExtractor::ScaleFactor(uint8_t level) const {
   return scale_factors_[level];
 }
 
 size_t OrbFeatureExtractor::num_levels() const { return scale_factors_.size(); }
 
-OrbFeatureExtractor::TFeatures
-OrbFeatureExtractor::DetectAndExtract(const images::TWorkingImage &image,
-                                      size_t number_of_features,
-                                      Workspace &out_workspace) const {
-  // Before the workspace is touched: a rejected image leaves it as it was.
+OrbFeatureExtractor::TFeatures OrbFeatureExtractor::DetectAndExtractImpl(
+    const images::TWorkingImage &image, size_t number_of_features,
+    Workspace &out_workspace, const images::TImageU8Gray *mask) const {
+  // Before the workspace is touched: a rejected image or mask leaves it as it was.
   CheckImageSize(image.Width(), image.Height());
+  if (mask != nullptr)
+    CheckMaskSize(image.Width(), image.Height(), *mask);
   orb::ImagePyramid &pyramid = out_workspace.pyramid_;
   // A reused workspace re-initialises on another image size, level count or scale factor.
   if (!pyramid.Fits(image.Width(), image.Height(), scale_factors_))
     pyramid.Initialize(image.Width(), image.Height(), scale_factors_);
 
   pyramid.Build(image);
-  return ComputeKeyPointsOctTree(pyramid, number_of_features);
+  return ComputeKeyPointsOctTree(pyramid, number_of_features, mask);
+}
+
+OrbFeatureExtractor::TFeatures
+OrbFeatureExtractor::DetectAndExtract(const images::TWorkingImage &image,
+                                      size_t number_of_features,
+                                      Workspace &out_workspace) const {
+  return DetectAndExtractImpl(image, number_of_features, out_workspace, nullptr);
+}
+
+OrbFeatureExtractor::TFeatures
+OrbFeatureExtractor::DetectAndExtract(const images::TWorkingImage &image,
+                                      size_t number_of_features,
+                                      Workspace &out_workspace,
+                                      const images::TImageU8Gray &mask) const {
+  return DetectAndExtractImpl(image, number_of_features, out_workspace, &mask);
+}
+
+OrbFeatureExtractor::TFeatures
+OrbFeatureExtractor::DetectAndExtract(const images::TWorkingImage &image,
+                                      size_t number_of_features,
+                                      const images::TImageU8Gray &mask) const {
+  Workspace workspace;
+  return DetectAndExtract(image, number_of_features, workspace, mask);
 }
 
 OrbFeatureExtractor::TFeatures
@@ -548,7 +610,8 @@ OrbFeatureExtractor::ComputeFeaturesPerLevel(size_t number_of_features) const {
 
 OrbFeatureExtractor::TFeatures
 OrbFeatureExtractor::ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid,
-                                             size_t features) const {
+                                             size_t features,
+                                             const images::TImageU8Gray *mask) const {
 
   std::vector<size_t> features_per_level = ComputeFeaturesPerLevel(features);
 
@@ -560,6 +623,13 @@ OrbFeatureExtractor::ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid,
   for (size_t level = 0; level < scale_factors_.size(); level++) {
     auto [r_points, r_strengths] =
         ComputePointsPerLevel(pyramid, level, features_per_level[level]);
+    // The mask filters the quadtree's output, not its input (D-07): removing masked corners
+    // before the distribution would change which corner wins a node and how deep nodes split,
+    // so unmasked areas would receive keypoints they do not receive without the mask. Here the
+    // masked result is exactly the unmasked one minus the dropped keypoints, and orientation and
+    // descriptors are computed only for the kept ones.
+    if (mask != nullptr)
+      DropMaskedPoints(*mask, scale_factors_[level], r_points, r_strengths);
     auto r_angles = ComputeOrientation(pyramid[level], r_points);
     auto r_descriptors =
         ComputeDescriptors(pyramid[level], r_points, r_angles);
