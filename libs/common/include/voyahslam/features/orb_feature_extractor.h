@@ -64,11 +64,20 @@ public:
   // result without a mask minus the dropped keypoints, in the same order: a masked frame returns
   // fewer features, and nothing is added or moved elsewhere. An all-zero mask gives the result
   // without a mask bit for bit. "No mask" is the overload without one.
+  //
+  // `mask_margin` M > 0 also drops a keypoint when any masked pixel lies in the square window of
+  // half-side M around its centre pixel (Chebyshev distance <= M, in level-0 pixels whatever the
+  // keypoint's level, clipped at the image border). Square because the ORB patch is a 31x31 square
+  // and the square bounds the disc. At pyramid level L the descriptor patch spans about
+  // 15 x 1.2^L level-0 pixels from the centre, so a fixed M protects fine levels fully and coarse
+  // levels partly. Any value is accepted (one beyond the image size covers the whole image);
+  // the default 0 tests the centre pixel only.
   [[nodiscard]] TFeatures DetectAndExtract(const images::TWorkingImage &image, size_t number_of_features,
-                                           Workspace &out_workspace, const images::TImageU8Gray &mask) const;
+                                           Workspace &out_workspace, const images::TImageU8Gray &mask,
+                                           unsigned mask_margin = 0) const;
   // Convenience: builds a temporary Workspace per call, as the overload without a mask.
   [[nodiscard]] TFeatures DetectAndExtract(const images::TWorkingImage &image, size_t number_of_features,
-                                           const images::TImageU8Gray &mask) const;
+                                           const images::TImageU8Gray &mask, unsigned mask_margin = 0) const;
   static TDescriptorScalarType Distance(const TDescriptor& desc1, const TDescriptor& desc2);
 
   // Smallest width and height, in pixels, of every pyramid level that DetectAndExtract accepts.
@@ -110,13 +119,14 @@ private:
   static void CheckMaskSize(unsigned width, unsigned height, const images::TImageU8Gray &mask);
   // The one implementation behind every public overload; `mask` == nullptr means no mask.
   TFeatures DetectAndExtractImpl(const images::TWorkingImage &image, size_t number_of_features,
-                                 Workspace &out_workspace, const images::TImageU8Gray *mask) const;
+                                 Workspace &out_workspace, const images::TImageU8Gray *mask,
+                                 unsigned mask_margin) const;
 
   void Initialize();
   static decltype(scale_factors_) ComputeScaleFactors(precision_t scale, size_t levels);
   void ComputeLevels();
   TFeatures ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid, size_t features,
-                                    const images::TImageU8Gray *mask) const;
+                                    const images::TImageU8Gray *mask, unsigned mask_margin) const;
   std::tuple<geometry::TPoints2DF, geometry::TRowVectorF>
   ComputePointsPerLevel(const orb::ImagePyramid &pyramid, size_t level, int n_features) const;
   std::vector<size_t> ComputeFeaturesPerLevel(size_t number_of_features) const;

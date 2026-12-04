@@ -391,21 +391,46 @@ void OrbFeatureExtractor::CheckImageSize(size_t width, size_t height) const {
 
 namespace {
 
-// Drops the keypoints of one pyramid level whose level-0 centre lies on a masked pixel. `scale`
-// maps level coordinates to level 0 with the same double expression as the final assembly. The
-// centre pixel is the nearest one (std::lround), clamped into the image. Every read goes through
-// Image::At, which honours the offset and stride of a view.
-void DropMaskedPoints(const images::TImageU8Gray &mask, precision_t scale,
-                      geometry::TPoints2DF &out_points,
+// Drops the keypoints of one pyramid level whose level-0 centre lies on a masked pixel, or, with
+// `mask_margin` > 0, whose square window of half-side `mask_margin` level-0 pixels around that
+// centre pixel (clipped at the image border) holds a masked pixel. `scale` maps level coordinates
+// to level 0 with the same double expression as the final assembly. The centre pixel is the
+// nearest one (std::lround), clamped into the image. Every read goes through Image::At, which
+// honours the offset and stride of a view.
+void DropMaskedPoints(const images::TImageU8Gray &mask, unsigned mask_margin,
+                      precision_t scale, geometry::TPoints2DF &out_points,
                       geometry::TRowVectorF &out_strengths) {
-  const long max_x = static_cast<long>(mask.Width()) - 1;
-  const long max_y = static_cast<long>(mask.Height()) - 1;
+  const long width = static_cast<long>(mask.Width());
+  const long height = static_cast<long>(mask.Height());
+  // Clamped before any arithmetic: a margin near UINT_MAX must not wrap px - m, and a margin
+  // beyond the image already covers all of it.
+  const long m = static_cast<long>(
+      std::min<unsigned long>(mask_margin, static_cast<unsigned long>(std::max(width, height))));
   std::vector<Eigen::Index> kept;
   kept.reserve(static_cast<size_t>(out_points.cols()));
   for (Eigen::Index i = 0; i < out_points.cols(); ++i) {
-    const long px = std::clamp(std::lround(out_points(0, i) * scale), 0L, max_x);
-    const long py = std::clamp(std::lround(out_points(1, i) * scale), 0L, max_y);
-    if (mask.At(py, px, 0) == 0)
+    const long px = std::clamp(std::lround(out_points(0, i) * scale), 0L, width - 1);
+    const long py = std::clamp(std::lround(out_points(1, i) * scale), 0L, height - 1);
+    bool masked = false;
+    if (m == 0) {
+      masked = mask.At(py, px, 0) != 0;
+    } else {
+      const long x0 = std::max(0L, px - m);
+      const long x1 = std::min(width - 1, px + m);
+      const long y0 = std::max(0L, py - m);
+      const long y1 = std::min(height - 1, py + m);
+      for (long y = y0; y <= y1 && !masked; ++y) {
+        // One row is contiguous (C = 1); the pointer comes from At, never from the width.
+        const uint8_t *row = &mask.At(y, x0, 0);
+        for (long k = 0; k <= x1 - x0; ++k) {
+          if (row[k] != 0) {
+            masked = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!masked)
       kept.push_back(i);
   }
   if (static_cast<Eigen::Index>(kept.size()) == out_points.cols())
@@ -434,7 +459,8 @@ size_t OrbFeatureExtractor::num_levels() const { return scale_factors_.size(); }
 
 OrbFeatureExtractor::TFeatures OrbFeatureExtractor::DetectAndExtractImpl(
     const images::TWorkingImage &image, size_t number_of_features,
-    Workspace &out_workspace, const images::TImageU8Gray *mask) const {
+    Workspace &out_workspace, const images::TImageU8Gray *mask,
+    unsigned mask_margin) const {
   // Before the workspace is touched: a rejected image or mask leaves it as it was.
   CheckImageSize(image.Width(), image.Height());
   if (mask != nullptr)
@@ -445,30 +471,33 @@ OrbFeatureExtractor::TFeatures OrbFeatureExtractor::DetectAndExtractImpl(
     pyramid.Initialize(image.Width(), image.Height(), scale_factors_);
 
   pyramid.Build(image);
-  return ComputeKeyPointsOctTree(pyramid, number_of_features, mask);
+  return ComputeKeyPointsOctTree(pyramid, number_of_features, mask, mask_margin);
 }
 
 OrbFeatureExtractor::TFeatures
 OrbFeatureExtractor::DetectAndExtract(const images::TWorkingImage &image,
                                       size_t number_of_features,
                                       Workspace &out_workspace) const {
-  return DetectAndExtractImpl(image, number_of_features, out_workspace, nullptr);
+  return DetectAndExtractImpl(image, number_of_features, out_workspace, nullptr, 0);
 }
 
 OrbFeatureExtractor::TFeatures
 OrbFeatureExtractor::DetectAndExtract(const images::TWorkingImage &image,
                                       size_t number_of_features,
                                       Workspace &out_workspace,
-                                      const images::TImageU8Gray &mask) const {
-  return DetectAndExtractImpl(image, number_of_features, out_workspace, &mask);
+                                      const images::TImageU8Gray &mask,
+                                      unsigned mask_margin) const {
+  return DetectAndExtractImpl(image, number_of_features, out_workspace, &mask,
+                              mask_margin);
 }
 
 OrbFeatureExtractor::TFeatures
 OrbFeatureExtractor::DetectAndExtract(const images::TWorkingImage &image,
                                       size_t number_of_features,
-                                      const images::TImageU8Gray &mask) const {
+                                      const images::TImageU8Gray &mask,
+                                      unsigned mask_margin) const {
   Workspace workspace;
-  return DetectAndExtract(image, number_of_features, workspace, mask);
+  return DetectAndExtract(image, number_of_features, workspace, mask, mask_margin);
 }
 
 OrbFeatureExtractor::TFeatures
@@ -611,7 +640,8 @@ OrbFeatureExtractor::ComputeFeaturesPerLevel(size_t number_of_features) const {
 OrbFeatureExtractor::TFeatures
 OrbFeatureExtractor::ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid,
                                              size_t features,
-                                             const images::TImageU8Gray *mask) const {
+                                             const images::TImageU8Gray *mask,
+                                             unsigned mask_margin) const {
 
   std::vector<size_t> features_per_level = ComputeFeaturesPerLevel(features);
 
@@ -629,7 +659,8 @@ OrbFeatureExtractor::ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid,
     // masked result is exactly the unmasked one minus the dropped keypoints, and orientation and
     // descriptors are computed only for the kept ones.
     if (mask != nullptr)
-      DropMaskedPoints(*mask, scale_factors_[level], r_points, r_strengths);
+      DropMaskedPoints(*mask, mask_margin, scale_factors_[level], r_points,
+                       r_strengths);
     auto r_angles = ComputeOrientation(pyramid[level], r_points);
     auto r_descriptors =
         ComputeDescriptors(pyramid[level], r_points, r_angles);

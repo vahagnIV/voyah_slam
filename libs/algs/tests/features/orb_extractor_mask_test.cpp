@@ -99,17 +99,30 @@ void CentrePixel(const images::TImageU8Gray& mask, double x, double y, long& out
     out_py = std::clamp(std::lround(y), 0L, static_cast<long>(mask.Height()) - 1);
 }
 
-bool CentrePixelMasked(const images::TImageU8Gray& mask, double x, double y) {
+// True when a nonzero mask pixel lies in the square window of half-side `margin` around the
+// centre pixel, clipped at the image border (margin 0: the centre pixel only).
+bool WindowMasked(const images::TImageU8Gray& mask, double x, double y, unsigned margin = 0) {
     long px, py;
     CentrePixel(mask, x, y, px, py);
-    return mask.At(py, px, 0) != 0;
+    const long limit = static_cast<long>(std::max(mask.Width(), mask.Height()));
+    const long m = static_cast<long>(std::min<unsigned long>(margin, limit));
+    const long x0 = std::max(0L, px - m), x1 = std::min(static_cast<long>(mask.Width()) - 1, px + m);
+    const long y0 = std::max(0L, py - m), y1 = std::min(static_cast<long>(mask.Height()) - 1, py + m);
+    for (long yy = y0; yy <= y1; ++yy)
+        for (long xx = x0; xx <= x1; ++xx)
+            if (mask.At(yy, xx, 0) != 0) return true;
+    return false;
 }
 
-// The baseline's columns whose centre is not masked, in baseline order.
-Features Expected(const Features& baseline, const images::TImageU8Gray& mask) {
+bool CentrePixelMasked(const images::TImageU8Gray& mask, double x, double y) {
+    return WindowMasked(mask, x, y, 0);
+}
+
+// The baseline's columns whose window is not masked, in baseline order.
+Features Expected(const Features& baseline, const images::TImageU8Gray& mask, unsigned margin = 0) {
     std::vector<Eigen::Index> kept;
     for (Eigen::Index i = 0; i < baseline.points().cols(); ++i)
-        if (!CentrePixelMasked(mask, baseline.points()(0, i), baseline.points()(1, i)))
+        if (!WindowMasked(mask, baseline.points()(0, i), baseline.points()(1, i), margin))
             kept.push_back(i);
     geometry::TPoints2DF points = baseline.points()(Eigen::all, kept).eval();
     geometry::TRowVectorF strengths = baseline.strengths()(Eigen::all, kept).eval();
@@ -136,6 +149,15 @@ TEST(OrbMaskTest, AllZeroMaskEqualsNoMask) {
     EXPECT_TRUE(SameFeatures(extractor.DetectAndExtract(image, kFeatures, workspace, zero),
                              baseline));
     EXPECT_TRUE(SameFeatures(extractor.DetectAndExtract(image, kFeatures, zero), baseline));
+
+    for (const unsigned margin : {7u, std::numeric_limits<unsigned>::max()}) {
+        EXPECT_TRUE(SameFeatures(
+            extractor.DetectAndExtract(image, kFeatures, workspace, zero, margin), baseline))
+            << "margin " << margin;
+        EXPECT_TRUE(
+            SameFeatures(extractor.DetectAndExtract(image, kFeatures, zero, margin), baseline))
+            << "margin " << margin;
+    }
 }
 
 TEST(OrbMaskTest, NoKeypointCentreOnMaskedPixel) {
@@ -192,4 +214,47 @@ TEST(OrbMaskTest, MaskOfAnotherSizeThrows) {
     EXPECT_TRUE(ThrowsInvalidArgumentContaining(
         [&] { (void)extractor.DetectAndExtract(small, kFeatures, reused, zero); }, "mask"));
     EXPECT_TRUE(SameFeatures(extractor.DetectAndExtract(image, kFeatures, reused, zero), first));
+}
+
+TEST(OrbMaskTest, MarginDropsKeypointsNearTheMask) {
+    const OrbFeatureExtractor extractor;
+    const images::TWorkingImage image = MakeNoiseImage(kSize, 7);
+    const images::TImageU8Gray mask = MakeBlockMask(kSize);
+    const Features baseline = extractor.DetectAndExtract(image, kFeatures);
+
+    Workspace workspace;
+    Eigen::Index previous = extractor.DetectAndExtract(image, kFeatures, workspace, mask)
+                                .points()
+                                .cols();
+    const Eigen::Index at_margin_0 = previous;
+    for (const unsigned margin : {3u, 10u, 40u}) {
+        const Features result = extractor.DetectAndExtract(image, kFeatures, workspace, mask, margin);
+        EXPECT_TRUE(SameFeatures(result, Expected(baseline, mask, margin))) << "margin " << margin;
+        for (Eigen::Index i = 0; i < result.points().cols(); ++i)
+            EXPECT_FALSE(WindowMasked(mask, result.points()(0, i), result.points()(1, i), margin))
+                << "margin " << margin << " keypoint " << i;
+        EXPECT_LE(result.points().cols(), previous) << "margin " << margin;
+        previous = result.points().cols();
+    }
+    EXPECT_LT(previous, at_margin_0);
+}
+
+TEST(OrbMaskTest, MarginIsClippedAtTheBorderAndCannotOverflow) {
+    const OrbFeatureExtractor extractor;
+    const images::TWorkingImage image = MakeNoiseImage(kSize, 7);
+    const images::TImageU8Gray strip = MakeMask(kSize, kSize, 255, 504, 0, kSize, kSize);
+    const images::TImageU8Gray zero = MakeMask(kSize, kSize, 255, 0, 0, 0, 0);
+    const Features baseline = extractor.DetectAndExtract(image, kFeatures);
+    ASSERT_GT(baseline.points().cols(), 0);
+
+    Workspace workspace;
+    EXPECT_TRUE(SameFeatures(extractor.DetectAndExtract(image, kFeatures, workspace, strip, 20),
+                             Expected(baseline, strip, 20)));
+
+    constexpr unsigned kHuge = std::numeric_limits<unsigned>::max();
+    Features everything;
+    EXPECT_NO_THROW(everything = extractor.DetectAndExtract(image, kFeatures, workspace, strip, kHuge));
+    EXPECT_EQ(everything.points().cols(), 0);
+    EXPECT_TRUE(SameFeatures(extractor.DetectAndExtract(image, kFeatures, workspace, zero, kHuge),
+                             baseline));
 }
