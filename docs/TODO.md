@@ -63,6 +63,10 @@ as soon as they come up.
 
 - [x] The pyramid is preallocated and reused per `Workspace` (done 2026-10-14,
       0.7.0, ownership audit #7); the blur buffers remain (EXTR-01).
+- [ ] **EXTR-01 keeps the mask contract (Phase 3.1).** The rework below (FAST once per level)
+      must keep the feature mask contract: the filter runs after the distribution and the
+      result is the unmasked result minus the masked keypoints; re-run `OrbMaskTest.*` and
+      `OrbExtractorGoldenTest.Corridor1AllZeroMaskEqualsNoMask`.
 - [ ] Run FAST once per pyramid level (our bit-exact port of OpenCV's FAST,
       `features/fast.h`, since 2026-10-11, still called per cell); assign
       corners to cells (≥ 20 if any, else ≥ 7). Removes the blind strips at
@@ -81,6 +85,22 @@ as soon as they come up.
 - [ ] Preallocate blur and pyramid buffers (no per-frame image allocations).
 - [ ] Check border handling (ORB-SLAM3 pads levels by 19 px).
 - [ ] Parallel left/right extraction for stereo.
+
+## Feature mask (Phase 3.1, 2026-12-04)
+
+- [ ] **Example-app mask input `--mask_dir`** (one PNG per frame, per camera): the apps pass no
+      mask today; the library API is done (MASK-01). Deferred by the user on 2026-12-04.
+- [ ] **Backfill or pre-filter at mask edges.** A masked best-of-node corner suppresses the
+      weaker unmasked corners of its quadtree node, so unmasked area near a mask edge can lose
+      its feature (DESIGN "Feature mask (Phase 3.1, MASK-01)"). Revisit if real use shows
+      feature starvation at mask edges. Needs a user decision because it changes D-07's rule
+      (the user declined budget redistribution).
+- [ ] **Margin scaled by pyramid level.** A fixed level-0 `mask_margin` covers the descriptor
+      patch of coarse levels only partly (about 15 x 1.2^L level-0 pixels at level L); a
+      per-level margin would be a third mask option, so it would also force the options struct
+      (DESIGN decisions log, "Mask API").
+- [ ] **Early return in `ComputeDescriptors` when a level has no points** (output-neutral): a
+      fully masked level still pays its whole-level Gaussian blur.
 
 ## Dataset / preprocessing
 
