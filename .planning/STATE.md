@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 4
-current_phase_name: Feature Front-End and Geometry Robustness
+current_phase: "3.2"
+current_phase_name: gRPC Event Observer
 status: planning
 stopped_at: Phase 03.1 complete, ready to plan Phase 4
-last_updated: "2026-12-04T10:43:06.127Z"
-last_activity: 2026-12-04
-last_activity_desc: Phase 03.1 complete, transitioned to Phase 4
-state_head: f2d6e03a8dde4adf7371ea555a01c8b73a28c5d5
+last_updated: "2026-12-13T09:37:08.114Z"
+last_activity: 2026-12-13
+last_activity_desc: Phase 3.2 gRPC Event Observer inserted
+state_head: 36e1738620db4f3ad40724db338f5127ec717fba
 progress:
-  total_phases: 8
+  total_phases: 9
   completed_phases: 3
   total_plans: 53
   completed_plans: 53
-  percent: 43
+  percent: 33
 ---
 
 # Project State
@@ -23,16 +23,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-06)
 
 **Core value:** ORB-SLAM3-class accuracy on real sequences (TUM-VI corridor, mono and stereo) delivered through a lock-free, replica-per-thread, event-only architecture.
-**Current focus:** Phase 03.1 — Feature Mask
+**Current focus:** Phase 03.2 — gRPC Event Observer
 
 ## Current Position
 
-Phase: 4 — Feature Front-End and Geometry Robustness
+Phase: 3.2 — gRPC Event Observer
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-04 — Phase 03.1 complete, transitioned to Phase 4
+Last activity: 2026-12-13 — Phase 3.2 gRPC Event Observer inserted
 
-Progress: [████░░░░░░] 43%
+Progress: [███░░░░░░░] 33%
 
 ## Performance Metrics
 
@@ -211,6 +211,7 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 ### Roadmap Evolution
 
 - Phase 3.1 inserted after Phase 3: Feature mask for real-world projects (lawnmower grass, other cars); real-world-first priority (URGENT)
+- Phase 3.2 inserted after Phase 3.1: gRPC event observer (one-way, snapshot on connect, C++ client, optional voyah_grpc)
 
 ## Deferred Items
 

@@ -35,6 +35,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 2: Loop-Closing False-Positive Rejection** - Reject same-heading look-alike loops and false merges so loop closing and merging stop worsening corridor1 (ROADMAP step 6, first item) (completed 2026-11-06)
 - [x] **Phase 3: Multi-Map and Global BA Hardening** - Bound global BA time and memory and let a lost Tracker relocalize into inactive maps (completed 2026-12-04)
 - [x] **Phase 3.1: Feature Mask** (INSERTED) - Per-frame caller mask per camera drops masked keypoints (lawnmower grass, other cars) (completed 2026-12-04)
+- [ ] **Phase 3.2: gRPC Event Observer** (INSERTED) - Async observer streams serialized events over gRPC; snapshot on connect; C++ client library
 - [ ] **Phase 4: Feature Front-End and Geometry Robustness** - Per-level FAST extractor, 5-point solver and full-FOV rays, descriptor-traits layering, own vocabulary
 - [ ] **Phase 5: Consumer Runtime and Platform Readiness** - Lossy delivery for display observers, storage and pool sizing, Tracker measurement policy, arm64/Android validation
 - [ ] **Phase 6: Remote Components and Mixed-Camera Maps** - Serialization and remote viewer, component late joining, mono and stereo keyframes in one map
@@ -269,6 +270,22 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [x] 03.1-02-PLAN.md — version 0.11.1 (SOVERSION 0.11) and README mask section; MASK-01 traced; release docs; gates (check_all, apps, conan static, shared and android)
+
+### Phase 03.2: gRPC Event Observer (INSERTED)
+
+**Goal:** A remote process can watch a running SLAM over gRPC: an asynchronous observer serializes the events and streams them to any number of clients, a client that connects mid-run (or falls behind) first receives a full-map snapshot and then the live events, and a C++ client library rebuilds the events on the other side.
+**Depends on:** Phase 3.1
+**Requirements**: TBD (part of REMOTE-01; snapshot on connect touches LATE-01 for this observer only)
+**Success Criteria** (what must be TRUE):
+  1. SLAM runs a gRPC server inside a new optional library (`voyah_grpc`, Conan option `with_grpc`, off by default); the core package and the Android build do not depend on gRPC or protobuf.
+  2. A client calls a server-streaming subscribe RPC and receives every event type as a serialized message; the C++ client library rebuilds them into the library's event types, equal to the originals (round-trip tests for every event type).
+  3. A client that connects mid-run first receives a full-map snapshot of the Atlas (all live maps, active map), then the live events; its rebuilt Atlas ends equal to the Tracker's replica (a test compares them). A client that falls too far behind is brought back in sync by a new snapshot, not disconnected; slow clients never stall SLAM.
+  4. What is sent is configurable per client (default everything, including measurements, descriptors and BoW); several clients at once; `check_all` green.
+**Plans:** 0 plans
+**Notes**: One-way only (SLAM to listeners); remote components publishing back into SLAM, a remote viewer app and other languages' clients are later work (the .proto allows them). User decisions 2026-12-13.
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 03.2 to break down)
 
 ### Phase 4: Feature Front-End and Geometry Robustness
 
