@@ -1,0 +1,1 @@
+No external API integration: the phase builds the library's own optional gRPC observer service (a server and a C++ client for a proto defined in this repository) and links gRPC, protobuf, libpng and libjpeg-turbo from Conan Center as local libraries; no external service, hosted API or third-party endpoint is called.
