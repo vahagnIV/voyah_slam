@@ -256,6 +256,21 @@ frames, init on frame 1 with 358 points, no loss, median 232 inliers.
 
 ## Map & events
 
+- [ ] **Reference distance is never refreshed (found 2026-12-13, Phase 3.2
+      research; do before Phase 3.2 executes).** `PointReference::distance`
+      (`||X - C_ref||`, feeds level prediction in the Tracker and the fuse
+      matcher) is set once when a point gets its reference and never updated,
+      while local BA, loop correction, merges and global BA move points and
+      keyframes. ORB-SLAM3 recomputes it with the normal in
+      `MapPoint::UpdateNormalAndDepth()`. Fix: the Mapper recomputes it
+      wherever it recomputes the normal (and when the reference moves to another
+      keyframe) and sends it in `MapTransaction` (`updated_distances` next to
+      `updated_normals`, and with new points); replicas take the sent value,
+      never recompute. Cost: one 3D norm per moved point, negligible. Behaviour
+      change in tracking: validate with the dataset trajectory runs, own
+      release. Phase 3.2's snapshot then carries the distance and the remote
+      Atlas equals the Tracker's exactly (03.2-CONTEXT D-18).
+
 - [ ] `MapPointStorage` growth (OQ 2): ids are append-only (removal only marks
       a point dead), so storage grows with every point ever created in a map;
       decide whether/when to compact (a compaction would need an id remap
