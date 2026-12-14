@@ -253,6 +253,8 @@ TEST_F(TrackerTest, MergesOwnFrameObservationsIntoLastFrame) {
         created->new_positions.col(0) = geometry::TPoint3DF(0, 0, 5);
         created->new_descriptors.col(0).setZero();
         created->new_normals.col(0) = geometry::TPoint3DF(0, 0, 1);
+        created->new_distances.col(0)(0) =
+            (geometry::TPoint3DF(0, 0, 5) - added.T_cw.Inverse().translation()).norm();
         injector_.Notify(std::move(created));
         Drain();
     };
@@ -883,6 +885,8 @@ protected:
             correction->updated_ids[i] = alive[i];
             correction->updated_positions.col(col) = S.Transform(replica.Position(alive[i]));
             correction->updated_normals.col(col) = S.rotation() * replica.Normal(alive[i]);
+            // A rigid move of the whole world keeps every reference distance.
+            correction->updated_distances.col(col)(0) = replica.Reference(alive[i])->distance;
             correction->updated_descriptors.col(col) = replica.Descriptor(alive[i]);
         }
         correction->removed_frames = removed_frames;
@@ -1036,6 +1040,8 @@ protected:
             const auto col = static_cast<Eigen::Index>(i);
             target->new_positions.col(col) = S.Transform(absorbed.Position(point));
             target->new_normals.col(col) = S.rotation() * absorbed.Normal(point);
+            // The similarity is rigid: the reference distance is unchanged.
+            target->new_distances.col(col)(0) = absorbed.Reference(point)->distance;
             target->new_descriptors.col(col) = absorbed.Descriptor(point);
             frame.observed_features.push_back(feature);
             frame.observed_points.push_back(map::MapPointId{static_cast<uint32_t>(i)});
@@ -1083,6 +1089,8 @@ protected:
             merge->updated_ids[i] = id;
             merge->updated_positions.col(col) = S.Transform(absorbed.Position(old));
             merge->updated_normals.col(col) = S.rotation() * absorbed.Normal(old);
+            // Rigid move: the reference distance is unchanged.
+            merge->updated_distances.col(col)(0) = absorbed.Reference(old)->distance;
             merge->updated_descriptors.col(col) = absorbed.Descriptor(old);
             expected_[old.value] = id;
             if (removed && old == *removed) {
@@ -1346,6 +1354,8 @@ TEST_F(TrackerMergeTest, MergeOfAnotherMapLeavesTrackerAlone) {
         merge->updated_ids[i] = *new_ids[alive[i].value];
         merge->updated_positions.col(col) = S_inverse.Transform(absorbed.Position(alive[i]));
         merge->updated_normals.col(col) = S_inverse.rotation() * absorbed.Normal(alive[i]);
+        // Rigid move: the reference distance is unchanged.
+        merge->updated_distances.col(col)(0) = absorbed.Reference(alive[i])->distance;
         merge->updated_descriptors.col(col) = absorbed.Descriptor(alive[i]);
     }
     injector_.Notify(std::move(merge));

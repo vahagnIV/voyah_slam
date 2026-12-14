@@ -61,6 +61,8 @@ public:
             event->new_positions.col(i) = Eigen::Vector3d(first_point + i, 0, 5).cast<precision_t>();
             event->new_descriptors.col(i).setZero();
             event->new_normals.col(i) = Eigen::Vector3d(0, 0, 1).cast<precision_t>();
+            // The distance from the Frame at x = tx to the point at (first_point + i, 0, 5).
+            event->new_distances.col(i)(0) = (Eigen::Vector3d(first_point + i, 0, 5) - Eigen::Vector3d(-tx, 0, 0)).norm();
         }
         event->active_map = map::MapId{map};
         fill(*event);

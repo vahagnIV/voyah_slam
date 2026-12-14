@@ -127,6 +127,8 @@ void BuildMap(TReplica& out_replica, const Scene& scene, const std::vector<Rigid
             event.new_positions.col(col) = map_points[i];
             event.new_descriptors.col(col).setZero();
             event.new_normals.col(col) = TPoint3DF(0, 0, -1);
+            // Every Frame observes every point: the reference is Frame 0.
+            event.new_distances.col(col)(0) = (map_points[i] - map_poses[0].Inverse().translation()).norm();
         }
     });
 }
@@ -161,6 +163,8 @@ TEST(GlobalBaProblemTest, IncludesEveryFrameAndObservedPoint) {
             event.new_positions.col(i) = TPoint3DF(1, 1, 1);
             event.new_descriptors.col(i).setZero();
             event.new_normals.col(i) = TPoint3DF(0, 0, 1);
+            // No Frame observes these points (no reference); the distance from Frame 100.
+            event.new_distances.col(i)(0) = (TPoint3DF(1, 1, 1) - scene.poses[2].Inverse().translation()).norm();
         }
     });
     // Alive without an observation: off the replica's invariant (as

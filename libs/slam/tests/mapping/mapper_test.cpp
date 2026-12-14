@@ -93,6 +93,7 @@ struct Published {
     geometry::TPoints3DF positions;
     TDescriptors point_descriptors;
     geometry::TPoints3DF normals;
+    std::vector<double> distances;  // the new points' sent reference distances
     size_t num_updated = 0;
     size_t num_added_observations = 0;
     std::vector<events::TransactionObservation> added_observations;
@@ -101,6 +102,7 @@ struct Published {
     geometry::TPoints3DF updated_positions;
     TDescriptors updated_descriptors;
     geometry::TPoints3DF updated_normals;
+    std::vector<double> updated_distances;  // the updated points' sent reference distances
     // The removal parts: removed observations, replaced and removed points,
     // updated poses, removed Frames (their total count), and the first three.
     size_t num_other_parts = 0;
@@ -224,6 +226,9 @@ protected:
                 p.positions = transaction->new_positions.matrix();
                 p.point_descriptors = transaction->new_descriptors.matrix();
                 p.normals = transaction->new_normals.matrix();
+                for (Eigen::Index i = 0; i < transaction->new_distances.cols(); ++i) {
+                    p.distances.push_back(transaction->new_distances.col(i)(0));
+                }
                 p.num_updated = transaction->updated_ids.size();
                 p.num_added_observations = transaction->added_observations.size();
                 p.added_observations = transaction->added_observations;
@@ -231,6 +236,9 @@ protected:
                 p.updated_positions = transaction->updated_positions.matrix();
                 p.updated_descriptors = transaction->updated_descriptors.matrix();
                 p.updated_normals = transaction->updated_normals.matrix();
+                for (Eigen::Index i = 0; i < transaction->updated_distances.cols(); ++i) {
+                    p.updated_distances.push_back(transaction->updated_distances.col(i)(0));
+                }
                 p.num_other_parts = transaction->removed_observations.size() +
                                     transaction->replaced_points.size() +
                                     transaction->removed_points.size() +
@@ -956,7 +964,15 @@ protected:
             EXPECT_EQ(actual->keyframe, expected->keyframe) << "point " << p;
             EXPECT_EQ(actual->feature, expected->feature) << "point " << p;
             EXPECT_EQ(actual->level, expected->level) << "point " << p;
-            EXPECT_NEAR(actual->distance, expected->distance, 1e-9) << "point " << p;
+            // The replica holds exactly the distance the Mapper sent ...
+            EXPECT_EQ(actual->distance, expected->distance) << "point " << p;
+            // ... and it is fresh: ||X - C_ref|| at the final position and
+            // reference pose (ORB-SLAM3 UpdateNormalAndDepth).
+            const tracking::ReplicaKeyFrame<Extractor>* reference = replica().keyframe(expected->keyframe);
+            ASSERT_NE(reference, nullptr) << "point " << p;
+            const geometry::TPoint3DF centre = reference->T_cw.Inverse().translation();
+            EXPECT_NEAR(expected->distance, (replica().Position(point) - centre).norm(), 1e-9)
+                << "point " << p;
         }
     }
 
@@ -2309,6 +2325,46 @@ TEST_F(MapperQualityTest, LocalBaReducesReprojectionError) {
     ExpectReplicaConsistent();
 }
 
+TEST_F(MapperQualityTest, RefinementRefreshesReferenceDistances) {
+    // The new Frame is posed off its true pose, so local BA moves it and the
+    // points. Every point the refinement transaction updates carries its
+    // reference distance at the final geometry; a replica holds it exactly.
+    SetUpMonoMap();
+    const size_t index = next_ + 2;
+    const geometry::RigidTransformation truth = MapPose(index);
+    const geometry::RigidTransformation pose(
+        truth.rotation(), truth.translation() + map_scale_ * geometry::TVector3DF(0.08, -0.05, 0.06));
+    std::vector<double> before;  // per point id after transaction 1, -1 if dead
+    const std::vector<Published> published =
+        CreateMonoFrame(index, AllTrackedPairs(index), pose, map::FrameId{1}, [&](const Published& p) {
+            if (p.frames.empty()) return;
+            before.assign(replica().num_points(), -1.0);
+            for (uint32_t i = 0; i < replica().num_points(); ++i) {
+                if (replica().IsAlive({i})) before[i] = replica().Reference({i})->distance;
+            }
+        });
+    const Published& refined = published[1];
+    ASSERT_FALSE(refined.updated_ids.empty());
+    ASSERT_EQ(refined.updated_distances.size(), refined.updated_ids.size());
+    size_t num_changed = 0;
+    for (size_t i = 0; i < refined.updated_ids.size(); ++i) {
+        const map::MapPointId point = refined.updated_ids[i];
+        if (!replica().IsAlive(point)) continue;
+        const std::optional<map::PointReference>& reference = replica().Reference(point);
+        ASSERT_TRUE(reference.has_value());
+        const geometry::TPoint3DF centre = replica().keyframe(reference->keyframe)->T_cw.Inverse().translation();
+        const geometry::TPoint3DF position = refined.updated_positions.col(static_cast<Eigen::Index>(i));
+        EXPECT_NEAR(refined.updated_distances[i], (position - centre).norm(), 1e-9) << "point " << point.value;
+        EXPECT_EQ(reference->distance, refined.updated_distances[i]) << "point " << point.value;
+        if (point.value < before.size() && before[point.value] >= 0.0 &&
+            std::abs(refined.updated_distances[i] - before[point.value]) > 1e-6) {
+            ++num_changed;
+        }
+    }
+    EXPECT_GT(num_changed, 0u) << "no sent distance differs from the one before the step";
+    ExpectReplicaConsistent();
+}
+
 TEST_F(MapperQualityTest, RemovesBaOutliers) {
     // The new Frame tracks a map point through an unmatched feature: a gross
     // outlier that local BA removes.
@@ -3602,6 +3658,7 @@ void ExpectSamePublished(const std::vector<Published>& a, const std::vector<Publ
         EXPECT_TRUE(SameMatrix(x.positions, y.positions));
         EXPECT_TRUE(SameMatrix(x.point_descriptors, y.point_descriptors));
         EXPECT_TRUE(SameMatrix(x.normals, y.normals));
+        EXPECT_EQ(x.distances, y.distances);
         ASSERT_EQ(x.added_observations.size(), y.added_observations.size());
         for (size_t k = 0; k < x.added_observations.size(); ++k) {
             EXPECT_EQ(observation(x.added_observations[k]), observation(y.added_observations[k]));
@@ -3610,6 +3667,7 @@ void ExpectSamePublished(const std::vector<Published>& a, const std::vector<Publ
         EXPECT_TRUE(SameMatrix(x.updated_positions, y.updated_positions));
         EXPECT_TRUE(SameMatrix(x.updated_descriptors, y.updated_descriptors));
         EXPECT_TRUE(SameMatrix(x.updated_normals, y.updated_normals));
+        EXPECT_EQ(x.updated_distances, y.updated_distances);
         ASSERT_EQ(x.removed_observations.size(), y.removed_observations.size());
         for (size_t k = 0; k < x.removed_observations.size(); ++k) {
             EXPECT_EQ(x.removed_observations[k].frame, y.removed_observations[k].frame);
@@ -4452,6 +4510,72 @@ TEST_F(MapperLoopTest, IgnoresDuplicateLoop) {
     Drain();
     EXPECT_TRUE(TakeCaptured().empty());
     EXPECT_EQ(replica().map_epoch(), 1u);
+}
+
+TEST_F(MapperLoopTest, CorrectionRefreshesReferenceDistances) {
+    // Mono: a window moved by a similarity of scale 1.25 (the scale fold of
+    // MonoWindowFoldsScale), published as one transaction. A point's depth in
+    // its window camera is divided by the scale, so its reference distance
+    // changes: every sent distance matches the corrected geometry and the
+    // replica holds it exactly.
+    SetUpMonoMap();
+    ASSERT_LT(next_ + 16, sequence_.frames.size());
+    const map::FrameId other = CreateMonoFrame(next_ + 8).frame().frame_id;
+    const map::FrameId query = CreateMonoFrame(next_ + 16).frame().frame_id;
+    std::map<uint32_t, double> before;
+    for (uint32_t p = 0; p < replica().num_points(); ++p) {
+        if (replica().IsAlive({p})) before[p] = replica().Reference({p})->distance;
+    }
+    const geometry::TVector3DF axis = geometry::TVector3DF(0.3, 1.0, 0.2).normalized();
+    const geometry::Sim3 S{1.25, Eigen::AngleAxis<double>(0.1, axis).toRotationMatrix(),
+                           geometry::TVector3DF(0.2, -0.1, 0.3)};
+    MapperTestAccess::CorrectWindowAndPublish(mapper_, {query, other}, S);
+    Drain();
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    const Published& corrected = published[0];
+    ASSERT_FALSE(corrected.updated_ids.empty());
+    ASSERT_EQ(corrected.updated_distances.size(), corrected.updated_ids.size());
+    size_t num_changed = 0;
+    for (size_t i = 0; i < corrected.updated_ids.size(); ++i) {
+        const map::MapPointId point = corrected.updated_ids[i];
+        if (!replica().IsAlive(point)) continue;
+        const std::optional<map::PointReference>& reference = replica().Reference(point);
+        ASSERT_TRUE(reference.has_value());
+        const geometry::TPoint3DF centre = replica().keyframe(reference->keyframe)->T_cw.Inverse().translation();
+        const geometry::TPoint3DF position = corrected.updated_positions.col(static_cast<Eigen::Index>(i));
+        EXPECT_NEAR(corrected.updated_distances[i], (position - centre).norm(), 1e-9) << "point " << point.value;
+        EXPECT_EQ(reference->distance, corrected.updated_distances[i]) << "point " << point.value;
+        const auto old = before.find(point.value);
+        if (old != before.end() && std::abs(corrected.updated_distances[i] - old->second) > 1e-3 * old->second) {
+            ++num_changed;
+        }
+    }
+    EXPECT_GT(num_changed, 0u) << "no sent distance changed with the scale fold";
+    ExpectReplicaConsistent();
+}
+
+TEST_F(MapperLoopTest, StereoCorrectionSendsFreshReferenceDistances) {
+    // The scene's loop correction (with fusion) moves Frames and points: every
+    // point it sends carries its reference distance at the corrected
+    // geometry, and the replica holds the sent value exactly. A fixed-scale
+    // correction moves a point with its reference Frame, so the distances
+    // mostly stay; the scale fold below makes them change.
+    BuildScene();
+    const Published corrected = CorrectSceneLoop();
+    ASSERT_FALSE(corrected.updated_ids.empty());
+    ASSERT_EQ(corrected.updated_distances.size(), corrected.updated_ids.size());
+    for (size_t i = 0; i < corrected.updated_ids.size(); ++i) {
+        const map::MapPointId point = corrected.updated_ids[i];
+        if (!replica().IsAlive(point)) continue;
+        const std::optional<map::PointReference>& reference = replica().Reference(point);
+        ASSERT_TRUE(reference.has_value());
+        const geometry::TPoint3DF centre = replica().keyframe(reference->keyframe)->T_cw.Inverse().translation();
+        const geometry::TPoint3DF position = corrected.updated_positions.col(static_cast<Eigen::Index>(i));
+        EXPECT_NEAR(corrected.updated_distances[i], (position - centre).norm(), 1e-9) << "point " << point.value;
+        EXPECT_EQ(reference->distance, corrected.updated_distances[i]) << "point " << point.value;
+    }
+    ExpectReplicaConsistent();
 }
 
 TEST_F(MapperLoopTest, MonoWindowFoldsScale) {

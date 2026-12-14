@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -67,8 +68,11 @@ struct ReplicaKeyFrame {
 // Point references. A point's reference is its first observation in the
 // transaction that adds it. When the reference observation is removed, the
 // remaining observation with the smallest Frame id takes over, with the level
-// and distance of that Frame's feature and current pose. A point left without
-// observations is removed.
+// of that Frame's feature. The reference's distance is never computed here: it
+// is the value the Mapper sent last (new_distances, updated_distances). When a
+// reference moves, the Mapper sends the distance to the new reference in the
+// same transaction (updated points apply before removals), so the replica
+// never derives it from poses. A point left without observations is removed.
 template <typename TFeatureExtractor>
 class MapReplica {
 public:
@@ -147,9 +151,11 @@ private:
     void Clear();
     void ApplyTransaction(const events::MapTransaction<TFeatureExtractor>& transaction);
     // Sets point ids[i] from column i of the buffers; unknown ids are skipped.
-    template <typename TPositions, typename TDescriptors, typename TNormals>
+    // The reference distance of a point with a reference is set too.
+    template <typename TPositions, typename TDescriptors, typename TNormals, typename TDistances>
     void UpdatePoints(const std::vector<map::MapPointId>& ids, const TPositions& positions,
-                      const TDescriptors& descriptors, const TNormals& normals);
+                      const TDescriptors& descriptors, const TNormals& normals,
+                      const TDistances& distances);
     // Adds the observation unless its Frame is unknown, its point is not
     // alive, its feature is out of range or the Frame already observes the
     // point. A point without a reference takes it.
@@ -166,6 +172,8 @@ private:
     // After `point` lost its observation by `frame`: removes the point if it
     // has none left, else moves its reference if it was that observation.
     void OnObservationRemoved(map::FrameId frame, map::MapPointId point);
+    // Makes (keyframe, feature) the reference of `point`, with the distance
+    // the Mapper sent (distances_); computes none.
     void SetReference(map::MapPointId point, const ReplicaKeyFrame<TFeatureExtractor>& keyframe,
                       uint32_t feature);
     // The map graph's links agree on both sides and name existing Frames.
@@ -178,6 +186,8 @@ private:
     std::vector<geometry::TPoint3DF> positions_;
     std::vector<TDescriptor> descriptors_;
     std::vector<geometry::TPoint3DF> normals_;
+    // The last reference distance the Mapper sent per point id.
+    std::vector<precision_t> distances_;
     std::vector<bool> alive_;
     std::vector<std::optional<map::PointReference>> references_;
     std::map<map::FrameId, ReplicaKeyFrame<TFeatureExtractor>> keyframes_;
@@ -258,14 +268,18 @@ void MapReplica<TFeatureExtractor>::ApplyTransaction(
         positions_.resize(end, geometry::TPoint3DF::Zero());
         descriptors_.resize(end, TDescriptor::Zero());
         normals_.resize(end, geometry::TPoint3DF::Zero());
+        distances_.resize(end, 0.0);
         alive_.resize(end, false);
         references_.resize(end);
     }
+    assert(transaction.new_distances.cols() == transaction.new_normals.cols());
     for (uint32_t i = 0; i < num_new; ++i) {
         const uint32_t id = transaction.new_points_start_id.value + i;
         positions_[id] = transaction.new_positions.col(i);
         descriptors_[id] = transaction.new_descriptors.col(i);
         normals_[id] = transaction.new_normals.col(i);
+        distances_[id] = transaction.new_distances.col(i)(0);
+        assert(std::isfinite(distances_[id]) && distances_[id] >= 0.0);
         alive_[id] = true;
         references_[id].reset();
     }
@@ -284,7 +298,8 @@ void MapReplica<TFeatureExtractor>::ApplyTransaction(
 
     // 5. Updated points.
     UpdatePoints(transaction.updated_ids, transaction.updated_positions,
-                 transaction.updated_descriptors, transaction.updated_normals);
+                 transaction.updated_descriptors, transaction.updated_normals,
+                 transaction.updated_distances);
 
     // 6. Poses.
     for (const auto& [id, T_cw] : transaction.updated_poses) {
@@ -322,6 +337,7 @@ void MapReplica<TFeatureExtractor>::Absorb(MapReplica&& absorbed,
     positions_.resize(end, geometry::TPoint3DF::Zero());
     descriptors_.resize(end, TDescriptor::Zero());
     normals_.resize(end, geometry::TPoint3DF::Zero());
+    distances_.resize(end, 0.0);
     alive_.resize(end, false);
     references_.resize(end);
     for (uint32_t p = 0; p < new_ids.size(); ++p) {
@@ -331,6 +347,7 @@ void MapReplica<TFeatureExtractor>::Absorb(MapReplica&& absorbed,
         positions_[id] = absorbed.positions_[p];
         descriptors_[id] = absorbed.descriptors_[p];
         normals_[id] = absorbed.normals_[p];
+        distances_[id] = absorbed.distances_[p];
         alive_[id] = true;
         references_[id] = absorbed.references_[p];
     }
@@ -351,11 +368,13 @@ void MapReplica<TFeatureExtractor>::Absorb(MapReplica&& absorbed,
 }
 
 template <typename TFeatureExtractor>
-template <typename TPositions, typename TDescriptors, typename TNormals>
+template <typename TPositions, typename TDescriptors, typename TNormals, typename TDistances>
 void MapReplica<TFeatureExtractor>::UpdatePoints(const std::vector<map::MapPointId>& ids,
                                                  const TPositions& positions,
                                                  const TDescriptors& descriptors,
-                                                 const TNormals& normals) {
+                                                 const TNormals& normals,
+                                                 const TDistances& distances) {
+    assert(distances.cols() == static_cast<Eigen::Index>(ids.size()));
     for (size_t i = 0; i < ids.size(); ++i) {
         const uint32_t id = ids[i].value;
         if (id >= positions_.size()) continue;
@@ -363,6 +382,9 @@ void MapReplica<TFeatureExtractor>::UpdatePoints(const std::vector<map::MapPoint
         positions_[id] = positions.col(col);
         descriptors_[id] = descriptors.col(col);
         normals_[id] = normals.col(col);
+        distances_[id] = distances.col(col)(0);
+        assert(std::isfinite(distances_[id]) && distances_[id] >= 0.0);
+        if (references_[id]) references_[id]->distance = static_cast<double>(distances_[id]);
     }
 }
 
@@ -459,10 +481,10 @@ void MapReplica<TFeatureExtractor>::SetReference(map::MapPointId point,
                                                  uint32_t feature) {
     // A binocular keyframe's reference level is the left feature's level.
     const auto& levels = detail::LeftLevels(keyframe.measurement());
-    const geometry::TPoint3DF centre = keyframe.T_cw.Inverse().translation();
-    references_[point.value] = map::PointReference{
-        keyframe.id, static_cast<Eigen::Index>(feature), static_cast<int>(levels(feature)),
-        static_cast<double>((positions_[point.value] - centre).norm())};
+    references_[point.value] =
+        map::PointReference{keyframe.id, static_cast<Eigen::Index>(feature),
+                            static_cast<int>(levels(feature)),
+                            static_cast<double>(distances_[point.value])};
 }
 
 template <typename TFeatureExtractor>
@@ -536,6 +558,7 @@ void MapReplica<TFeatureExtractor>::Clear() {
     positions_.clear();
     descriptors_.clear();
     normals_.clear();
+    distances_.clear();
     alive_.clear();
     references_.clear();
     keyframes_.clear();

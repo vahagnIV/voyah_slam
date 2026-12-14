@@ -572,7 +572,8 @@ void Mapper<TFeatureExtractor>::FinishCorrection(events::MapTransaction<TFeature
     for (const map::MapPointId point : touched_) {
         touched.insert(Resolve(point).value);
     }
-    // Every point moved: ORB-SLAM3 UpdateNormalAndDepth; the descriptors of
+    // Every point moved: ORB-SLAM3 UpdateNormalAndDepth (normal and reference
+    // distance, UpdateNormalAndDistance); the descriptors of
     // the points whose observations changed (ComputeDistinctiveDescriptors).
     std::vector<map::MapPointId> points;
     points.reserve(Active().map_points.size());
@@ -584,11 +585,7 @@ void Mapper<TFeatureExtractor>::FinishCorrection(events::MapTransaction<TFeature
         if (touched.contains(p)) {
             UpdatePointStatistics(point);
         } else {
-            std::vector<geometry::TPoint3DF> centres;
-            for (const map::PointObservation& observation : Active().covisibility.Observations(point)) {
-                centres.push_back(FindKeyFrame(observation.frame)->pose().Inverse().translation());
-            }
-            Active().map_points.Normal(point) = map::MeanViewingDirection(Active().map_points.Position(point), centres);
+            UpdateNormalAndDistance(point);
         }
         points.push_back(point);
     }

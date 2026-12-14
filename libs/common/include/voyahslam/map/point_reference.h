@@ -13,7 +13,11 @@ struct PointReference {
     FrameId keyframe;
     Eigen::Index feature;  // feature index in the keyframe's measurement
     int level;             // pyramid level of that feature
-    double distance;       // ||X - C_kf|| when the observation became the reference
+    // ||X - C_kf|| at the current position and reference pose. The Mapper
+    // refreshes it whenever it recomputes the point's normal (ORB-SLAM3
+    // UpdateNormalAndDepth) and when the reference moves; a replica holds the
+    // value the Mapper sent.
+    double distance;
 };
 
 } // namespace voyahslam::map
