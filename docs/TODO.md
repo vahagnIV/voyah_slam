@@ -256,20 +256,13 @@ frames, init on frame 1 with 358 points, no loss, median 232 inliers.
 
 ## Map & events
 
-- [ ] **Reference distance is never refreshed (found 2026-12-13, Phase 3.2
-      research; do before Phase 3.2 executes).** `PointReference::distance`
-      (`||X - C_ref||`, feeds level prediction in the Tracker and the fuse
-      matcher) is set once when a point gets its reference and never updated,
-      while local BA, loop correction, merges and global BA move points and
-      keyframes. ORB-SLAM3 recomputes it with the normal in
-      `MapPoint::UpdateNormalAndDepth()`. Fix: the Mapper recomputes it
-      wherever it recomputes the normal (and when the reference moves to another
-      keyframe) and sends it in `MapTransaction` (`updated_distances` next to
-      `updated_normals`, and with new points); replicas take the sent value,
-      never recompute. Cost: one 3D norm per moved point, negligible. Behaviour
-      change in tracking: validate with the dataset trajectory runs, own
-      release. Phase 3.2's snapshot then carries the distance and the remote
-      Atlas equals the Tracker's exactly (03.2-CONTEXT D-18).
+- [x] ~~**Reference distance is never refreshed** (found 2026-12-13, Phase 3.2
+      research)~~ (done 2026-12-14, 0.12.0, branch `fix/reference-distance`): the
+      Mapper recomputes `PointReference::distance` wherever it recomputes the
+      normal (`Mapper::UpdateNormalAndDistance`) and when a reference moves, and
+      sends it in `MapTransaction` (`new_distances`, `updated_distances`);
+      replicas take the sent value and never compute it (D-18). corridor1 mono
+      and stereo with loop closing: no regression (DESIGN "Package version 0.12.0").
 
 - [ ] `MapPointStorage` growth (OQ 2): ids are append-only (removal only marks
       a point dead), so storage grows with every point ever created in a map;
@@ -1288,13 +1281,24 @@ Quality" (smoke table there).
       2026-10-10 global BA from `GlobalBaOptions` (same defaults, a third
       source; global-BA pre-flight ruling). Derive all from one place (with
       the extractor's scale factor).
-- [ ] **Reference distance goes stale after BA:** a point's reference
-      (scale-prediction) distance is set when the reference is assigned; when
-      BA moves the point or its reference Frame and the reference survives,
-      the distance is not recomputed (ORB-SLAM3 `UpdateNormalAndDepth`).
-      The same holds after a loop correction and after a global-BA merge
-      (2026-10-10): the Mapper and the replicas keep consistent but slightly
-      stale distances.
+- [x] ~~**Reference distance goes stale after BA**~~ (done 2026-12-14, 0.12.0):
+      the same fix covers local BA, loop correction, merges and the global-BA
+      merge: the Mapper sends the refreshed `new_distances` / `updated_distances`
+      and replicas take them.
+- [ ] **Drop points left with <= 2 observations (ORB-SLAM3 rule, 2026-12-16).**
+      The Mapper drops a point only when 1 observation is left
+      (`Mapper::RemoveFrame`, `NumObservations(point) < 2` in
+      `libs/slam/src/mapping/mapper_quality.cpp`) and local BA outlier removal
+      only at 0; ORB-SLAM3's `MapPoint::EraseObservation` marks it bad at <= 2.
+      Low-parallax points with 2 observations become gross depth outliers after
+      global BA (synthetic mono loop: about 92% of the outliers above 0.5 m have
+      exactly 2 observations, about 48% under 1 degree of parallax; 132 such
+      outliers over seeds 1-10 without the D-18 fix; they decided
+      `SlamTest.MonoGlobalBaRefinesLoop` seed 2, whose bar is now a trimmed RMS).
+      A temporary trial of the ORB rule cut the low-parallax gross outliers from
+      63 to 4 but removed 15-20% of the points and left too few end frames on
+      seeds 3 and 6, so it needs its own evaluation on corridor1. Parked until
+      real use shows a problem.
 - [ ] **Culled Frames leave empty slots** in the Mapper's Frame array (lookup by
       id stays O(1) because ids are consecutive per map). Long runs grow it
       without bound; compact or switch to a map when it matters.

@@ -266,6 +266,16 @@ near the mask are dropped after the feature distribution, nothing is redistribut
 means unchanged output (the ORB golden digests did not change). The apps' mask input is a TODO
 (`--mask_dir`). See DESIGN "Feature mask (Phase 3.1, MASK-01)".
 
+## Reference distance refresh (0.12.0, before Phase 3.2)
+
+**Done** in 0.12.0 on branch `fix/reference-distance`; the merge waits for the user's "merge and
+push". The Mapper now refreshes `PointReference::distance` wherever it recomputes a point's
+normal and when a reference moves, and sends it in `MapTransaction` (`new_distances`,
+`updated_distances`); replicas take the sent value, so the Phase 3.2 snapshot can carry it
+(D-18). corridor1 mono and stereo with loop closing show no regression against 0.11.1; the
+`MapTransaction` layout changed, so this is a minor version with soname 0.12. See DESIGN
+"Package version 0.12.0".
+
 ## 6. TUM-VI tuning
 
 At the very end. First item: **done** (Phase 2, 0.10.0, branch
