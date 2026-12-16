@@ -18,6 +18,7 @@
 #include <voyahslam/events/async_observer.h>
 #include <voyahslam/events/wake_signal.h>
 #include <voyahslam/features/orb_feature_extractor.h>
+#include <voyahslam/logging/logger.h>
 #include <voyahslam/remote/stream_options.h>
 #include <voyahslam/remote/v1/slam_observer.pb.h>
 #include <voyahslam/tracking/atlas_replica.h>
@@ -67,10 +68,12 @@ public:
     // `options` are the client's effective options (Normalized()). Fixed at
     // construction, before the session is shared.
     // `observer_wake` is the observer thread's signal: the handler notifies it
-    // when it is ready for a fresh snapshot (null: nobody to notify).
+    // when it is ready for a fresh snapshot (null: nobody to notify). `session_id`
+    // names the session in the logs.
     explicit EventSession(StreamOptions session_options = StreamOptions::Everything(),
-                          events::WakeSignal* observer_wake = nullptr)
-        : options(session_options.Normalized()),
+                          events::WakeSignal* observer_wake = nullptr, uint32_t session_id = 0)
+        : id(session_id),
+          options(session_options.Normalized()),
           wants_snapshot(options.WantsSnapshot()),
           observer_wake_(observer_wake) {
         for (size_t i = 0; i < payload_keys_.size(); ++i) {
@@ -90,6 +93,8 @@ public:
         return (type_mask >> static_cast<uint32_t>(type) & 1U) != 0;
     }
 
+    // A small number, from 1 in order of registration; only for logs.
+    const uint32_t id;
     const StreamOptions options;
     // Whether the session gets a snapshot on connect: it selects MapTransaction
     // and did not omit the snapshot (D-08a).
@@ -227,6 +232,8 @@ private:
     std::atomic<uint64_t> resyncs_{0};
     std::atomic<uint64_t> gaps_{0};
     std::atomic<uint64_t> dropped_messages_{0};
+    std::atomic<uint32_t> next_session_id_{1};
+    std::shared_ptr<spdlog::logger> log_ = Logger::CreateLogger("ObserverServer");
 };
 
 enum class SessionEnd {

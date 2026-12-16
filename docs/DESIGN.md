@@ -982,11 +982,11 @@ Specs: `docs/superpowers/specs/2026-10-04-pangolin-viewer-design.md`
 
 ## gRPC Event Observer (voyah_grpc, Phase 3.2)
 
-*Status (plan 03.2-04): every event type crosses the wire (plan 03.2-02), a
+*Status (plan 03.2-05): every event type crosses the wire (plan 03.2-02), a
 client that connects mid-run gets the map as a snapshot, then the live events
-(plan 03.2-03), and each client chooses what it receives (this plan, "Per-client
-options"). The later plans of Phase 3.2 extend this section: slow clients,
-camera images.*
+(plan 03.2-03), each client chooses what it receives ("Per-client options"), and
+a client that does not keep up is resynced or told of its gap ("Slow clients").
+The later plans of Phase 3.2 extend this section: camera images.*
 
 **Purpose.** REMOTE-01's first step: a remote process watches a running SLAM
 (a viewer, a recorder, app monitoring). **One-way (D-01):** SLAM to listeners.
@@ -1163,14 +1163,14 @@ event, with no gap and no duplicate, and rebuilds an Atlas equal to the source.
   snapshot transactions as ordinary `Event` messages whose `stream_position` is
   k, `SnapshotEnd{k, num_transactions}`, then the live events k + 1, k + 2, ...
   A client with no map yet (before the first transaction) gets begin and end with
-  nothing between. A later plan may send another snapshot on the same stream
-  (resync): `SnapshotBegin` means "forget the map you hold".
+  nothing between. A client that falls behind is sent another snapshot on the same stream (resync,
+  see "Slow clients"): `SnapshotBegin` means "forget the map you hold".
 - **Built on the handler thread (Pitfall 8).** The handler thread builds the
   snapshot from the session's copy and encodes it chunk by chunk (one transaction
   alive at a time), writes it, and drops the copy. The observer thread only makes
   the copy (O(map), once per batch of registrations) and keeps encoding each live
   event once. Live events queued during the snapshot wait in the session queue
-  (their size is bounded in plan 03.2-05).
+  (their size is bounded, see "Slow clients").
 - **Snapshot transactions, in this order (Pattern 2).** Per live map in ascending
   id, every transaction carries the map id, the map's final epoch and the Atlas's
   final active map: (1) `new_map` and the Frames in ascending id (pose, shared
@@ -1280,9 +1280,85 @@ core.
   duplicates are accepted. `Hello.effective_options` returns what the stream
   carries: the expanded type list sorted by wire number, no groups, and
   `omit_snapshot` cleared when MapTransaction is not selected. No option raises a
-  server-side bound (queue bytes, chunk size, client cap: plan 03.2-05).
+  server-side bound (queue bytes, chunk size, client cap: see "Slow clients").
 - **Order.** A filtered stream keeps the producers' relative order; its stream
   positions strictly increase and have gaps where unselected events were.
+
+### Slow clients
+
+GRPC-03, REMOTE-01 (D-05, D-08a). A client that does not keep up (a slow network,
+a stalled consumer) must never stall SLAM, the observer or other clients, and a
+client that stays in sync never silently loses a `MapTransaction`.
+
+- **The bound is in bytes, per client, server-side.** `ObserverServerOptions::
+  max_pending_bytes`, default 128 MiB (`std::invalid_argument` for 0). Each queued
+  item carries its serialized size, computed once per encoding (not per session),
+  and the session counts `queued_bytes`. A push is accepted when `queued + size
+  <= max_pending_bytes` (inclusive: a queue of exactly the bound is accepted, one
+  more byte overflows) or when the queue is empty (one message larger than the
+  bound, for example a loop-correction transaction of more than 10 MB, always fits
+  an empty queue). The queue therefore never holds more than the bound plus the
+  largest single message. No client option can raise it: it is not in
+  `StreamOptions`. Why bytes and not events: an event is anywhere from 20 bytes
+  (TrackingLost) to many megabytes (a full-detail keyframe or a correction), so an
+  event count bounds nothing; memory is what a stalled client costs.
+- **What overflows do, per client kind.** The observer thread only ever pushes; on
+  overflow it purges the session's queue (pops and frees every item, the queue is
+  multi-consumer on purpose), bumps the session `generation` and then: for a
+  session that gets snapshots (it selected MapTransaction and did not omit the
+  snapshot) the state becomes `NeedsSnapshot` and nothing more is pushed to it;
+  for any other session (a tracking-only client, `omit_snapshot`: D-08a) the
+  purged span is replaced by one `Gap{dropped_messages, stream_position}` message
+  (a Gap that was still queued is counted into the new one) and the session stays
+  Live. The client sees the loss: a second `SnapshotBegin` (the `AtlasMirror`
+  resets and rebuilds) or `EventHandlers::on_gap`.
+- **Resync waits for the handler.** A `NeedsSnapshot` session is admitted again
+  like a registration (replica copy, new join position k, state Snapshotting, the
+  handler writes SnapshotBegin(k), the snapshot, SnapshotEnd(k) and then events
+  k + 1 onward) only after its handler thread dropped what was queued and set
+  `ready_for_snapshot`, that is, when it is free of its blocked `Write` and about
+  to write. Until then the events that pass are not queued for it and no replica
+  is copied. So a client that can never keep up costs at most one replica copy per
+  drained backlog, not one per event or per overflow
+  (`SessionOverflowTest.ResyncWaitsForReadyHandler` counts the copies through
+  `EventHub::replica_copies_for_testing()`). A client that overflows again while
+  its snapshot is being written is resynced again after it; the snapshot copy is
+  shared by every session admitted in the same pass.
+- **Generations and stale drops.** Every queued item carries the generation it was
+  queued under. The handler remembers the generation of the newest SnapshotBegin or
+  Gap it wrote and drops an item queued under an older one, so nothing of the old
+  stream is written after what replaced it. It judges against what it wrote itself,
+  not against the observer's counter: an item taken just before an overflow is still
+  a real, in-order message and goes out ahead of the Gap that counts what followed,
+  so `written + counted by Gaps` always equals the events the client selected.
+- **The guarantee (D-05).** A `MapTransaction` is never silently dropped for a
+  client that stays in sync: every position after a session's last `SnapshotEnd(k)`
+  arrives, k + 1 onward, none missing and none twice
+  (`SessionOverflowTest.NoMapTransactionLostWhileLive`); a client that fell behind
+  either gets a snapshot that replaces exactly the purged span or a Gap that says
+  how much it lost. A client's Atlas ends equal to the source's after a resync
+  (`ObserverServerTest.SlowClientResyncsOverGrpc`, over loopback TCP).
+- **Why SLAM can never be slowed (T-03.2-22).** Producers only push into the
+  observer's unbounded inbox (warning "consumer is behind" at 1024 queued events,
+  named "SlamObserver"); the observer thread pushes to a session and never waits on
+  one: not on a queue, not on a gRPC `Write`, not on a replica copy for a client. A
+  blocked writer holds its own handler thread only
+  (`SessionOverflowTest.BlockedWriterNeverStallsTheObserver`: 1000 events in well
+  under 5 s with one writer blocked forever, the other sessions complete).
+- **Dead peers and shutdown (T-03.2-23).** HTTP/2 keepalive (30 s / 10 s) frees a
+  handler blocked on a peer that vanished. `Stop()` ends the observer thread, marks
+  every session Closed (also those in `NeedsSnapshot`) and shuts the server down
+  with a one second deadline that cancels `Write`s still blocked by flow control
+  (`ObserverServerTest.StopWithStalledClientsCompletes`).
+- **Seeing it.** `ObserverServer::stats()` returns `ObserverStats{clients,
+  stream_position, resyncs, gaps, dropped_messages}` (atomics, any thread):
+  `resyncs` counts overflows answered with a snapshot (at admission), `gaps` those
+  answered with a Gap, `dropped_messages` the queued messages the overflows
+  discarded (the one that overflowed included). Every overflow logs one warning on
+  the "ObserverServer" logger from the observer thread: `client <id> fell behind
+  (<bytes> bytes > max_pending_bytes <bound>): resync with a fresh snapshot` or
+  `sent Gap of <n> messages`; the id is a small number in order of registration.
+  A client that overflows all the time logs all the time.
 
 ## ORB Extractor Workspace (ownership audit #7, 0.7.0)
 
@@ -5568,6 +5644,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-13 | **Remote wire: own field numbers, measurements by value, explicit NewFrame timestamp (D-07, D-09, D-17, D-18).** (D-07 and D-09 user decisions; numbering, the stub case and the validation rules are Claude's discretion.) Every event type has its own message with numbers fixed in the proto and independent of `EventType`, guarded by exhaustive switches and a `static_assert`; doubles cross as fixed64, bit for bit; measurements are sent whole and by value, the client interns distortion models per stream; `NewFrame.timestamp` is explicit and checked against the measurement; `MapTransaction` carries the D-18 distance columns; the decoder validates every wire size and throws `DecodeError` instead of asserting. Rejected: mirroring `EventType` numbers (they moved twice), sending each measurement once with references (deferred to the TODO). See "Wire format" in "gRPC Event Observer (voyah_grpc, Phase 3.2)". |
 | 2026-12-13 | **Observer clients join late through a snapshot of the observer's own Atlas copy (D-03, D-04, D-06, D-18; LATE-01 for this observer only).** [USER DECISION 2026-12-13: D-03 snapshot on connect, D-04 the observer's own replica, D-06 exact equality; D-18 sends the reference distance.] The observer keeps a `tracking::AtlasReplica` fed from the first transaction; the observer thread admits a registration between two whole events, copies the replica once per batch, and queues every later event into the session; the handler thread builds the snapshot chunks from the copy (`SnapshotBegin`, synthetic `MapTransaction`s with the join position, `SnapshotEnd`) and then drains the live events. The snapshot keeps dead point slots, sends references first and the graph last, and chunks at about 1 MiB; the client's `AtlasMirror` rebuilds an Atlas equal to the source, distance included. SLAM's own components keep DEC-2026-10-10-8 (connect before `Start()`). Rejected: copying the Mapper's map (a lock or a second writer), building snapshot chunks on the observer thread (stalls every client), compacting point ids in the snapshot (a later merge would diverge). See "Late joining (snapshot on connect)". | The observer sees every transaction, so its replica is the only complete one at any time; one copy per batch bounds the observer-thread cost, and the join at an event boundary gives "no gap, no duplicate" without a lock. |
 | 2026-12-13 | **Per-client stream options: types plus source groups, negative-form omits, a light preset (D-07, D-08, D-08a, D-19).** [USER DECISION 2026-12-13: D-07 the default is everything, D-08 per-client choice of events and payload, D-08a groups, snapshot only with MapTransaction; D-19 LoopRejected in the loop group. The option set itself is under Claude's discretion.] A client selects event types and/or the groups Tracking, Mapping, LoopClosing, GlobalBA (a union; empty means all) and leaves payload out with `omit_measurements`, `omit_descriptors`, `omit_bow`, `omit_observations`, `omit_snapshot`, all negative so the proto3 zero value means everything. `StreamOptions::MapAndPoses()` is the light stream. A left-out measurement is a timestamp-only stub of the same kind, never null; each event is encoded once per distinct payload key and fanned out; only a session that selects MapTransaction gets a snapshot. A stripped stream does not rebuild an equal Atlas. Rejected: a second light event type in the core (two sources of truth), a null measurement (the replica asserts), dropping NewFrame timestamps (D-17 needs them), positive-form flags (the zero value would mean nothing). See "Per-client options". | What a viewer needs (poses and points) is a fraction of a full stream's bytes; deriving each view from the one published event at encode time keeps SLAM's events single-sourced, and the key normalization keeps the encode cost bounded by distinct views, not clients. |
+| 2026-12-13 | **Slow observer clients: byte-bounded queues, snapshot resync, Gap for live-only (D-05, D-08a, GRPC-03).** [USER DECISION 2026-12-13: D-05 a slow client never stalls SLAM or other clients and is resynced, not disconnected, MapTransactions never silently dropped for a client in sync. The bound and the mechanism are under Claude's discretion; the bound is documented as required.] Each session's queue is bounded in bytes (`max_pending_bytes`, default 128 MiB, server-side only, inclusive, one oversize message always fits an empty queue). On overflow the observer purges the queue and bumps the session generation; a client that gets snapshots becomes `NeedsSnapshot` and is resynced with a fresh snapshot only after its handler signals it is ready (one replica copy per drained backlog, not per event); a client without snapshots gets one `Gap{dropped_messages, stream_position}` and stays live. The handler drops items older than the newest SnapshotBegin or Gap it wrote. `ObserverServer::stats()` and one warning per overflow make it visible. Rejected: an event-count bound (event sizes differ by five orders of magnitude), disconnecting a slow client, a resync copy at overflow time (a client that never keeps up would cost a copy per event), blocking the observer on a full queue (stalls every client and SLAM's inbox grows). See "Slow clients". | The observer is the one thread that sees every event, so it must not wait on any client; flow control then stalls only that client's handler thread. Memory is what a stalled client costs, hence bytes. Generations judged by the handler make "nothing of the old stream after the new" hold without a lock and keep `written + counted == selected` exact. |
 
 ## 9. Open Questions
 

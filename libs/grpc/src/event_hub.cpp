@@ -54,7 +54,8 @@ EventHub::EventHub(EventHubOptions options, events::WakeSignal& observer_wake)
     : options_(options), observer_wake_(observer_wake) {}
 
 std::shared_ptr<EventSession> EventHub::Register(const StreamOptions& options) {
-    auto session = std::make_shared<EventSession>(options, &observer_wake_);
+    auto session = std::make_shared<EventSession>(
+        options, &observer_wake_, next_session_id_.fetch_add(1, std::memory_order_relaxed));
     registrations_.enqueue(session);
     // Pairs with the fence in CloseAll(): either CloseAll() sees this
     // registration, or the registering handler sees the server's `stopping`.
@@ -220,6 +221,7 @@ void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t 
     // from here on; the new generation tells the handler so, also for an item it
     // popped before the purge.
     const uint32_t generation = session.generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const uint64_t held = queued + bytes;  // what the queue would have held
     const Purged purged = Purge(session);
     const uint64_t lost = purged.messages + 1;  // the new message is dropped too
     dropped_messages_.fetch_add(lost, std::memory_order_acq_rel);
@@ -232,6 +234,13 @@ void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t 
                                                     std::memory_order_acq_rel,
                                                     std::memory_order_acquire)) {
         }
+        // A snapshot copy the handler never took is stale now: free it, a stalled
+        // client holds no replica copy (the next admission makes a new one).
+        session.snapshot.store(nullptr, std::memory_order_release);
+        log_->warn(
+            "ObserverServer: client {} fell behind ({} bytes > max_pending_bytes {}): resync with "
+            "a fresh snapshot",
+            session.id, held, options_.max_pending_bytes);
     } else {
         // A client without snapshots stays Live and is told what it lost: one Gap
         // in place of the discarded messages, counting those of an earlier Gap
@@ -243,6 +252,10 @@ void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t 
         session.queued_bytes.fetch_add(gap_bytes, std::memory_order_acq_rel);
         session.queue.enqueue(QueuedItem{std::move(gap), gap_bytes, generation});
         gaps_.fetch_add(1, std::memory_order_acq_rel);
+        log_->warn(
+            "ObserverServer: client {} fell behind ({} bytes > max_pending_bytes {}): sent Gap of "
+            "{} messages",
+            session.id, held, options_.max_pending_bytes, lost + purged.gapped);
     }
     session.wake.Notify();
 }

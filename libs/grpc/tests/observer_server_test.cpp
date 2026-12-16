@@ -1171,6 +1171,14 @@ private:
     remote::ObserverClient client_;
 };
 
+// Everything, but no snapshot on connect: a slow client with these options gets
+// a Gap, not a resync.
+remote::StreamOptions OmitSnapshotOptions() {
+    remote::StreamOptions options;
+    options.omit_snapshot = true;
+    return options;
+}
+
 // A MapTransaction of about 20 KiB: new positions, normals, descriptors and
 // reference distances for 300 of the map's points, starting at `first`.
 remote_test::TransactionScript::TxPtr BigUpdate(remote_test::TransactionScript& script,
@@ -1235,4 +1243,136 @@ TEST(ObserverServerTest, SlowClientResyncsOverGrpc) {
     EXPECT_EQ(client.gaps(), 0);
     EXPECT_GE(server.stats().resyncs, 1u);
     remote_test::ExpectAtlasEqual(mirror.atlas(), script.reference());
+}
+
+namespace {
+
+size_t CountContaining(const std::vector<std::string>& lines, const std::string& text) {
+    size_t count = 0;
+    for (const std::string& line : lines) count += line.find(text) != std::string::npos ? 1 : 0;
+    return count;
+}
+
+}  // namespace
+
+// Overflows are counted and logged: a stalled client with snapshots is resynced,
+// a stalled client without them gets a Gap, stats() tells how often, and each
+// overflow leaves one warning that names the client and the bound (T-03.2-24).
+TEST(ObserverServerTest, StatsCountResyncsAndGaps) {
+    LogCapture capture;
+    remote::ObserverServerOptions server_options;
+    server_options.max_pending_bytes = 256 << 10;
+    remote::ObserverServer server(server_options);
+    server.Start();
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    remote_test::TransactionScript script(/*seed=*/3, /*features_per_keyframe=*/2000);
+    size_t published = 0;
+    const auto publish = [&](remote_test::TransactionScript::TxPtr transaction) {
+        source.Notify(std::move(transaction));
+        ++published;
+    };
+
+    remote::ObserverClientOptions target;
+    target.target = TargetOf(server);
+    remote::AtlasMirror mirror;
+    remote::AtlasMirror unused;
+    StallingClient mapping(target, mirror);
+    StallingClient tracking(target, unused, OmitSnapshotOptions());
+    ASSERT_TRUE(mapping.WaitForHello());
+    ASSERT_TRUE(tracking.WaitForHello());
+    ASSERT_TRUE(WaitUntil([&] { return mapping.ends() == 1; }));
+    EXPECT_TRUE(WaitUntil([&] { return server.stats().clients == 2; }));
+
+    mapping.Close();
+    tracking.Close();
+    publish(script.NewMap(1, /*num_keyframes=*/2, /*num_points=*/1000));
+    ASSERT_TRUE(mapping.WaitUntilBlocked());
+    ASSERT_TRUE(tracking.WaitUntilBlocked());
+
+    // Both clients are held; publish (bounded) until each has overflowed once.
+    const auto both_overflowed = [&] {
+        const std::vector<std::string> warnings = capture.Warnings();
+        return CountContaining(warnings, "fresh snapshot") >= 1 &&
+               CountContaining(warnings, "Gap") >= 1;
+    };
+    while (!both_overflowed() && published < 4000) {
+        for (size_t i = 0; i < 100; ++i) publish(BigUpdate(script, static_cast<uint32_t>(i % 600)));
+        ASSERT_TRUE(WaitUntil([&] { return server.stats().stream_position == published; }));
+    }
+    ASSERT_TRUE(WaitUntil(both_overflowed)) << "no overflow of both clients after " << published;
+
+    mapping.Open();
+    tracking.Open();
+    ASSERT_TRUE(WaitUntil([&] {
+        return mirror.in_sync() && mirror.stream_position() == published && tracking.gaps() >= 1;
+    }));
+
+    const remote::ObserverStats stats = server.stats();
+    EXPECT_EQ(stats.clients, 2u);
+    EXPECT_EQ(stats.stream_position, published);
+    EXPECT_GE(stats.resyncs, 1u);
+    EXPECT_GE(stats.gaps, 1u);
+    EXPECT_GT(stats.dropped_messages, 0u);
+
+    // One warning per overflow: every resync and every Gap has its own, each
+    // naming the client's id and the bound.
+    const std::vector<std::string> warnings = capture.Warnings();
+    EXPECT_EQ(CountContaining(warnings, "fresh snapshot"), stats.resyncs);
+    EXPECT_EQ(CountContaining(warnings, "sent Gap"), stats.gaps);
+    EXPECT_EQ(CountContaining(warnings, "max_pending_bytes 262144"), warnings.size());
+    EXPECT_GE(CountContaining(warnings, "client 1 "), 1u);
+    EXPECT_GE(CountContaining(warnings, "client 2 "), 1u);
+    EXPECT_EQ(CountContaining(warnings, "ObserverServer: client "), warnings.size());
+    remote_test::ExpectAtlasEqual(mirror.atlas(), script.reference());
+}
+
+// Stop() does not wait for a client that cannot be written to: its handlers are
+// held in Write by flow control (one of them with the session already waiting
+// for its resync), and the server still stops within a few seconds (T-03.2-23).
+TEST(ObserverServerTest, StopWithStalledClientsCompletes) {
+    remote::ObserverServerOptions server_options;
+    server_options.max_pending_bytes = 256 << 10;
+    remote::ObserverServer server(server_options);
+    server.Start();
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    remote_test::TransactionScript script(/*seed=*/3, /*features_per_keyframe=*/2000);
+    size_t published = 0;
+    const auto publish = [&](remote_test::TransactionScript::TxPtr transaction) {
+        source.Notify(std::move(transaction));
+        ++published;
+    };
+
+    remote::ObserverClientOptions target;
+    target.target = TargetOf(server);
+    remote::AtlasMirror first_mirror;
+    remote::AtlasMirror second_mirror;
+    StallingClient first(target, first_mirror);
+    StallingClient second(target, second_mirror);
+    ASSERT_TRUE(WaitUntil([&] { return first.ends() == 1 && second.ends() == 1; }));
+
+    first.Close();
+    second.Close();
+    publish(script.NewMap(1, /*num_keyframes=*/2, /*num_points=*/1000));
+    ASSERT_TRUE(first.WaitUntilBlocked());
+    ASSERT_TRUE(second.WaitUntilBlocked());
+    // Enough that the server's writers block on flow control and the queues
+    // overflow: both sessions then wait for a resync their handlers cannot ask for.
+    while (server.stats().dropped_messages == 0 && published < 4000) {
+        for (size_t i = 0; i < 100; ++i) publish(BigUpdate(script, static_cast<uint32_t>(i % 600)));
+        ASSERT_TRUE(WaitUntil([&] { return server.stats().stream_position == published; }));
+    }
+    ASSERT_GT(server.stats().dropped_messages, 0u);
+
+    const auto begin = std::chrono::steady_clock::now();
+    server.Stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(3));
+
+    // The clients' readers are held in their own handlers; once released they
+    // see the end of the stream.
+    first.Open();
+    second.Open();
+    EXPECT_TRUE(first.WaitForClosed());
+    EXPECT_TRUE(second.WaitForClosed());
 }
