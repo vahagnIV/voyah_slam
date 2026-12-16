@@ -282,7 +282,7 @@ Plans:
   3. A client that connects mid-run first receives a full-map snapshot of the Atlas (all live maps, active map), then the live events; its rebuilt Atlas ends equal to the Tracker's replica (a test compares them). A client that falls too far behind is brought back in sync by a new snapshot, not disconnected; slow clients never stall SLAM.
   4. What is sent is configurable per client (default everything, including measurements, descriptors and BoW); several clients at once; `check_all` green.
 
-**Plans:** 9/10 plans executed
+**Plans:** 10/10 plans executed
 **Notes**: One-way only (SLAM to listeners); remote components publishing back into SLAM, a remote viewer app and other languages' clients are later work (the .proto allows them). User decisions 2026-12-13.
 
 Plans:
@@ -314,7 +314,7 @@ Plans:
 - [x] 03.2-09-PLAN.md — apps serve the observer with --grpc and publish images; console monitor example; no-gRPC app path
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 03.2-10-PLAN.md — release 0.12.1: voyah_grpc package component, docs, deferred items, gates (check_all, apps, conan matrix, graph re-check)
+- [x] 03.2-10-PLAN.md — release 0.12.1: voyah_grpc package component, docs, deferred items, gates (check_all, apps, conan matrix, graph re-check)
 
 ### Phase 4: Feature Front-End and Geometry Robustness
 
