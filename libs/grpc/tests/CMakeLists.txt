@@ -33,3 +33,27 @@ target_link_libraries(voyah_grpc_tests
 target_compile_definitions(voyah_grpc_tests
     PRIVATE VOYAHSLAM_VERSION_STRING="${PROJECT_VERSION}"
 )
+
+# Integration tests: a real SLAM run on the synthetic stereo sequence, watched by
+# remote clients over loopback TCP (GrpcObserverTest.*). Run by check_all, not by
+# check; no dataset.
+voyah_add_test_binary(voyah_grpc_integration_tests
+    LABEL integration
+    SOURCES
+        integration/grpc_observer_test.cpp
+    LIBS
+        voyah_grpc
+        voyah_test_support
+)
+
+target_include_directories(voyah_grpc_integration_tests
+    # test_access.h (TrackerTestAccess::Atlas / ::ProcessPending).
+    PRIVATE ${PROJECT_SOURCE_DIR}/libs/slam/tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+    PRIVATE ${VOYAHSLAM_GRPC_GEN_DIR}
+)
+target_link_libraries(voyah_grpc_integration_tests
+    PRIVATE gRPC::grpc++
+    PRIVATE protobuf::libprotobuf
+)
