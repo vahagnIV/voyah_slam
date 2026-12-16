@@ -313,7 +313,7 @@ Plans:
 - [ ] 03.2-09-PLAN.md — apps serve the observer with --grpc and publish images; console monitor example; no-gRPC app path
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 03.2-10-PLAN.md — release 0.11.2: voyah_grpc package component, docs, deferred items, gates (check_all, apps, conan matrix, graph re-check)
+- [ ] 03.2-10-PLAN.md — release 0.12.1: voyah_grpc package component, docs, deferred items, gates (check_all, apps, conan matrix, graph re-check)
 
 ### Phase 4: Feature Front-End and Geometry Robustness
 
