@@ -61,7 +61,15 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         // Encoded once; every client's queue holds the same immutable message,
         // not the live event (a slow client then pins bytes, not event memory).
         auto message = std::make_shared<v1::ServerMessage>();
-        EncodeEvent(*event, position, *message->mutable_event());
+        try {
+            EncodeEvent(*event, position, *message->mutable_event());
+        } catch (const EncodeError&) {
+            // Data without a wire form (a custom distortion model class): skipped
+            // and counted like a type without a codec; the position stays used.
+            unencodable_events_.fetch_add(1, std::memory_order_acq_rel);
+            event.reset();
+            continue;
+        }
         event.reset();
         const MessagePtr shared = std::move(message);
         for (const auto& session : sessions_) {

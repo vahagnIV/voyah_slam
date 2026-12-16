@@ -7,7 +7,14 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <voyahslam/events/frame_tracked.h>
+#include <voyahslam/events/global_ba_finished.h>
+#include <voyahslam/events/initialization_measurement.h>
+#include <voyahslam/events/loop_candidates.h>
+#include <voyahslam/events/loop_detected.h>
+#include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/map_transaction.h>
+#include <voyahslam/events/relocalized_in_map.h>
 #include <voyahslam/events/tracking_lost.h>
 
 #include "measurement_codec.h"
@@ -24,6 +31,8 @@ static_assert(static_cast<int>(events::EventType::TrackingLost) == 8,
 namespace {
 
 using TTransaction = events::MapTransaction<TExtractor>;
+using TFrameTracked = events::FrameTracked<TExtractor>;
+using TInitialization = events::InitializationMeasurement<TExtractor>;
 
 uint64_t Bits(double value) { return std::bit_cast<uint64_t>(value); }
 
@@ -348,13 +357,361 @@ std::shared_ptr<TTransaction> DecodeMapTransaction(const v1::MapTransaction& in,
     return t;
 }
 
+// ---------------------------------------------------------------------------
+// Enums. ToWire switches over the library's enum with no default label, so a new
+// enumerator is a compile error (-Werror=switch). FromWire takes the wire enum as
+// an int, because a protobuf enum is open: it throws for UNSPECIFIED and for a
+// number it does not know.
+// ---------------------------------------------------------------------------
+
+[[noreturn]] void UnknownEnum(const char* what, int value) {
+    Fail(what, "unknown value " + std::to_string(value));
+}
+
+v1::TrackingStage ToWire(events::TrackingStage stage) {
+    switch (stage) {
+        case events::TrackingStage::MotionModel: return v1::TRACKING_STAGE_MOTION_MODEL;
+        case events::TrackingStage::ZeroMotion: return v1::TRACKING_STAGE_ZERO_MOTION;
+        case events::TrackingStage::ReferenceFrame: return v1::TRACKING_STAGE_REFERENCE_FRAME;
+        case events::TrackingStage::Relocalization: return v1::TRACKING_STAGE_RELOCALIZATION;
+    }
+    throw EncodeError("a TrackingStage without a wire value");
+}
+
+events::TrackingStage FromWire(v1::TrackingStage stage, const char* what) {
+    switch (static_cast<int>(stage)) {
+        case v1::TRACKING_STAGE_MOTION_MODEL: return events::TrackingStage::MotionModel;
+        case v1::TRACKING_STAGE_ZERO_MOTION: return events::TrackingStage::ZeroMotion;
+        case v1::TRACKING_STAGE_REFERENCE_FRAME: return events::TrackingStage::ReferenceFrame;
+        case v1::TRACKING_STAGE_RELOCALIZATION: return events::TrackingStage::Relocalization;
+        case v1::TRACKING_STAGE_UNSPECIFIED: Fail(what, "unspecified");
+    }
+    UnknownEnum(what, static_cast<int>(stage));
+}
+
+v1::LoopKind ToWire(events::LoopKind kind) {
+    switch (kind) {
+        case events::LoopKind::Loop: return v1::LOOP_KIND_LOOP;
+        case events::LoopKind::Merge: return v1::LOOP_KIND_MERGE;
+    }
+    throw EncodeError("a LoopKind without a wire value");
+}
+
+events::LoopKind FromWire(v1::LoopKind kind, const char* what) {
+    switch (static_cast<int>(kind)) {
+        case v1::LOOP_KIND_LOOP: return events::LoopKind::Loop;
+        case v1::LOOP_KIND_MERGE: return events::LoopKind::Merge;
+        case v1::LOOP_KIND_UNSPECIFIED: Fail(what, "unspecified");
+    }
+    UnknownEnum(what, static_cast<int>(kind));
+}
+
+v1::LoopCandidateSite ToWire(events::LoopCandidateSite site) {
+    switch (site) {
+        case events::LoopCandidateSite::Candidate: return v1::LOOP_CANDIDATE_SITE_CANDIDATE;
+        case events::LoopCandidateSite::CovisibleConfirmation:
+            return v1::LOOP_CANDIDATE_SITE_COVISIBLE_CONFIRMATION;
+        case events::LoopCandidateSite::Refinement: return v1::LOOP_CANDIDATE_SITE_REFINEMENT;
+    }
+    throw EncodeError("a LoopCandidateSite without a wire value");
+}
+
+events::LoopCandidateSite FromWire(v1::LoopCandidateSite site, const char* what) {
+    switch (static_cast<int>(site)) {
+        case v1::LOOP_CANDIDATE_SITE_CANDIDATE: return events::LoopCandidateSite::Candidate;
+        case v1::LOOP_CANDIDATE_SITE_COVISIBLE_CONFIRMATION:
+            return events::LoopCandidateSite::CovisibleConfirmation;
+        case v1::LOOP_CANDIDATE_SITE_REFINEMENT: return events::LoopCandidateSite::Refinement;
+        case v1::LOOP_CANDIDATE_SITE_UNSPECIFIED: Fail(what, "unspecified");
+    }
+    UnknownEnum(what, static_cast<int>(site));
+}
+
+v1::LoopGate ToWire(events::LoopGate gate) {
+    switch (gate) {
+        case events::LoopGate::None: return v1::LOOP_GATE_NONE;
+        case events::LoopGate::NearQuery: return v1::LOOP_GATE_NEAR_QUERY;
+        case events::LoopGate::BowMatches: return v1::LOOP_GATE_BOW_MATCHES;
+        case events::LoopGate::Ransac: return v1::LOOP_GATE_RANSAC;
+        case events::LoopGate::CoarseProjection: return v1::LOOP_GATE_COARSE_PROJECTION;
+        case events::LoopGate::Optimized: return v1::LOOP_GATE_OPTIMIZED;
+        case events::LoopGate::Projection: return v1::LOOP_GATE_PROJECTION;
+        case events::LoopGate::Drift: return v1::LOOP_GATE_DRIFT;
+        case events::LoopGate::Normals: return v1::LOOP_GATE_NORMALS;
+    }
+    throw EncodeError("a LoopGate without a wire value");
+}
+
+events::LoopGate FromWire(v1::LoopGate gate, const char* what) {
+    switch (static_cast<int>(gate)) {
+        case v1::LOOP_GATE_NONE: return events::LoopGate::None;
+        case v1::LOOP_GATE_NEAR_QUERY: return events::LoopGate::NearQuery;
+        case v1::LOOP_GATE_BOW_MATCHES: return events::LoopGate::BowMatches;
+        case v1::LOOP_GATE_RANSAC: return events::LoopGate::Ransac;
+        case v1::LOOP_GATE_COARSE_PROJECTION: return events::LoopGate::CoarseProjection;
+        case v1::LOOP_GATE_OPTIMIZED: return events::LoopGate::Optimized;
+        case v1::LOOP_GATE_PROJECTION: return events::LoopGate::Projection;
+        case v1::LOOP_GATE_DRIFT: return events::LoopGate::Drift;
+        case v1::LOOP_GATE_NORMALS: return events::LoopGate::Normals;
+        case v1::LOOP_GATE_UNSPECIFIED: Fail(what, "unspecified");
+    }
+    UnknownEnum(what, static_cast<int>(gate));
+}
+
+v1::LoopRejectionReason ToWire(events::LoopRejectionReason reason) {
+    switch (reason) {
+        case events::LoopRejectionReason::OutlierShare: return v1::LOOP_REJECTION_REASON_OUTLIER_SHARE;
+        case events::LoopRejectionReason::TooFewObservations:
+            return v1::LOOP_REJECTION_REASON_TOO_FEW_OBSERVATIONS;
+        case events::LoopRejectionReason::EvaluationFailed:
+            return v1::LOOP_REJECTION_REASON_EVALUATION_FAILED;
+        case events::LoopRejectionReason::DryRun: return v1::LOOP_REJECTION_REASON_DRY_RUN;
+    }
+    throw EncodeError("a LoopRejectionReason without a wire value");
+}
+
+events::LoopRejectionReason FromWire(v1::LoopRejectionReason reason, const char* what) {
+    switch (static_cast<int>(reason)) {
+        case v1::LOOP_REJECTION_REASON_OUTLIER_SHARE: return events::LoopRejectionReason::OutlierShare;
+        case v1::LOOP_REJECTION_REASON_TOO_FEW_OBSERVATIONS:
+            return events::LoopRejectionReason::TooFewObservations;
+        case v1::LOOP_REJECTION_REASON_EVALUATION_FAILED:
+            return events::LoopRejectionReason::EvaluationFailed;
+        case v1::LOOP_REJECTION_REASON_DRY_RUN: return events::LoopRejectionReason::DryRun;
+        case v1::LOOP_REJECTION_REASON_UNSPECIFIED: Fail(what, "unspecified");
+    }
+    UnknownEnum(what, static_cast<int>(reason));
+}
+
+// ---------------------------------------------------------------------------
+// The other events
+// ---------------------------------------------------------------------------
+
+void EncodeFrameTracked(const TFrameTracked& t, v1::FrameTracked& out) {
+    out.set_timestamp(t.timestamp);
+    EncodeRigid(t.pose, *out.mutable_pose());
+    if (!t.measurement) throw EncodeError("a FrameTracked without a measurement");
+    EncodeMeasurement(*t.measurement, *out.mutable_measurement());
+    out.mutable_observed_features()->Assign(t.observed_features.begin(), t.observed_features.end());
+    AssignIds(t.observed_points, out.mutable_observed_points());
+    AssignIds(t.visible_points, out.mutable_visible_points());
+    if (t.reference_frame_id) out.set_reference_frame_id(t.reference_frame_id->value);
+    AssignIds(t.local_frames, out.mutable_local_frames());
+    out.set_stage(ToWire(t.stage));
+    out.set_num_matches(t.num_matches);
+    out.set_num_inliers(t.num_inliers);
+    out.set_urgent(t.urgent);
+    out.set_map_epoch(t.map_epoch);
+}
+
+std::shared_ptr<TFrameTracked> DecodeFrameTracked(const v1::FrameTracked& in,
+                                                  DistortionModelCache& cache) {
+    auto t = std::make_shared<TFrameTracked>();
+    t->timestamp = in.timestamp();
+    t->pose = DecodeRigid(in.pose(), "FrameTracked.pose");
+    if (!in.has_measurement()) Fail("FrameTracked.measurement", "missing");
+    t->measurement = DecodeSharedMeasurement(in.measurement(), cache);
+    ExpectCount(static_cast<uint64_t>(in.observed_points_size()),
+                static_cast<uint64_t>(in.observed_features_size()), "FrameTracked.observed_points",
+                "values");
+    t->observed_features.assign(in.observed_features().begin(), in.observed_features().end());
+    for (const uint32_t id : in.observed_points()) t->observed_points.push_back(map::MapPointId{id});
+    for (const uint32_t id : in.visible_points()) t->visible_points.push_back(map::MapPointId{id});
+    if (in.has_reference_frame_id()) t->reference_frame_id = map::FrameId{in.reference_frame_id()};
+    for (const uint32_t id : in.local_frames()) t->local_frames.push_back(map::FrameId{id});
+    t->stage = FromWire(in.stage(), "FrameTracked.stage");
+    t->num_matches = in.num_matches();
+    t->num_inliers = in.num_inliers();
+    t->urgent = in.urgent();
+    t->map_epoch = in.map_epoch();
+    return t;
+}
+
+void EncodeSim3(const geometry::Sim3& S, v1::Sim3& out) {
+    out.set_scale(S.scale);
+    EncodeMatrix33(S.R, *out.mutable_rotation());
+    EncodeVector3(S.t, *out.mutable_translation());
+}
+
+geometry::Sim3 DecodeSim3(const v1::Sim3& in) {
+    geometry::Sim3 S;
+    S.scale = in.scale();
+    S.R = DecodeMatrix33(in.rotation(), "LoopDetected.s_query_match.rotation");
+    if (!in.has_translation()) Fail("LoopDetected.s_query_match.translation", "missing");
+    S.t = DecodeVector3(in.translation());
+    return S;
+}
+
+void EncodeLoopDetected(const events::LoopDetected& t, v1::LoopDetected& out) {
+    out.set_query_map_id(t.query_map_id.value);
+    out.set_match_map_id(t.match_map_id.value);
+    out.set_query_frame(t.query_frame.value);
+    out.set_match_frame(t.match_frame.value);
+    EncodeSim3(t.S_query_match, *out.mutable_s_query_match());
+    out.mutable_matched_points()->Reserve(static_cast<int>(t.matched_points.size()));
+    for (const auto& [query_point, match_point] : t.matched_points) {
+        v1::PointPair* pair = out.add_matched_points();
+        pair->set_first(query_point.value);
+        pair->set_second(match_point.value);
+    }
+}
+
+std::shared_ptr<events::LoopDetected> DecodeLoopDetected(const v1::LoopDetected& in) {
+    auto t = std::make_shared<events::LoopDetected>();
+    t->query_map_id = map::MapId{in.query_map_id()};
+    t->match_map_id = map::MapId{in.match_map_id()};
+    t->query_frame = map::FrameId{in.query_frame()};
+    t->match_frame = map::FrameId{in.match_frame()};
+    t->S_query_match = DecodeSim3(in.s_query_match());
+    t->matched_points.reserve(static_cast<size_t>(in.matched_points_size()));
+    for (const v1::PointPair& pair : in.matched_points()) {
+        t->matched_points.emplace_back(map::MapPointId{pair.first()}, map::MapPointId{pair.second()});
+    }
+    return t;
+}
+
+void EncodeLoopRejected(const events::LoopRejected& t, v1::LoopRejected& out) {
+    out.set_query_map_id(t.query_map_id.value);
+    out.set_match_map_id(t.match_map_id.value);
+    out.set_query_frame(t.query_frame.value);
+    out.set_match_frame(t.match_frame.value);
+    out.set_query_timestamp(t.query_timestamp);
+    out.set_match_timestamp(t.match_timestamp);
+    out.set_kind(ToWire(t.kind));
+    out.set_reason(ToWire(t.reason));
+    out.set_outlier_share(t.outlier_share);
+    out.set_outlier_share_before(t.outlier_share_before);
+    out.set_max_outlier_share(t.max_outlier_share);
+    out.set_num_observations(t.num_observations);
+    out.set_evaluated(t.evaluated);
+}
+
+std::shared_ptr<events::LoopRejected> DecodeLoopRejected(const v1::LoopRejected& in) {
+    auto t = std::make_shared<events::LoopRejected>();
+    t->query_map_id = map::MapId{in.query_map_id()};
+    t->match_map_id = map::MapId{in.match_map_id()};
+    t->query_frame = map::FrameId{in.query_frame()};
+    t->match_frame = map::FrameId{in.match_frame()};
+    t->query_timestamp = in.query_timestamp();
+    t->match_timestamp = in.match_timestamp();
+    t->kind = FromWire(in.kind(), "LoopRejected.kind");
+    t->reason = FromWire(in.reason(), "LoopRejected.reason");
+    t->outlier_share = in.outlier_share();
+    t->outlier_share_before = in.outlier_share_before();
+    t->max_outlier_share = in.max_outlier_share();
+    t->num_observations = in.num_observations();
+    t->evaluated = in.evaluated();
+    return t;
+}
+
+void EncodeLoopCandidates(const events::LoopCandidates& t, v1::LoopCandidates& out) {
+    out.set_query_map_id(t.query_map_id.value);
+    out.set_query_frame(t.query_frame.value);
+    out.set_query_timestamp(t.query_timestamp);
+    out.mutable_records()->Reserve(static_cast<int>(t.records.size()));
+    for (const events::LoopCandidateRecord& record : t.records) {
+        v1::LoopCandidateRecord* wire = out.add_records();
+        wire->set_match_map_id(record.match_map_id.value);
+        wire->set_match_frame(record.match_frame.value);
+        wire->set_match_timestamp(record.match_timestamp);
+        wire->set_confirming_frame(record.confirming_frame.value);
+        wire->set_kind(ToWire(record.kind));
+        wire->set_site(ToWire(record.site));
+        wire->set_rejected_by(ToWire(record.rejected_by));
+        wire->set_bow_matches(record.bow_matches);
+        wire->set_ransac_inliers(record.ransac_inliers);
+        wire->set_coarse_projection(record.coarse_projection);
+        wire->set_optimized_inliers(record.optimized_inliers);
+        wire->set_projection_matches(record.projection_matches);
+        wire->set_normal_pairs(record.normal_pairs);
+        wire->set_normal_disagreement(record.normal_disagreement);
+        wire->set_has_drift(record.has_drift);
+        wire->set_rotation_rad(record.rotation_rad);
+        wire->set_translation(record.translation);
+        wire->set_log_scale(record.log_scale);
+        wire->set_map_distance(record.map_distance);
+        wire->set_claimed_distance(record.claimed_distance);
+        wire->set_path_length(record.path_length);
+        wire->set_median_spacing(record.median_spacing);
+        wire->set_path_frames(record.path_frames);
+        wire->set_sim3_scale(record.sim3_scale);
+    }
+}
+
+std::shared_ptr<events::LoopCandidates> DecodeLoopCandidates(const v1::LoopCandidates& in) {
+    auto t = std::make_shared<events::LoopCandidates>();
+    t->query_map_id = map::MapId{in.query_map_id()};
+    t->query_frame = map::FrameId{in.query_frame()};
+    t->query_timestamp = in.query_timestamp();
+    t->records.reserve(static_cast<size_t>(in.records_size()));
+    for (const v1::LoopCandidateRecord& wire : in.records()) {
+        events::LoopCandidateRecord record;
+        record.match_map_id = map::MapId{wire.match_map_id()};
+        record.match_frame = map::FrameId{wire.match_frame()};
+        record.match_timestamp = wire.match_timestamp();
+        record.confirming_frame = map::FrameId{wire.confirming_frame()};
+        record.kind = FromWire(wire.kind(), "LoopCandidateRecord.kind");
+        record.site = FromWire(wire.site(), "LoopCandidateRecord.site");
+        record.rejected_by = FromWire(wire.rejected_by(), "LoopCandidateRecord.rejected_by");
+        record.bow_matches = wire.bow_matches();
+        record.ransac_inliers = wire.ransac_inliers();
+        record.coarse_projection = wire.coarse_projection();
+        record.optimized_inliers = wire.optimized_inliers();
+        record.projection_matches = wire.projection_matches();
+        record.normal_pairs = wire.normal_pairs();
+        record.normal_disagreement = wire.normal_disagreement();
+        record.has_drift = wire.has_drift();
+        record.rotation_rad = wire.rotation_rad();
+        record.translation = wire.translation();
+        record.log_scale = wire.log_scale();
+        record.map_distance = wire.map_distance();
+        record.claimed_distance = wire.claimed_distance();
+        record.path_length = wire.path_length();
+        record.median_spacing = wire.median_spacing();
+        record.path_frames = wire.path_frames();
+        record.sim3_scale = wire.sim3_scale();
+        t->records.push_back(record);
+    }
+    return t;
+}
+
+void EncodeGlobalBA(const events::GlobalBAFinished& t, v1::GlobalBAFinished& out) {
+    out.set_map_epoch(t.map_epoch);
+    out.mutable_frame_poses()->Reserve(static_cast<int>(t.frame_poses.size()));
+    for (const auto& [frame, pose] : t.frame_poses) {
+        v1::FramePose* wire = out.add_frame_poses();
+        wire->set_frame(frame.value);
+        EncodeRigid(pose, *wire->mutable_t_cw());
+    }
+    out.mutable_point_positions()->Reserve(static_cast<int>(t.point_positions.size()));
+    for (const auto& [point, position] : t.point_positions) {
+        v1::PointPosition* wire = out.add_point_positions();
+        wire->set_point(point.value);
+        EncodeVector3(position, *wire->mutable_position());
+    }
+}
+
+std::shared_ptr<events::GlobalBAFinished> DecodeGlobalBA(const v1::GlobalBAFinished& in) {
+    auto t = std::make_shared<events::GlobalBAFinished>();
+    t->map_epoch = in.map_epoch();
+    t->frame_poses.reserve(static_cast<size_t>(in.frame_poses_size()));
+    for (const v1::FramePose& wire : in.frame_poses()) {
+        t->frame_poses.emplace_back(map::FrameId{wire.frame()},
+                                    DecodeRigid(wire.t_cw(), "GlobalBAFinished.frame_poses.t_cw"));
+    }
+    t->point_positions.reserve(static_cast<size_t>(in.point_positions_size()));
+    for (const v1::PointPosition& wire : in.point_positions()) {
+        if (!wire.has_position()) Fail("GlobalBAFinished.point_positions.position", "missing");
+        t->point_positions.emplace_back(map::MapPointId{wire.point()}, DecodeVector3(wire.position()));
+    }
+    return t;
+}
+
 }  // namespace
 
 bool CanEncode(events::EventType type) {
     switch (type) {
         case events::EventType::MapTransaction:
-        case events::EventType::TrackingLost:
-            return true;
         case events::EventType::LoopDetected:
         case events::EventType::FrameTracked:
         case events::EventType::InitializationMeasurement:
@@ -362,7 +719,8 @@ bool CanEncode(events::EventType type) {
         case events::EventType::LoopRejected:
         case events::EventType::LoopCandidates:
         case events::EventType::RelocalizedInMap:
-            return false;
+        case events::EventType::TrackingLost:
+            return true;
     }
     return false;
 }
@@ -376,6 +734,40 @@ void EncodeEvent(const events::Event& event, uint64_t stream_position, v1::Event
             EncodeMapTransaction(static_cast<const TTransaction&>(event),
                                  *out.mutable_map_transaction());
             return;
+        case events::EventType::LoopDetected:
+            EncodeLoopDetected(static_cast<const events::LoopDetected&>(event),
+                               *out.mutable_loop_detected());
+            return;
+        case events::EventType::FrameTracked:
+            EncodeFrameTracked(static_cast<const TFrameTracked&>(event), *out.mutable_frame_tracked());
+            return;
+        case events::EventType::InitializationMeasurement: {
+            const auto& init = static_cast<const TInitialization&>(event);
+            EncodeMeasurement(init.measurement,
+                              *out.mutable_initialization_measurement()->mutable_measurement());
+            return;
+        }
+        case events::EventType::GlobalBAFinished:
+            EncodeGlobalBA(static_cast<const events::GlobalBAFinished&>(event),
+                           *out.mutable_global_ba_finished());
+            return;
+        case events::EventType::LoopRejected:
+            EncodeLoopRejected(static_cast<const events::LoopRejected&>(event),
+                               *out.mutable_loop_rejected());
+            return;
+        case events::EventType::LoopCandidates:
+            EncodeLoopCandidates(static_cast<const events::LoopCandidates&>(event),
+                                 *out.mutable_loop_candidates());
+            return;
+        case events::EventType::RelocalizedInMap: {
+            const auto& relocalized = static_cast<const events::RelocalizedInMap&>(event);
+            v1::RelocalizedInMap* body = out.mutable_relocalized_in_map();
+            body->set_target_map(relocalized.target_map.value);
+            body->set_frame(relocalized.frame.value);
+            body->set_timestamp(relocalized.timestamp);
+            body->set_num_inliers(relocalized.num_inliers);
+            return;
+        }
         case events::EventType::TrackingLost: {
             const auto& lost = static_cast<const events::TrackingLost&>(event);
             v1::TrackingLost* body = out.mutable_tracking_lost();
@@ -383,16 +775,7 @@ void EncodeEvent(const events::Event& event, uint64_t stream_position, v1::Event
             body->set_is_final(lost.final);
             return;
         }
-        case events::EventType::LoopDetected:
-        case events::EventType::FrameTracked:
-        case events::EventType::InitializationMeasurement:
-        case events::EventType::GlobalBAFinished:
-        case events::EventType::LoopRejected:
-        case events::EventType::LoopCandidates:
-        case events::EventType::RelocalizedInMap:
-            break;
     }
-    // The caller checks CanEncode; an event type without a codec is a caller bug.
     throw EncodeError("an event type without a codec");
 }
 
@@ -400,6 +783,32 @@ events::EventPtr DecodeEvent(const v1::Event& in, DistortionModelCache& cache) {
     switch (in.body_case()) {
         case v1::Event::kMapTransaction:
             return Publish(DecodeMapTransaction(in.map_transaction(), cache), in);
+        case v1::Event::kFrameTracked:
+            return Publish(DecodeFrameTracked(in.frame_tracked(), cache), in);
+        case v1::Event::kInitializationMeasurement: {
+            const v1::InitializationMeasurement& body = in.initialization_measurement();
+            if (!body.has_measurement()) Fail("InitializationMeasurement.measurement", "missing");
+            auto init = std::make_shared<TInitialization>();
+            init->measurement = DecodeMeasurement(body.measurement(), cache);
+            return Publish(std::move(init), in);
+        }
+        case v1::Event::kRelocalizedInMap: {
+            const v1::RelocalizedInMap& body = in.relocalized_in_map();
+            auto relocalized = std::make_shared<events::RelocalizedInMap>();
+            relocalized->target_map = map::MapId{body.target_map()};
+            relocalized->frame = map::FrameId{body.frame()};
+            relocalized->timestamp = body.timestamp();
+            relocalized->num_inliers = body.num_inliers();
+            return Publish(std::move(relocalized), in);
+        }
+        case v1::Event::kLoopDetected:
+            return Publish(DecodeLoopDetected(in.loop_detected()), in);
+        case v1::Event::kLoopCandidates:
+            return Publish(DecodeLoopCandidates(in.loop_candidates()), in);
+        case v1::Event::kLoopRejected:
+            return Publish(DecodeLoopRejected(in.loop_rejected()), in);
+        case v1::Event::kGlobalBaFinished:
+            return Publish(DecodeGlobalBA(in.global_ba_finished()), in);
         case v1::Event::kTrackingLost: {
             auto lost = std::make_shared<events::TrackingLost>();
             lost->timestamp = in.tracking_lost().timestamp();

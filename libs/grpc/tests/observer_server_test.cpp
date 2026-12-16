@@ -280,6 +280,43 @@ TEST(ObserverServerTest, MapTransactionReachesClient) {
     remote_test::ExpectEventEqual(*received[0], *expected);
 }
 
+// One event of each of the nine types, published in a fixed order, reaches the
+// client in that order and equal.
+TEST(ObserverServerTest, EveryEventTypeReachesClient) {
+    remote::ObserverServer server;
+    server.Start();
+    CollectingClient client(server);
+    ASSERT_TRUE(client.WaitForHello());
+
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    std::vector<std::shared_ptr<const events::Event>> sent;
+    const auto publish = [&](auto event) {
+        sent.push_back(event);
+        source.Notify(std::move(event));
+    };
+    publish(remote_test::MakeTestMapTransaction());
+    publish(remote_test::MakeTestLoopDetected());
+    publish(remote_test::MakeTestFrameTracked());
+    publish(remote_test::MakeTestInitialization(true));
+    publish(remote_test::MakeTestGlobalBA());
+    publish(remote_test::MakeTestLoopRejected(events::LoopKind::Merge,
+                                              events::LoopRejectionReason::DryRun));
+    publish(remote_test::MakeTestLoopCandidates(events::LoopGate::Ransac));
+    publish(remote_test::MakeTestRelocalizedInMap());
+    publish(remote_test::MakeTestTrackingLost());
+    ASSERT_EQ(sent.size(), 9u);
+
+    ASSERT_TRUE(client.WaitForEvents(sent.size()));
+    const std::vector<events::EventPtr> received = client.Events();
+    ASSERT_EQ(received.size(), sent.size());
+    for (size_t i = 0; i < sent.size(); ++i) {
+        SCOPED_TRACE("event " + std::to_string(i));
+        ASSERT_EQ(received[i]->type, sent[i]->type);
+        remote_test::ExpectEventEqual(*received[i], *sent[i]);
+    }
+}
+
 TEST(ObserverServerTest, TwoClientsEachGetEveryEvent) {
     remote::ObserverServer server;
     server.Start();

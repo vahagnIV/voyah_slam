@@ -12,7 +12,14 @@
 #include <cstdint>
 #include <cstring>
 #include <variant>
+#include <voyahslam/events/frame_tracked.h>
+#include <voyahslam/events/global_ba_finished.h>
+#include <voyahslam/events/initialization_measurement.h>
+#include <voyahslam/events/loop_candidates.h>
+#include <voyahslam/events/loop_detected.h>
+#include <voyahslam/events/loop_rejected.h>
 #include <voyahslam/events/map_transaction.h>
+#include <voyahslam/events/relocalized_in_map.h>
 #include <voyahslam/events/tracking_lost.h>
 #include <voyahslam/features/measurement.h>
 #include <voyahslam/features/orb_feature_extractor.h>
@@ -27,6 +34,8 @@ using TestMono = features::TMonocularMeasurement<TestExtractor>;
 using TestBino = features::TBinocularMeasurement<TestExtractor>;
 using TestMeasurement = features::TMeasurement<TestExtractor>;
 using TestTransaction = events::MapTransaction<TestExtractor>;
+using TestFrameTracked = events::FrameTracked<TestExtractor>;
+using TestInitialization = events::InitializationMeasurement<TestExtractor>;
 
 inline void ExpectBitEqual(double actual, double expected, const char* what = "") {
     EXPECT_EQ(std::bit_cast<uint64_t>(actual), std::bit_cast<uint64_t>(expected))
@@ -214,6 +223,106 @@ inline void ExpectTransactionEqual(const TestTransaction& actual, const TestTran
     EXPECT_EQ(actual.absorbed_map, expected.absorbed_map);
 }
 
+inline void ExpectFrameTrackedEqual(const TestFrameTracked& actual, const TestFrameTracked& expected,
+                                    double normalized_tolerance) {
+    ExpectBitEqual(actual.timestamp, expected.timestamp, "timestamp");
+    ExpectRigidEqual(actual.pose, expected.pose, "pose");
+    ASSERT_TRUE(actual.measurement);
+    ASSERT_TRUE(expected.measurement);
+    ExpectMeasurementEqual(*actual.measurement, *expected.measurement, normalized_tolerance);
+    EXPECT_EQ(actual.observed_features, expected.observed_features);
+    EXPECT_EQ(actual.observed_points, expected.observed_points);
+    EXPECT_EQ(actual.visible_points, expected.visible_points);
+    EXPECT_EQ(actual.reference_frame_id, expected.reference_frame_id);
+    EXPECT_EQ(actual.local_frames, expected.local_frames);
+    EXPECT_EQ(actual.stage, expected.stage);
+    EXPECT_EQ(actual.num_matches, expected.num_matches);
+    EXPECT_EQ(actual.num_inliers, expected.num_inliers);
+    EXPECT_EQ(actual.urgent, expected.urgent);
+    EXPECT_EQ(actual.map_epoch, expected.map_epoch);
+}
+
+inline void ExpectGlobalBAEqual(const events::GlobalBAFinished& actual,
+                                const events::GlobalBAFinished& expected) {
+    EXPECT_EQ(actual.map_epoch, expected.map_epoch);
+    ASSERT_EQ(actual.frame_poses.size(), expected.frame_poses.size());
+    for (size_t i = 0; i < expected.frame_poses.size(); ++i) {
+        EXPECT_EQ(actual.frame_poses[i].first, expected.frame_poses[i].first);
+        ExpectRigidEqual(actual.frame_poses[i].second, expected.frame_poses[i].second, "frame pose");
+    }
+    ASSERT_EQ(actual.point_positions.size(), expected.point_positions.size());
+    for (size_t i = 0; i < expected.point_positions.size(); ++i) {
+        EXPECT_EQ(actual.point_positions[i].first, expected.point_positions[i].first);
+        ExpectMatrixBitEqual(actual.point_positions[i].second, expected.point_positions[i].second,
+                             "point position");
+    }
+}
+
+inline void ExpectLoopDetectedEqual(const events::LoopDetected& actual,
+                                    const events::LoopDetected& expected) {
+    EXPECT_EQ(actual.query_map_id, expected.query_map_id);
+    EXPECT_EQ(actual.match_map_id, expected.match_map_id);
+    EXPECT_EQ(actual.query_frame, expected.query_frame);
+    EXPECT_EQ(actual.match_frame, expected.match_frame);
+    ExpectBitEqual(actual.S_query_match.scale, expected.S_query_match.scale, "Sim3 scale");
+    ExpectMatrixBitEqual(actual.S_query_match.R, expected.S_query_match.R, "Sim3 R");
+    ExpectMatrixBitEqual(actual.S_query_match.t, expected.S_query_match.t, "Sim3 t");
+    EXPECT_EQ(actual.matched_points, expected.matched_points);
+}
+
+inline void ExpectLoopRejectedEqual(const events::LoopRejected& actual,
+                                    const events::LoopRejected& expected) {
+    EXPECT_EQ(actual.query_map_id, expected.query_map_id);
+    EXPECT_EQ(actual.match_map_id, expected.match_map_id);
+    EXPECT_EQ(actual.query_frame, expected.query_frame);
+    EXPECT_EQ(actual.match_frame, expected.match_frame);
+    ExpectBitEqual(actual.query_timestamp, expected.query_timestamp, "query_timestamp");
+    ExpectBitEqual(actual.match_timestamp, expected.match_timestamp, "match_timestamp");
+    EXPECT_EQ(actual.kind, expected.kind);
+    EXPECT_EQ(actual.reason, expected.reason);
+    ExpectBitEqual(actual.outlier_share, expected.outlier_share, "outlier_share");
+    ExpectBitEqual(actual.outlier_share_before, expected.outlier_share_before, "outlier_share_before");
+    ExpectBitEqual(actual.max_outlier_share, expected.max_outlier_share, "max_outlier_share");
+    EXPECT_EQ(actual.num_observations, expected.num_observations);
+    EXPECT_EQ(actual.evaluated, expected.evaluated);
+}
+
+inline void ExpectLoopCandidatesEqual(const events::LoopCandidates& actual,
+                                      const events::LoopCandidates& expected) {
+    EXPECT_EQ(actual.query_map_id, expected.query_map_id);
+    EXPECT_EQ(actual.query_frame, expected.query_frame);
+    ExpectBitEqual(actual.query_timestamp, expected.query_timestamp, "query_timestamp");
+    ASSERT_EQ(actual.records.size(), expected.records.size());
+    for (size_t i = 0; i < expected.records.size(); ++i) {
+        const events::LoopCandidateRecord& a = actual.records[i];
+        const events::LoopCandidateRecord& e = expected.records[i];
+        EXPECT_EQ(a.match_map_id, e.match_map_id) << i;
+        EXPECT_EQ(a.match_frame, e.match_frame) << i;
+        ExpectBitEqual(a.match_timestamp, e.match_timestamp, "match_timestamp");
+        EXPECT_EQ(a.confirming_frame, e.confirming_frame) << i;
+        EXPECT_EQ(a.kind, e.kind) << i;
+        EXPECT_EQ(a.site, e.site) << i;
+        EXPECT_EQ(a.rejected_by, e.rejected_by) << i;
+        EXPECT_EQ(a.bow_matches, e.bow_matches) << i;
+        EXPECT_EQ(a.ransac_inliers, e.ransac_inliers) << i;
+        EXPECT_EQ(a.coarse_projection, e.coarse_projection) << i;
+        EXPECT_EQ(a.optimized_inliers, e.optimized_inliers) << i;
+        EXPECT_EQ(a.projection_matches, e.projection_matches) << i;
+        EXPECT_EQ(a.normal_pairs, e.normal_pairs) << i;
+        ExpectBitEqual(a.normal_disagreement, e.normal_disagreement, "normal_disagreement");
+        EXPECT_EQ(a.has_drift, e.has_drift) << i;
+        ExpectBitEqual(a.rotation_rad, e.rotation_rad, "rotation_rad");
+        ExpectBitEqual(a.translation, e.translation, "translation");
+        ExpectBitEqual(a.log_scale, e.log_scale, "log_scale");
+        ExpectBitEqual(a.map_distance, e.map_distance, "map_distance");
+        ExpectBitEqual(a.claimed_distance, e.claimed_distance, "claimed_distance");
+        ExpectBitEqual(a.path_length, e.path_length, "path_length");
+        ExpectBitEqual(a.median_spacing, e.median_spacing, "median_spacing");
+        EXPECT_EQ(a.path_frames, e.path_frames) << i;
+        ExpectBitEqual(a.sim3_scale, e.sim3_scale, "sim3_scale");
+    }
+}
+
 // The two events must be of the same type with every field equal. A type
 // without a comparator fails the test, so a new event type cannot pass unchecked.
 inline void ExpectEventEqual(const events::Event& actual, const events::Event& expected,
@@ -234,15 +343,41 @@ inline void ExpectEventEqual(const events::Event& actual, const events::Event& e
             return;
         }
         case events::EventType::LoopDetected:
+            ExpectLoopDetectedEqual(static_cast<const events::LoopDetected&>(actual),
+                                    static_cast<const events::LoopDetected&>(expected));
+            return;
         case events::EventType::FrameTracked:
+            ExpectFrameTrackedEqual(static_cast<const TestFrameTracked&>(actual),
+                                    static_cast<const TestFrameTracked&>(expected),
+                                    normalized_tolerance);
+            return;
         case events::EventType::InitializationMeasurement:
+            ExpectMeasurementEqual(static_cast<const TestInitialization&>(actual).measurement,
+                                   static_cast<const TestInitialization&>(expected).measurement,
+                                   normalized_tolerance);
+            return;
         case events::EventType::GlobalBAFinished:
+            ExpectGlobalBAEqual(static_cast<const events::GlobalBAFinished&>(actual),
+                                static_cast<const events::GlobalBAFinished&>(expected));
+            return;
         case events::EventType::LoopRejected:
+            ExpectLoopRejectedEqual(static_cast<const events::LoopRejected&>(actual),
+                                    static_cast<const events::LoopRejected&>(expected));
+            return;
         case events::EventType::LoopCandidates:
-        case events::EventType::RelocalizedInMap:
-            break;
+            ExpectLoopCandidatesEqual(static_cast<const events::LoopCandidates&>(actual),
+                                      static_cast<const events::LoopCandidates&>(expected));
+            return;
+        case events::EventType::RelocalizedInMap: {
+            const auto& a = static_cast<const events::RelocalizedInMap&>(actual);
+            const auto& e = static_cast<const events::RelocalizedInMap&>(expected);
+            EXPECT_EQ(a.target_map, e.target_map);
+            EXPECT_EQ(a.frame, e.frame);
+            ExpectBitEqual(a.timestamp, e.timestamp, "timestamp");
+            EXPECT_EQ(a.num_inliers, e.num_inliers);
+            return;
+        }
     }
-    (void)normalized_tolerance;
     ADD_FAILURE() << "no comparator for event type " << static_cast<int>(expected.type);
 }
 

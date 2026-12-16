@@ -42,13 +42,18 @@ message Event {
   uint32 map_id = 2;
   bool priority = 3;
   // The numbers below never mirror events::EventType values (those moved
-  // twice). Numbers for the other types, fixed here for the later plans:
-  // frame_tracked = 11, initialization_measurement = 13,
-  // relocalized_in_map = 14, loop_detected = 15, loop_candidates = 16,
-  // loop_rejected = 17, global_ba_finished = 18.
+  // twice): the codec maps every type with exhaustive switches, and a
+  // static_assert fails the build when EventType gains a value.
   oneof body {
     MapTransaction map_transaction = 10;
+    FrameTracked frame_tracked = 11;
     TrackingLost tracking_lost = 12;
+    InitializationMeasurement initialization_measurement = 13;
+    RelocalizedInMap relocalized_in_map = 14;
+    LoopDetected loop_detected = 15;
+    LoopCandidates loop_candidates = 16;
+    LoopRejected loop_rejected = 17;
+    GlobalBAFinished global_ba_finished = 18;
   }
 }
 
@@ -123,7 +128,9 @@ message StereoRig {
 }
 
 // Both images with the rig; the capture time is the left one's, and the right
-// message carries the same value. With stereo_matched, depths and right_indices
+// message carries the same value. The K and distortion of the two image messages
+// repeat the rig's for readers that want them there; a decoder takes both from
+// the rig. With stereo_matched, depths and right_indices
 // hold one entry per left feature (-1 = none); otherwise both are empty.
 message BinocularMeasurement {
   MonocularMeasurement left = 1;
@@ -244,4 +251,161 @@ message MapTransaction {
   optional uint32 active_map = 23;
   repeated uint32 removed_maps = 24;
   optional uint32 absorbed_map = 25;
+}
+
+// ---------------------------------------------------------------------------
+// The other events
+// ---------------------------------------------------------------------------
+
+enum TrackingStage {
+  TRACKING_STAGE_UNSPECIFIED = 0;
+  TRACKING_STAGE_MOTION_MODEL = 1;
+  TRACKING_STAGE_ZERO_MOTION = 2;
+  TRACKING_STAGE_REFERENCE_FRAME = 3;
+  TRACKING_STAGE_RELOCALIZATION = 4;
+}
+
+message FrameTracked {
+  double timestamp = 1;
+  RigidTransform pose = 2;
+  Measurement measurement = 3;
+  repeated uint32 observed_features = 4;
+  repeated uint32 observed_points = 5;
+  repeated uint32 visible_points = 6;
+  optional uint32 reference_frame_id = 7;
+  repeated uint32 local_frames = 8;
+  TrackingStage stage = 9;
+  uint32 num_matches = 10;
+  uint32 num_inliers = 11;
+  bool urgent = 12;
+  uint32 map_epoch = 13;
+}
+
+message InitializationMeasurement {
+  Measurement measurement = 1;
+}
+
+message RelocalizedInMap {
+  uint32 target_map = 1;
+  uint32 frame = 2;
+  double timestamp = 3;
+  uint32 num_inliers = 4;
+}
+
+// x_query = scale * rotation * x_match + translation.
+message Sim3 {
+  double scale = 1;
+  Matrix33 rotation = 2;
+  Vector3 translation = 3;
+}
+
+message PointPair {
+  uint32 first = 1;
+  uint32 second = 2;
+}
+
+message LoopDetected {
+  uint32 query_map_id = 1;
+  uint32 match_map_id = 2;
+  uint32 query_frame = 3;
+  uint32 match_frame = 4;
+  Sim3 s_query_match = 5;
+  repeated PointPair matched_points = 6;
+}
+
+enum LoopKind {
+  LOOP_KIND_UNSPECIFIED = 0;
+  LOOP_KIND_LOOP = 1;
+  LOOP_KIND_MERGE = 2;
+}
+
+enum LoopCandidateSite {
+  LOOP_CANDIDATE_SITE_UNSPECIFIED = 0;
+  LOOP_CANDIDATE_SITE_CANDIDATE = 1;
+  LOOP_CANDIDATE_SITE_COVISIBLE_CONFIRMATION = 2;
+  LOOP_CANDIDATE_SITE_REFINEMENT = 3;
+}
+
+// The first gate that rejected a record; LOOP_GATE_NONE if it passed every gate
+// it met.
+enum LoopGate {
+  LOOP_GATE_UNSPECIFIED = 0;
+  LOOP_GATE_NONE = 1;
+  LOOP_GATE_NEAR_QUERY = 2;
+  LOOP_GATE_BOW_MATCHES = 3;
+  LOOP_GATE_RANSAC = 4;
+  LOOP_GATE_COARSE_PROJECTION = 5;
+  LOOP_GATE_OPTIMIZED = 6;
+  LOOP_GATE_PROJECTION = 7;
+  LOOP_GATE_DRIFT = 8;
+  LOOP_GATE_NORMALS = 9;
+}
+
+message LoopCandidateRecord {
+  uint32 match_map_id = 1;
+  uint32 match_frame = 2;
+  double match_timestamp = 3;
+  uint32 confirming_frame = 4;
+  LoopKind kind = 5;
+  LoopCandidateSite site = 6;
+  LoopGate rejected_by = 7;
+  uint32 bow_matches = 8;
+  uint32 ransac_inliers = 9;
+  uint32 coarse_projection = 10;
+  uint32 optimized_inliers = 11;
+  uint32 projection_matches = 12;
+  uint32 normal_pairs = 13;
+  double normal_disagreement = 14;
+  bool has_drift = 15;
+  double rotation_rad = 16;
+  double translation = 17;
+  double log_scale = 18;
+  double map_distance = 19;
+  double claimed_distance = 20;
+  double path_length = 21;
+  double median_spacing = 22;
+  uint32 path_frames = 23;
+  double sim3_scale = 24;
+}
+
+message LoopCandidates {
+  uint32 query_map_id = 1;
+  uint32 query_frame = 2;
+  double query_timestamp = 3;
+  repeated LoopCandidateRecord records = 4;
+}
+
+enum LoopRejectionReason {
+  LOOP_REJECTION_REASON_UNSPECIFIED = 0;
+  LOOP_REJECTION_REASON_OUTLIER_SHARE = 1;
+  LOOP_REJECTION_REASON_TOO_FEW_OBSERVATIONS = 2;
+  LOOP_REJECTION_REASON_EVALUATION_FAILED = 3;
+  LOOP_REJECTION_REASON_DRY_RUN = 4;
+}
+
+message LoopRejected {
+  uint32 query_map_id = 1;
+  uint32 match_map_id = 2;
+  uint32 query_frame = 3;
+  uint32 match_frame = 4;
+  double query_timestamp = 5;
+  double match_timestamp = 6;
+  LoopKind kind = 7;
+  LoopRejectionReason reason = 8;
+  double outlier_share = 9;
+  double outlier_share_before = 10;
+  double max_outlier_share = 11;
+  uint32 num_observations = 12;
+  bool evaluated = 13;
+}
+
+message PointPosition {
+  uint32 point = 1;
+  Vector3 position = 2;
+}
+
+message GlobalBAFinished {
+  uint32 map_epoch = 1;
+  repeated FramePose frame_poses = 2;
+  repeated PointPosition point_positions = 3;
 }

@@ -78,7 +78,8 @@ public:
     [[nodiscard]] uint64_t stream_position() const {
         return stream_position_.load(std::memory_order_acquire);
     }
-    // Events popped whose type has no codec yet.
+    // Events popped that could not be encoded: a type without a codec, or data
+    // without a wire form (EncodeError). Stays 0 for the library's own events.
     [[nodiscard]] uint64_t unencodable_events() const {
         return unencodable_events_.load(std::memory_order_acquire);
     }
