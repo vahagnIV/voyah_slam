@@ -282,7 +282,7 @@ Plans:
   3. A client that connects mid-run first receives a full-map snapshot of the Atlas (all live maps, active map), then the live events; its rebuilt Atlas ends equal to the Tracker's replica (a test compares them). A client that falls too far behind is brought back in sync by a new snapshot, not disconnected; slow clients never stall SLAM.
   4. What is sent is configurable per client (default everything, including measurements, descriptors and BoW); several clients at once; `check_all` green.
 
-**Plans:** 1/10 plans executed
+**Plans:** 2/10 plans executed
 **Notes**: One-way only (SLAM to listeners); remote components publishing back into SLAM, a remote viewer app and other languages' clients are later work (the .proto allows them). User decisions 2026-12-13.
 
 Plans:
@@ -290,7 +290,7 @@ Plans:
 - [x] 03.2-01-PLAN.md — tracer: TrackingLost from the observer inbox to a C++ client behind with_grpc; Attach, loopback default, client cap, lifecycle; gRPC-free default/Android graphs; DESIGN record; GRPC-01..05 minted (precondition: the D-18 distance fix is merged)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 03.2-02-PLAN.md — codec for every event type and both measurement variants (explicit NewFrame timestamp, D-18 distances); malformed wire data rejected
+- [x] 03.2-02-PLAN.md — codec for every event type and both measurement variants (explicit NewFrame timestamp, D-18 distances); malformed wire data rejected
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 03.2-03-PLAN.md — snapshot on connect from the observer's Atlas copy; AtlasMirror; exact equality; no gap, no duplicate at the join
