@@ -26,12 +26,15 @@ lower layer cannot include an upper one (DESIGN §7 "Library layout").
 
 Build and test (`cmake` from the CLion bundle or any CMake >= 3.23):
 - Debug: `cmake --build cmake-build-debug/build/Debug -j8`
-- Fast loop (957 unit tests, about 10 s plus the build): `cmake --build cmake-build-debug/build/Debug --target check`
-- Every test (end of a task, before a merge; about 140 s, the merge integration tests take most of it): `cmake --build cmake-build-debug/build/Debug --target check_all`
-  (1002 tests, labels `unit` + `integration` + `vocabulary`). Both run in the Debug tree with `VOYAHSLAM_OPTIMIZE_TESTS=ON`
+- Fast loop (957 unit tests in a default tree, 1094 in a with_grpc tree; about 10 s plus the build): `cmake --build cmake-build-debug/build/Debug --target check`
+- Every test (end of a task, before a merge; about 150 s, the merge integration tests take most of it): `cmake --build cmake-build-debug/build/Debug --target check_all`
+  (1002 tests in a default tree, 1144 in a with_grpc tree; labels `unit` + `integration` + `vocabulary`). Both run in the Debug tree with `VOYAHSLAM_OPTIMIZE_TESTS=ON`
   (default: `-O2 -g`, asserts on); turn it off to step through code in a debugger.
 - Release: `cmake --build build/build/Release -j8` (apps in `examples/full_slam/`).
 - Tests, apps and tools are built only with `VOYAHSLAM_BUILD_TESTS` / `VOYAHSLAM_BUILD_EXAMPLES`
   (OFF by default; the package build needs neither). The dev trees get them from
   `conan install … -pr profiles/linux-gcc13 -o with_tests=True -o with_examples=True` (README
   "Build"). If `check` / `check_all` are missing, re-run that install and `cmake --preset`.
+  The optional gRPC observer (`libs/grpc`, Phase 3.2) is built only with `-o with_grpc=True` and
+  `-pr:h profiles/linux-gcc13-grpc -pr:b profiles/linux-gcc13` (README "Build and test"); a tree
+  without it has no `voyah_grpc_tests` and `voyah_grpc_integration_tests`.

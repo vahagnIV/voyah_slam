@@ -6264,6 +6264,13 @@ branch → review → merge to `master`. Update this document at the end.
   client-only library, the callback API, other languages, a viewer app, send-once measurements, the image sequence
   fallback, sanitizer runs of the fan-out tests. Manual release-gate steps: the real two-machine remote watch with
   the SLAM frame rate unaffected ("Example Applications", "Remote watch").
+- Test suite (Phase 3.2, 0.12.1): two configurations. A with_grpc tree (the Debug dev tree, `-o with_grpc=True`): 1144
+  tests (1094 `unit`, 49 `integration`, 1 `vocabulary`, skipped without ORBvoc); `check_all` 152 s. A default tree
+  (no `with_grpc`; the package build and the Release tree): 1002 tests (957 `unit`, 44 `integration`, 1 `vocabulary`),
+  unchanged from 0.12.0. The difference is the two binaries that exist only in with_grpc trees: `voyah_grpc_tests`
+  (137 cases, label `unit`) and `voyah_grpc_integration_tests` (5 cases, `GrpcObserverTest.*`, label `integration`);
+  1094 - 137 = 957, 49 - 5 = 44, 1144 - 142 = 1002. Every other test binary is the same in both trees. The default-tree
+  numbers are derived by this subtraction, not measured in a second tree.
 - Reference distance refresh (D-18), package version 0.12.0 (branch `fix/reference-distance`, before Phase 3.2; merge
   waits for the user's "merge and push"): the Mapper refreshes `PointReference::distance` with the normal and
   sends it in `MapTransaction` (`new_distances`, `updated_distances`); replicas take the sent value. Minor version:
