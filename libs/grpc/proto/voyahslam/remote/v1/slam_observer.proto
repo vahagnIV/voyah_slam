@@ -43,10 +43,11 @@ message Event {
   bool priority = 3;
   // The numbers below never mirror events::EventType values (those moved
   // twice). Numbers for the other types, fixed here for the later plans:
-  // map_transaction = 10, frame_tracked = 11, initialization_measurement = 13,
+  // frame_tracked = 11, initialization_measurement = 13,
   // relocalized_in_map = 14, loop_detected = 15, loop_candidates = 16,
   // loop_rejected = 17, global_ba_finished = 18.
   oneof body {
+    MapTransaction map_transaction = 10;
     TrackingLost tracking_lost = 12;
   }
 }
@@ -55,4 +56,192 @@ message TrackingLost {
   double timestamp = 1;
   // "final" is a C++ keyword with special meaning, so the field is is_final.
   bool is_final = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Shared value types. Doubles are always `double` (fixed64 on the wire): never
+// converted through float or text, so a client rebuilds the exact bits.
+// ---------------------------------------------------------------------------
+
+// Row-major, exactly 9 values.
+message Matrix33 {
+  repeated double values = 1;
+}
+
+message Vector3 {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+}
+
+// The rotation matrix as the library stores it (no quaternion conversion), so
+// a pose is bit-exact.
+message RigidTransform {
+  Matrix33 rotation = 1;
+  Vector3 translation = 2;
+}
+
+enum DistortionType {
+  DISTORTION_TYPE_UNSPECIFIED = 0;
+  DISTORTION_TYPE_PINHOLE = 1;         // no model (null in the library): no coefficients
+  DISTORTION_TYPE_DUMMY = 2;           // identity: no coefficients
+  DISTORTION_TYPE_BROWN_CONRADY = 3;   // k1, k2, p1, p2, k3
+  DISTORTION_TYPE_KANNALA_BRANDT = 4;  // k1, k2, k3, k4
+}
+
+message DistortionModel {
+  DistortionType type = 1;
+  repeated double coefficients = 2;
+}
+
+// The keypoints of one image: `count` features. Points are the distorted
+// pixels, interleaved x0, y0, x1, y1, ...; descriptors are 32 bytes per
+// feature, feature after feature; levels one byte per feature.
+message ImageFeatures {
+  uint32 count = 1;
+  repeated double distorted_points = 2;
+  repeated double strengths = 3;
+  repeated double angles = 4;
+  bytes descriptors = 5;
+  bytes levels = 6;
+}
+
+message MonocularMeasurement {
+  ImageFeatures features = 1;
+  Matrix33 k = 2;
+  DistortionModel distortion = 3;
+  double timestamp = 4;
+}
+
+message StereoRig {
+  Matrix33 k_left = 1;
+  Matrix33 k_right = 2;
+  RigidTransform t_rl = 3;
+  double baseline = 4;
+  DistortionModel distortion_left = 5;
+  DistortionModel distortion_right = 6;
+}
+
+// Both images with the rig; the capture time is the left one's, and the right
+// message carries the same value. With stereo_matched, depths and right_indices
+// hold one entry per left feature (-1 = none); otherwise both are empty.
+message BinocularMeasurement {
+  MonocularMeasurement left = 1;
+  MonocularMeasurement right = 2;
+  StereoRig rig = 3;
+  bool stereo_matched = 4;
+  repeated double depths = 5;
+  repeated sint32 right_indices = 6;
+}
+
+// What a measurement without its features looks like (reserved for streams
+// that leave the images out); a decoder that does not support it rejects it.
+message MeasurementStub {
+  double timestamp = 1;
+  bool binocular = 2;
+}
+
+message Measurement {
+  oneof variant {
+    MonocularMeasurement monocular = 1;
+    BinocularMeasurement binocular = 2;
+    MeasurementStub stub = 3;
+  }
+}
+
+// BoW data of a Frame's descriptors: words[i] has weight weights[i].
+message BowVector {
+  repeated uint32 words = 1;
+  repeated double weights = 2;
+}
+
+message FeatureVector {
+  repeated uint32 nodes = 1;
+  repeated uint32 offsets = 2;
+  repeated uint32 features = 3;
+}
+
+// Three values per point, point after point (x0, y0, z0, x1, ...).
+message PointColumns {
+  repeated double values = 1;
+}
+
+// ---------------------------------------------------------------------------
+// MapTransaction
+// ---------------------------------------------------------------------------
+
+message NewFrame {
+  uint32 id = 1;
+  RigidTransform t_cw = 2;
+  Measurement measurement = 3;
+  // The Frame's timestamp (the left camera's for a binocular measurement),
+  // explicit so it survives a measurement stripped to a stub. A decoder
+  // rejects a value that differs from the measurement's own, bit for bit.
+  double timestamp = 4;
+  repeated uint32 observed_features = 5;
+  repeated uint32 observed_points = 6;
+  BowVector bow = 7;
+  FeatureVector features = 8;
+  optional uint32 parent = 9;
+}
+
+message TransactionObservation {
+  uint32 frame = 1;
+  uint32 feature = 2;
+  uint32 point = 3;
+  double depth = 4;
+  sint32 right_index = 5;
+}
+
+message RemovedObservation {
+  uint32 frame = 1;
+  uint32 point = 2;
+}
+
+message ReplacedPoint {
+  uint32 loser = 1;
+  uint32 winner = 2;
+}
+
+message FramePair {
+  uint32 first = 1;
+  uint32 second = 2;
+}
+
+message FramePose {
+  uint32 frame = 1;
+  RigidTransform t_cw = 2;
+}
+
+// Every part may be empty; every repeated field keeps the producer's order.
+// The numbers follow the C++ struct's field order.
+message MapTransaction {
+  bool new_map = 1;
+  optional uint32 start_frame = 2;
+  repeated NewFrame added_frames = 3;
+  uint32 new_points_start_id = 4;
+  // New points: the columns hold the same number of points (positions and
+  // normals 3 values each, distances 1, descriptors 32 bytes each).
+  PointColumns new_positions = 5;
+  PointColumns new_normals = 6;
+  repeated double new_distances = 7;
+  bytes new_descriptors = 8;
+  repeated TransactionObservation added_observations = 9;
+  // Updated points: updated_ids[i] takes entry i of every column.
+  repeated uint32 updated_ids = 10;
+  PointColumns updated_positions = 11;
+  PointColumns updated_normals = 12;
+  repeated double updated_distances = 13;
+  bytes updated_descriptors = 14;
+  repeated RemovedObservation removed_observations = 15;
+  repeated ReplacedPoint replaced_points = 16;
+  repeated uint32 removed_points = 17;
+  repeated FramePose updated_poses = 18;
+  repeated uint32 removed_frames = 19;
+  repeated FramePair parent_changes = 20;
+  repeated FramePair added_loop_edges = 21;
+  uint32 map_epoch = 22;
+  optional uint32 active_map = 23;
+  repeated uint32 removed_maps = 24;
+  optional uint32 absorbed_map = 25;
 }

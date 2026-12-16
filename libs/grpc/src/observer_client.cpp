@@ -12,6 +12,7 @@
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 
 #include "event_codec.h"
+#include "measurement_codec.h"
 #include "observer_server_impl.h"
 
 namespace voyahslam::remote {
@@ -67,6 +68,8 @@ void ObserverClient::Impl::ReadLoop() {
     std::unique_ptr<grpc::ClientReader<v1::ServerMessage>> stream =
         stub->Subscribe(context.get(), request);
 
+    // One cache per stream: the measurements of the stream share their models.
+    detail::DistortionModelCache models;
     bool failed = false;
     StreamStatus failure;
     v1::ServerMessage message;
@@ -85,7 +88,7 @@ void ObserverClient::Impl::ReadLoop() {
                 }
                 case v1::ServerMessage::kEvent: {
                     // Decode even without a handler: bad wire data ends the stream.
-                    events::EventPtr event = detail::DecodeEvent(message.event());
+                    events::EventPtr event = detail::DecodeEvent(message.event(), models);
                     if (handlers.on_event) handlers.on_event(std::move(event));
                     break;
                 }

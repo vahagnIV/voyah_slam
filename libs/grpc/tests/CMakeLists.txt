@@ -3,6 +3,7 @@
 voyah_add_test_binary(voyah_grpc_tests
     LABEL unit
     SOURCES
+        codec_test.cpp
         observer_server_test.cpp
     LIBS
         voyah_grpc
@@ -11,6 +12,7 @@ voyah_add_test_binary(voyah_grpc_tests
 
 target_include_directories(voyah_grpc_tests
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
     PRIVATE ${VOYAHSLAM_GRPC_GEN_DIR}
 )
 target_link_libraries(voyah_grpc_tests

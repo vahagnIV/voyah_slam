@@ -29,6 +29,9 @@
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 #include <voyahslam/slam/slam.h>
 
+#include "support/event_equality.h"
+#include "support/test_events.h"
+
 using namespace voyahslam;
 namespace v1 = voyahslam::remote::v1;
 
@@ -255,6 +258,26 @@ TEST(ObserverServerTest, TrackingLostReachesClient) {
     for (size_t i = 0; i < wire.size(); ++i) {
         EXPECT_EQ(wire[i].stream_position(), i + 1);
     }
+}
+
+// A whole MapTransaction (a monocular keyframe with points and observations)
+// crosses a real gRPC stream and is rebuilt equal.
+TEST(ObserverServerTest, MapTransactionReachesClient) {
+    remote::ObserverServer server;
+    server.Start();
+    CollectingClient client(server);
+    ASSERT_TRUE(client.WaitForHello());
+
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    auto published = remote_test::MakeTestMapTransaction();
+    const std::shared_ptr<const events::Event> expected = published;
+    source.Notify(std::move(published));
+
+    ASSERT_TRUE(client.WaitForEvents(1));
+    const std::vector<events::EventPtr> received = client.Events();
+    ASSERT_EQ(received.size(), 1u);
+    remote_test::ExpectEventEqual(*received[0], *expected);
 }
 
 TEST(ObserverServerTest, TwoClientsEachGetEveryEvent) {

@@ -23,15 +23,29 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// An event the codec cannot put on the wire (a distortion model class it has
+// no wire type for, a missing measurement). The observer skips the event and
+// counts it, like a type without a codec.
+class EncodeError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class DistortionModelCache;
+
 // True for the event types the codec can encode. The observer skips (and
 // counts) the others.
 [[nodiscard]] bool CanEncode(events::EventType type);
 
 // Fills `out` from `event`, which must be of an encodable type (CanEncode).
+// Throws EncodeError for an event whose data has no wire form.
 void EncodeEvent(const events::Event& event, uint64_t stream_position, v1::Event& out);
 
-// Rebuilds the event. Throws DecodeError for a message without a known body.
-[[nodiscard]] events::EventPtr DecodeEvent(const v1::Event& in);
+// Rebuilds the event; `cache` shares the distortion models of the stream's
+// measurements. Throws DecodeError for malformed data (a size that does not fit
+// its counts, an unknown or unspecified enum value, a message without a known
+// body); it never asserts on wire data.
+[[nodiscard]] events::EventPtr DecodeEvent(const v1::Event& in, DistortionModelCache& cache);
 
 }  // namespace voyahslam::remote::detail
 

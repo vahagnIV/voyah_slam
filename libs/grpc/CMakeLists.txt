@@ -7,11 +7,16 @@ add_library(voyah_grpc
     proto/voyahslam/remote/v1/slam_observer.proto
     src/event_codec.cpp
     src/event_hub.cpp
+    src/measurement_codec.cpp
     src/observer_client.cpp
     src/observer_server.cpp
 )
 
 voyah_optimize_target(voyah_grpc)
+
+# An EventType (or a wire enum mirrored by a switch) that the codec does not
+# handle is a build error, not a silent gap.
+target_compile_options(voyah_grpc PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-Werror=switch>)
 
 set(VOYAHSLAM_GRPC_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen)
 file(MAKE_DIRECTORY ${VOYAHSLAM_GRPC_GEN_DIR})
