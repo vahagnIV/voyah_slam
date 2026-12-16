@@ -86,6 +86,9 @@ class VoyahSlamConan(ConanFile):
             # PRIVATE: voyah_grpc only, never in our public headers. The image
             # codecs serve the camera stream (D-16).
             self.requires("grpc/1.84.0", transitive_headers=False)
+            # Also a direct requirement (equal to grpc's pin): the voyah_grpc
+            # component below names protobuf::libprotobuf.
+            self.requires("protobuf/6.33.5", transitive_headers=False)
             self.requires("libpng/1.6.59", transitive_headers=False)
             self.requires("libjpeg-turbo/3.1.4.1", transitive_headers=False)
 
@@ -168,3 +171,12 @@ class VoyahSlamConan(ConanFile):
             "stb::stb",
         ])
         component("voyah_slam", ["voyah_common", "voyah_events", "voyah_algs"])
+        if self.options.with_grpc:
+            # Opt-in: link voyahslam::voyah_grpc. The dependencies are PRIVATE
+            # (no public header of voyah_grpc includes them); a static consumer
+            # still gets their libraries on its link line.
+            component("voyah_grpc", [
+                "voyah_slam",
+                "grpc::grpc++", "protobuf::libprotobuf",
+                "libpng::libpng", "libjpeg-turbo::turbojpeg",
+            ])

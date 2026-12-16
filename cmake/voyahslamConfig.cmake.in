@@ -1,6 +1,7 @@
 # voyahslam CMake package config: targets voyahslam::voyah_common,
 # voyahslam::voyah_events, voyahslam::voyah_algs, voyahslam::voyah_slam and the
-# umbrella voyahslam::voyahslam.
+# umbrella voyahslam::voyahslam. A package built with the option with_grpc also
+# has voyahslam::voyah_grpc (not part of the umbrella).
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
@@ -14,6 +15,16 @@ find_dependency(concurrentqueue)
 # (exported as $<LINK_ONLY:g2o::...>; no include paths or flags reach consumers).
 if(@VOYAHSLAM_STATIC@)
     find_dependency(g2o)
+endif()
+
+# PRIVATE gRPC stack of voyah_grpc (only a package built with with_grpc): a
+# static voyah_grpc needs these libraries at link time only. A shared one has
+# them linked in.
+if(@VOYAHSLAM_WITH_GRPC@ AND @VOYAHSLAM_STATIC@)
+    find_dependency(gRPC CONFIG)
+    find_dependency(Protobuf CONFIG)
+    find_dependency(PNG)
+    find_dependency(libjpeg-turbo CONFIG)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/voyahslamTargets.cmake")
