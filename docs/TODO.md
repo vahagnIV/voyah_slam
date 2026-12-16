@@ -1386,6 +1386,17 @@ Quality" (smoke table there).
       other address.
 - [ ] **Clients in other languages** (Python etc.): the `.proto`
       (`libs/grpc/proto`) allows them; none is built or tested.
+- [ ] **`SessionFanOutTest.RegistrationRacingProcessPending` is load
+      sensitive** (found 2026-12-16 in plan 03.2-05, not caused by it): under
+      eight parallel test processes its last assertion (the clients joined at
+      more than one position) failed once in 240 runs, because a starved
+      registrar thread can join every client after the stream ended. Make the
+      joins wait for the observer to pass each target by a handshake rather
+      than by `yield()` polling.
+- [ ] **Rate-limit the overflow warning** (plan 03.2-05): every overflow of a
+      slow client logs one warning from the observer thread, so a client that
+      never keeps up and gets Gaps logs about once per bound's worth of
+      messages. Fine at the 128 MiB default; a small bound floods the log.
 
 ## Visualization
 
