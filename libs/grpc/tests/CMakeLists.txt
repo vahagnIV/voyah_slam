@@ -4,6 +4,7 @@ voyah_add_test_binary(voyah_grpc_tests
     LABEL unit
     SOURCES
         codec_test.cpp
+        codec_validation_test.cpp
         observer_server_test.cpp
     LIBS
         voyah_grpc

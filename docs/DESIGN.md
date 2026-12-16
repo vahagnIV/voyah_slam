@@ -1075,6 +1075,59 @@ concrete class for `OrbFeatureExtractor`, not a template: gRPC stays behind the
 pimpl and the codecs are `.cpp` code; `Hello` carries the descriptor size for a
 later extractor.
 
+### Wire format (`slam_observer.proto`, schema 1)
+
+One protobuf message per event type, numbered in the `Event` oneof (10 to 18);
+the numbers are fixed in the proto and never mirror `events::EventType`. The
+codec (`event_codec.cpp`) maps every type, and every C++ enum (`TrackingStage`,
+`LoopKind`, `LoopCandidateSite`, `LoopGate`, `LoopRejectionReason`), with
+exhaustive `switch` statements without a `default` label, built with
+`-Werror=switch`, plus a `static_assert` on the last `EventType`: a new type or
+enumerator stops the build until the codec, its tests and the proto are
+extended. Proto enums have an `UNSPECIFIED` zero value; the decoder rejects it
+and any number it does not know.
+
+- **Doubles** are `double` (fixed64): timestamps, poses, positions, depths,
+  distances, Sim3 and the drift residuals arrive bit for bit (-0.0, denormals and
+  NaN payloads included). A pose is the rotation matrix as stored (row-major, 9
+  values), not a quaternion.
+- **Measurements** (D-07) cross whole, both variants: the distorted keypoints
+  (the raw ones, not the undistorted), strengths, angles, 32-byte descriptors,
+  levels, K, the distortion model and the timestamp; binocular adds the right
+  image, the `StereoRig`, depths and right indices. The client rebuilds them
+  through the measurement constructor, as the producer did. A Kannala-Brandt
+  model is rebuilt from its coefficients without the lookup table, so its
+  undistorted and normalized points agree with the original within about 1e-6
+  (tested at 1e-5); everything else stays bit-exact.
+- **By value** (D-09): a Frame's measurement is inlined wherever it appears
+  (`NewFrame`, `FrameTracked`, `InitializationMeasurement`). The client interns
+  distortion models by (type, coefficient bit patterns) per stream, so
+  measurements of one stream share one model pointer as they do in the producer.
+  Sending a measurement once and referencing it later is a TODO item (plan
+  03.2-10). `Measurement` also has a `stub` case, reserved for streams without
+  images; this client rejects it until it is enabled.
+- **Frame timestamp** (D-17): every `NewFrame` carries its timestamp (the left
+  camera's for binocular) next to the measurement; the decoder rejects a value
+  that differs from the decoded measurement's by bit pattern.
+- **Point distances** (D-18): `MapTransaction.new_distances` and
+  `updated_distances` carry the reference distance of each new and updated point.
+- **Order**: every repeated field keeps the producer's order, so a client applies
+  a `MapTransaction` in the order the Mapper made it.
+- **Validation**: the client never trusts a wire size. Counts and lengths
+  (descriptor and level bytes against the feature count, column values against
+  the point count, depths and right indices against the left features, 9 values
+  per matrix, coefficient counts per model type, BoW and feature-vector
+  structure, 16-bit right indices) are checked in 64-bit arithmetic before
+  anything is allocated and before a core setter that asserts is called. A
+  mismatch throws `DecodeError` naming the message and field (for example
+  `MapTransaction.new_descriptors: 95 bytes for 3 points`); the reader cancels
+  the call and reports `on_closed` with INTERNAL. The codec contains no assert.
+  Frame, point and map ids are not checked against the client's state (the
+  replica skips what it does not know); NaN and infinity are data.
+- **Encoding errors**: an event with data that has no wire form (a distortion
+  model class outside the three the library ships) is skipped and counted by the
+  hub (`unencodable_events()`), never thrown into the observer thread.
+
 ## ORB Extractor Workspace (ownership audit #7, 0.7.0)
 
 `features::OrbFeatureExtractor` holds no state that a call changes: the
@@ -5356,6 +5409,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-13 | **Loopback by default, no TLS or authentication in this phase (D-12).** (Default proposed in CONTEXT, confirmed by the research of 2026-12-13.) `ObserverServerOptions::address` defaults to `127.0.0.1:0` (the port chosen by the OS); an address that is not loopback logs one warning that the stream has no TLS or authentication and can be read by anyone who reaches it; `GRPC_ARG_ALLOW_REUSEPORT` is 0 so a second server on a taken port fails; `max_clients` 8 (`RESOURCE_EXHAUSTED`), keepalive 30 s / 10 s. TLS and authentication are deferred by the user. |
 | 2026-12-13 | **The observer is concrete for `OrbFeatureExtractor`, gRPC and protobuf stay behind a pimpl, the namespace is `voyahslam::remote` (D-10, D-11).** (Planning decision under Claude's discretion; the user may override.) No gRPC, protobuf, libpng or turbojpeg header in a public header of `voyah_grpc`; `ObserverServer` is not a template (every codec is `.cpp` code; `Hello` carries the descriptor size for a later extractor). The namespace is not `voyahslam::grpc`: inside `namespace voyahslam` the name `grpc::Server` would resolve to it. The proto package is `voyahslam.remote.v1`, and its field numbers never mirror `events::EventType`. |
 | 2026-12-13 | **Synchronous gRPC server, one handler thread per stream; the observer thread owns the hub.** (Claude's discretion under D-02; revisit with the callback API only if clients number in the hundreds.) The observer `WorkerThread` pops the inbox, encodes each event once and pushes the same immutable message into every live session's `ConcurrentQueue`; a handler thread waits on its session's `WakeSignal` and writes. Only `ConcurrentQueue`, `WakeSignal` and atomics cross the threads (no lock). The sync API has no cancel callback, so a 100 ms ticker wakes idle sessions to notice a client that left. |
+| 2026-12-13 | **Remote wire: own field numbers, measurements by value, explicit NewFrame timestamp (D-07, D-09, D-17, D-18).** (D-07 and D-09 user decisions; numbering, the stub case and the validation rules are Claude's discretion.) Every event type has its own message with numbers fixed in the proto and independent of `EventType`, guarded by exhaustive switches and a `static_assert`; doubles cross as fixed64, bit for bit; measurements are sent whole and by value, the client interns distortion models per stream; `NewFrame.timestamp` is explicit and checked against the measurement; `MapTransaction` carries the D-18 distance columns; the decoder validates every wire size and throws `DecodeError` instead of asserting. Rejected: mirroring `EventType` numbers (they moved twice), sending each measurement once with references (deferred to the TODO). See "Wire format" in "gRPC Event Observer (voyah_grpc, Phase 3.2)". |
 
 ## 9. Open Questions
 

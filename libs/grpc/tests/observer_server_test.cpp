@@ -29,6 +29,7 @@
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 #include <voyahslam/slam/slam.h>
 
+#include "event_codec.h"
 #include "support/event_equality.h"
 #include "support/test_events.h"
 
@@ -315,6 +316,62 @@ TEST(ObserverServerTest, EveryEventTypeReachesClient) {
         ASSERT_EQ(received[i]->type, sent[i]->type);
         remote_test::ExpectEventEqual(*received[i], *sent[i]);
     }
+}
+
+namespace {
+
+// A server that is not an ObserverServer: sends Hello, then one Event whose
+// descriptor bytes do not fit its feature count.
+class MalformedService final : public v1::SlamObserver::Service {
+public:
+    grpc::Status Subscribe(grpc::ServerContext*, const v1::SubscribeRequest*,
+                           grpc::ServerWriter<v1::ServerMessage>* writer) override {
+        v1::ServerMessage hello;
+        hello.mutable_hello()->set_schema_version(1);
+        hello.mutable_hello()->set_descriptor_size(32);
+        writer->Write(hello);
+
+        v1::ServerMessage message;
+        remote::detail::EncodeEvent(*remote_test::MakeTestMapTransaction(), 1,
+                                    *message.mutable_event());
+        message.mutable_event()
+            ->mutable_map_transaction()
+            ->mutable_added_frames(0)
+            ->mutable_measurement()
+            ->mutable_monocular()
+            ->mutable_features()
+            ->mutable_descriptors()
+            ->pop_back();
+        writer->Write(message);
+        // Stay until the client leaves, as a live server would.
+        return grpc::Status::OK;
+    }
+};
+
+}  // namespace
+
+TEST(ObserverServerTest, MalformedEventEndsStreamWithInternal) {
+    MalformedService service;
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    std::unique_ptr<grpc::Server> server = builder.BuildAndStart();
+    ASSERT_TRUE(server);
+    ASSERT_GT(port, 0);
+
+    remote::ObserverClientOptions options;
+    options.target = "127.0.0.1:" + std::to_string(port);
+    {
+        CollectingClient client(options);
+        ASSERT_TRUE(client.WaitForClosed());
+        EXPECT_EQ(client.hello_count(), 1);
+        EXPECT_EQ(client.event_count(), 0u);
+        EXPECT_EQ(client.status().code, static_cast<int>(grpc::StatusCode::INTERNAL));
+        EXPECT_NE(client.status().message.find("descriptors"), std::string::npos)
+            << client.status().message;
+    }
+    server->Shutdown();
 }
 
 TEST(ObserverServerTest, TwoClientsEachGetEveryEvent) {
