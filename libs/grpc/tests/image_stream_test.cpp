@@ -13,12 +13,15 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
+#include <spdlog/sinks/ringbuffer_sink.h>
 #include <voyahslam/images/image.h>
+#include <voyahslam/logging/logger.h>
 #include <voyahslam/remote/image_types.h>
 #include <voyahslam/remote/observer_client.h>
 #include <voyahslam/remote/observer_server.h>
@@ -221,7 +224,9 @@ const images::Image<uint8_t, 3>& Rgb(const remote::ReceivedImage& received) {
 // are published while nobody reads, then the handler loop takes what the slots
 // hold, which is the newest image of each camera, the older timestamp first.
 TEST(ImageStreamTest, SlotKeepsOnlyNewestPerCamera) {
-    remote::detail::ImageHub hub;
+    // An intake that holds all 50 images, so that the slots, not the intake
+    // bound, are what replaces them.
+    remote::detail::ImageHub hub(remote::detail::ImageHubOptions{.intake_capacity = 64});
     hub.Start();
     remote::detail::ImageSessionOptions options;
     options.downscale = 1;
@@ -262,11 +267,12 @@ TEST(ImageStreamTest, SlowImageClientGetsNewestOnly) {
         std::atomic<bool>& flag;
         ~ReleaseOnExit() { flag.store(true); }
     };
-    // Declared before the client so its destructor frees a held handler first.
-    ReleaseOnExit guard{release};
     CollectingImageClient client(server.port(), FullResolution(), [&release] {
         while (!release.load()) std::this_thread::sleep_for(milliseconds(1));
     });
+    // Declared after the client, so it is destroyed first and frees a held
+    // handler before the client joins its reader thread.
+    ReleaseOnExit guard{release};
     ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
 
     // Large images, so that gRPC flow control and the kernel buffers fill up and
@@ -508,6 +514,211 @@ TEST(ImageStreamTest, SmallImageUsesEffectiveFactor) {
     EXPECT_EQ(received[1].downscale, 1u);
     ASSERT_EQ(Gray(received[1]).Width(), 1u);
     EXPECT_EQ(Gray(received[1]).At(0, 0, 0), single.At(0, 0, 0));
+}
+
+
+// Captures the warnings of the "ObserverServer" logger while it lives.
+class LogCapture {
+public:
+    LogCapture()
+        : sink_(std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(64)),
+          logger_(Logger::CreateLogger("ObserverServer")) {
+        logger_->sinks().push_back(sink_);
+    }
+    ~LogCapture() { logger_->sinks().pop_back(); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+
+    [[nodiscard]] std::vector<std::string> Warnings() const {
+        std::vector<std::string> lines;
+        for (const auto& message : sink_->last_raw(64)) {
+            if (message.level == spdlog::level::warn) {
+                lines.emplace_back(message.payload.begin(), message.payload.end());
+            }
+        }
+        return lines;
+    }
+
+private:
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink_;
+    std::shared_ptr<spdlog::logger> logger_;
+};
+
+// The intake is bounded: with nobody taking images (the worker is not started),
+// the queue keeps the newest `intake_capacity` and counts what it dropped.
+TEST(ImageStreamTest, IntakeIsBounded) {
+    remote::detail::ImageHub hub(remote::detail::ImageHubOptions{.intake_capacity = 8});
+    remote::detail::ImageSessionOptions options;
+    options.downscale = 1;
+    const auto session = hub.Register(options);
+    const auto image = Ramp(16, 12);
+    for (int i = 0; i < 100; ++i) hub.Publish(1000.0 + i, remote::Camera::Left, image);
+    EXPECT_EQ(hub.intake_depth(), 8u);
+    EXPECT_EQ(hub.intake_pushed(), 100u);
+    EXPECT_EQ(hub.intake_dropped(), 92u);
+    hub.Close(*session);
+}
+
+// PublishImage never waits for a client: 1000 images from two threads while the
+// only image client is stalled in its handler return in well under 2 s, the
+// intake keeps its bound and the rest is dropped and counted.
+TEST(ImageStreamTest, PublishNeverBlocks) {
+    remote::ObserverServer server;
+    server.Start();
+    std::atomic<bool> release{false};
+    struct ReleaseOnExit {
+        std::atomic<bool>& flag;
+        ~ReleaseOnExit() { flag.store(true); }
+    };
+    CollectingImageClient client(server.port(), remote::ImageStreamOptions{}, [&release] {
+        while (!release.load()) std::this_thread::sleep_for(milliseconds(1));
+    });
+    ReleaseOnExit guard{release};  // after the client: destroyed first, frees the handler
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
+
+    const auto image = Ramp(640, 480);
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<std::thread> publishers;
+    for (int t = 0; t < 2; ++t) {
+        publishers.emplace_back([&, t] {
+            const remote::Camera camera = t == 0 ? remote::Camera::Left : remote::Camera::Right;
+            for (int i = 0; i < 500; ++i) server.PublishImage(1000.0 + i, camera, image);
+        });
+    }
+    for (auto& publisher : publishers) publisher.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+
+    const remote::ObserverStats stats = server.stats();
+    EXPECT_EQ(stats.image_intake_pushed, 1000u);
+    EXPECT_GT(stats.image_intake_dropped, 0u);
+}
+
+// A repeated (timestamp, camera) is logged once and still delivered (D-17); the
+// same timestamp on the other camera is no duplicate.
+TEST(ImageStreamTest, DuplicateTimestampWarnsOnceAndDelivers) {
+    LogCapture capture;
+    remote::ObserverServer server;
+    server.Start();
+    CollectingImageClient client(server, FullResolution());
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
+
+    const auto image = Ramp(16, 12);
+    constexpr double kTimestamp = 1520531829.251142058;
+    server.PublishImage(kTimestamp, remote::Camera::Left, image);
+    ASSERT_TRUE(client.WaitForImages(1));
+    server.PublishImage(kTimestamp, remote::Camera::Left, image);
+    ASSERT_TRUE(client.WaitForImages(2));
+    server.PublishImage(kTimestamp, remote::Camera::Right, image);
+    ASSERT_TRUE(client.WaitForImages(3));
+    // A third Left with the same timestamp is the same duplicate: no second warning.
+    server.PublishImage(kTimestamp, remote::Camera::Left, image);
+    ASSERT_TRUE(client.WaitForImages(4));
+
+    const std::vector<std::string> warnings = capture.Warnings();
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_NE(warnings[0].find("1520531829.2511"), std::string::npos) << warnings[0];
+    EXPECT_NE(warnings[0].find("Left"), std::string::npos) << warnings[0];
+    const auto& received = client.Images();
+    ASSERT_EQ(received.size(), 4u);
+    for (const auto& one : received) {
+        EXPECT_EQ(std::bit_cast<uint64_t>(one.timestamp), std::bit_cast<uint64_t>(kTimestamp));
+    }
+}
+
+// An empty image is a caller bug (DESIGN argument-error policy).
+TEST(ImageStreamTest, EmptyImageThrows) {
+    remote::ObserverServer server;
+    const auto message_of = [&](unsigned width, unsigned height, bool rgb) -> std::string {
+        try {
+            if (rgb) {
+                server.PublishImage(1.0, remote::Camera::Left, images::Image<uint8_t, 3>(width, height));
+            } else {
+                server.PublishImage(1.0, remote::Camera::Left, images::Image<uint8_t, 1>(width, height));
+            }
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return "";
+    };
+    for (const bool rgb : {false, true}) {
+        for (const auto [width, height] : {std::pair{0u, 0u}, std::pair{10u, 0u}, std::pair{0u, 10u}}) {
+            const std::string message = message_of(width, height, rgb);
+            EXPECT_EQ(message.rfind("voyahslam::remote::ObserverServer:", 0), 0u)
+                << width << "x" << height << " rgb " << rgb << ": '" << message << "'";
+        }
+    }
+    EXPECT_EQ(message_of(2, 2, false), "");  // a real image does not throw
+}
+
+TEST(ImageStreamTest, ImageClientsBeyondCapAreRefused) {
+    remote::ObserverServerOptions options;
+    options.max_image_clients = 2;
+    remote::ObserverServer server(options);
+    server.Start();
+    CollectingImageClient first(server, FullResolution());
+    CollectingImageClient second(server, FullResolution());
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 2; }));
+
+    CollectingImageClient third(server, FullResolution());
+    ASSERT_TRUE(third.WaitForClosed());
+    EXPECT_EQ(third.status().code, static_cast<int>(grpc::StatusCode::RESOURCE_EXHAUSTED));
+    EXPECT_EQ(server.stats().image_clients, 2u);
+
+    // Event streams are counted apart: the image clients leave room for one.
+    remote::ObserverClient events(server);
+    std::atomic<bool> hello{false};
+    remote::EventHandlers handlers;
+    handlers.on_hello = [&hello](const remote::ServerHello&) { hello.store(true); };
+    events.Subscribe(std::move(handlers));
+    EXPECT_TRUE(WaitUntil([&] { return hello.load(); }));
+    EXPECT_FALSE(first.closed());
+    EXPECT_FALSE(second.closed());
+}
+
+// One client library object, two streams: the server must see two connections
+// (D-23). A single connection would let a stalled image reader hold back the
+// events through HTTP/2 flow control.
+TEST(ImageStreamTest, ImageStreamUsesItsOwnConnection) {
+    remote::ObserverServer server;
+    server.Start();
+    std::atomic<bool> hello{false};
+    remote::ObserverClient client(
+        remote::ObserverClientOptions{.target = "127.0.0.1:" + std::to_string(server.port())});
+    remote::EventHandlers handlers;
+    handlers.on_hello = [&hello](const remote::ServerHello&) { hello.store(true); };
+    client.Subscribe(std::move(handlers));
+    client.SubscribeImages(remote::ImageHandlers{});
+    ASSERT_TRUE(WaitUntil([&] { return hello.load() && server.stats().image_clients == 1; }));
+    ASSERT_TRUE(WaitUntil([&] {
+        const remote::StreamPeers peers = server.peers_for_testing();
+        return peers.event_streams.size() == 1 && peers.image_streams.size() == 1;
+    }));
+
+    const remote::StreamPeers peers = server.peers_for_testing();
+    EXPECT_FALSE(peers.event_streams[0].empty());
+    EXPECT_FALSE(peers.image_streams[0].empty());
+    EXPECT_NE(peers.event_streams[0], peers.image_streams[0]);
+}
+
+TEST(ImageStreamTest, PublishAfterStopIsIgnored) {
+    LogCapture capture;
+    remote::ObserverServer server;
+    server.Start();
+    CollectingImageClient client(server, FullResolution());
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
+
+    server.Stop();
+    ASSERT_TRUE(client.WaitForClosed());  // Stop() ends the image streams too
+    const auto image = Ramp(16, 12);
+    EXPECT_NO_THROW(server.PublishImage(1.0, remote::Camera::Left, image));
+    EXPECT_NO_THROW(server.PublishImage(2.0, remote::Camera::Left, image));
+    EXPECT_NO_THROW(server.PublishImage(3.0, remote::Camera::Right, images::Image<uint8_t, 3>(4, 4)));
+
+    const std::vector<std::string> warnings = capture.Warnings();
+    ASSERT_EQ(warnings.size(), 1u);  // once, not per image
+    EXPECT_NE(warnings[0].find("Stop"), std::string::npos) << warnings[0];
+    EXPECT_EQ(server.stats().image_intake_pushed, 0u);
 }
 
 

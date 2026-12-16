@@ -982,11 +982,12 @@ Specs: `docs/superpowers/specs/2026-10-04-pangolin-viewer-design.md`
 
 ## gRPC Event Observer (voyah_grpc, Phase 3.2)
 
-*Status (plan 03.2-05): every event type crosses the wire (plan 03.2-02), a
+*Status (plan 03.2-06): every event type crosses the wire (plan 03.2-02), a
 client that connects mid-run gets the map as a snapshot, then the live events
-(plan 03.2-03), each client chooses what it receives ("Per-client options"), and
-a client that does not keep up is resynced or told of its gap ("Slow clients").
-The later plans of Phase 3.2 extend this section: camera images.*
+(plan 03.2-03), each client chooses what it receives ("Per-client options"), a
+client that does not keep up is resynced or told of its gap ("Slow clients"), and
+camera images travel on a second stream ("Camera images", raw format; PNG and
+JPEG follow in plan 03.2-07). The later plans of Phase 3.2 extend this section.*
 
 **Purpose.** REMOTE-01's first step: a remote process watches a running SLAM
 (a viewer, a recorder, app monitoring). **One-way (D-01):** SLAM to listeners.
@@ -1359,6 +1360,111 @@ client that stays in sync never silently loses a `MapTransaction`.
   (<bytes> bytes > max_pending_bytes <bound>): resync with a fresh snapshot` or
   `sent Gap of <n> messages`; the id is a small number in order of registration.
   A client that overflows all the time logs all the time.
+
+### Camera images
+
+GRPC-05, REMOTE-01 (D-13, D-14, D-15, D-17, D-22, D-23, D-24). The transport half
+is here (raw pixels); PNG and JPEG encoding, the decode caps and the lookups from
+an event to its image follow in plan 03.2-07.
+
+- **Images enter through the server, not through SLAM (D-13).** SLAM never sees
+  pixels (`Tracker::Track()` takes extracted measurements), so the app calls
+  `ObserverServer::PublishImage(timestamp, camera, image)` next to `Track()` with
+  the same timestamp: a gray `Image<uint8_t, 1>` or an RGB `Image<uint8_t, 3>`
+  (interleaved R, G, B), camera `Left` or `Right`. It returns at once, never waits
+  for a client and never touches SLAM. No core type changes (D-17: measurements,
+  events and the Tracker stay as they are).
+- **A second RPC, not a second message kind on the event stream (D-14).**
+  `SlamObserver.SubscribeImages(ImageSubscribeRequest) returns (stream
+  ImageMessage)`. On one stream a large image would hold up `MapTransaction`s
+  (in-order delivery, shared flow control), and the two need opposite policies:
+  events are ordered and never silently lost for a client in sync, video is lossy.
+  Tracking, Mapping, LoopClosing and GlobalBA events stay together in the one
+  ordered `Subscribe` stream (a `FrameTracked` refers to points and the epoch that
+  `MapTransaction`s create). A client opts in to video by calling the second RPC.
+- **Lossy by design: latest-only (D-15).** Each image client has two slots, one
+  per camera, each holding the newest encoded message. The image worker replaces a
+  slot with `exchange`; the client's handler takes both slots (exchange with null)
+  and writes what it got, the older timestamp first. A client that does not keep
+  up gets the newest image of each camera and the older ones are replaced: no
+  queue, no snapshot, no resync, no memory beyond one image per camera
+  (T-03.2-26). `ObserverStats::image_replaced` counts them. Per-client options: a
+  camera filter (empty means both), `every_nth` (the images whose server-side
+  per-camera `sequence % N == 0`, a phase that does not depend on when the client
+  joined: a client that joins at sequence 10 with N = 3 gets 12, 15, ...), the
+  downscale and the format.
+- **Skipped images are counted by the client, not sent.** `ImageMessage` has no
+  per-client field, so one encoded message is shared by every client with the same
+  options (key: format, effective factor, `every_nth`, PNG level, JPEG quality).
+  The client library derives `ReceivedImage::skipped_before` per camera from the
+  gaps of `sequence`: `(sequence - previous) / every_nth - 1`, 0 for the first
+  image. `sequence` is the server's per-camera count of `PublishImage` calls: it
+  counts and phases the stream, it is not an identity to match events with.
+- **The image worker (D-22).** Images are processed on a dedicated
+  `events::WorkerThread` inside the server (its own `WakeSignal`), never on a SLAM
+  thread and never on the event observer thread, so a slow downscale or, from plan
+  03.2-07, a PNG never delays event fan-out. Threads exchange data only through
+  `moodycamel::ConcurrentQueue`s, wake signals and atomics, as everywhere in
+  `voyah_grpc`. The worker pops the intake, and for each client whose camera
+  filter and `every_nth` select the image it encodes once per distinct key into a
+  shared immutable `ImageMessage` and stores it in the client's camera slot.
+- **What `PublishImage` costs the app's thread (Pitfall 12).** With no image
+  client connected it only increments the camera's sequence counter: no copy, no
+  allocation (`ImageStreamTest.PublishWithoutClientsDoesNotCopy`). With one it
+  copies the pixels on the caller's thread into a compact image and pushes it into
+  the intake queue: the app's buffer may be reused as soon as the call returns
+  (the image may also be a strided view), and a torn image is impossible
+  (T-03.2-30). The downscale and the encoding run on the worker. The intake holds
+  at most `image_intake_capacity` (default 8) images; when it is full the oldest
+  is dropped and counted, so the call never waits
+  (`ImageStreamTest.PublishNeverBlocks`, `.IntakeIsBounded`). An empty image
+  (width or height 0) throws `std::invalid_argument` (a caller bug, §7
+  "Argument-error policy"); after `Stop()` the call logs once and returns.
+- **Downscale (D-24).** A per-client integer factor k, default 2 (a stereo stream
+  at a quarter of the bytes), 1 = full resolution, accepted 1..16 and refused with
+  `INVALID_ARGUMENT` naming `downscale` otherwise (T-03.2-28). The worker
+  box-averages before encoding: the output is floor(W/k) x floor(H/k) (the
+  remainder rows and columns are dropped), each pixel and channel the rounded mean
+  `(sum + k*k/2) / (k*k)` of its k x k block, reading strided views correctly. An
+  image smaller than k in either side is sent with the effective factor
+  `min(k, W, H)`, carried in the message (`ReceivedImage::downscale`) so the
+  client maps coordinates correctly. Keypoint coordinates: pixel centers are
+  integers, output pixel j covers input pixels j*k .. j*k + k - 1, so
+  `ToDownscaled(x, k) = (x - (k-1)/2) / k` and `FromDownscaled(x, k) = x*k +
+  (k-1)/2` (client library, `image_types.h`; the center of block 0 at k = 2 is
+  input x = 0.5, which maps to 0). Arbitrary target sizes are not offered.
+- **Image identity (D-17).** An image is identified by `(timestamp, camera)`; the
+  timestamp crosses the wire bit-exactly (a `double`), and the app passes the same
+  value to `Track()` and `PublishImage()`. There is no image id in the core
+  (`Frame` ids exist only for keyframes). A repeated `(timestamp bit pattern,
+  camera)` is a caller problem the client could not resolve: the worker keeps the
+  last 64 per camera, logs one warning per distinct repeat on the "ObserverServer"
+  logger and still delivers the image
+  (`ImageStreamTest.DuplicateTimestampWarnsOnceAndDelivers`). If real use shows
+  duplicate or jittery timestamps, the fallback is an explicit image sequence
+  number through the measurement and the events (recorded in `docs/TODO.md`).
+- **Its own connection (D-23).** `ObserverClient::SubscribeImages` opens the image
+  stream on a second gRPC channel with `GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL = 1`,
+  so gRPC makes a second TCP connection instead of multiplexing the two streams on
+  one HTTP/2 connection, where a large image waiting for the client could hold back
+  events through the shared flow-control window. Over loopback the server sees the
+  two streams from different peers
+  (`ImageStreamTest.ImageStreamUsesItsOwnConnection`, through the test hook
+  `ObserverServer::peers_for_testing()`); the timing proof that a stalled image
+  stream does not delay the events is the integration test of plan 03.2-08.
+- **Caps and stats.** `max_image_clients` (default 4, counted apart from
+  `max_clients`; one more is refused with `RESOURCE_EXHAUSTED`, 0 refuses all) and
+  one gRPC handler thread per image stream. `ObserverStats` adds `image_clients`,
+  `image_replaced`, `image_intake_pushed` and `image_intake_dropped`. The image
+  stream is part of what the non-loopback warning names (camera images). `Stop()`
+  ends the image streams with the event streams, frees the intake and makes
+  `PublishImage` a logged no-op.
+- **Raw format.** The message carries `width * height * channels` bytes
+  row-major interleaved. The client checks the byte count in 64-bit arithmetic
+  against the data that arrived, and channels 1 or 3, before it allocates
+  (T-03.2-29). `format` in a request is accepted for PNG and JPEG, which the server
+  encodes from plan 03.2-07; until then every stream receives raw messages and the
+  message names the format it carries.
 
 ## ORB Extractor Workspace (ownership audit #7, 0.7.0)
 
@@ -5645,6 +5751,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-13 | **Observer clients join late through a snapshot of the observer's own Atlas copy (D-03, D-04, D-06, D-18; LATE-01 for this observer only).** [USER DECISION 2026-12-13: D-03 snapshot on connect, D-04 the observer's own replica, D-06 exact equality; D-18 sends the reference distance.] The observer keeps a `tracking::AtlasReplica` fed from the first transaction; the observer thread admits a registration between two whole events, copies the replica once per batch, and queues every later event into the session; the handler thread builds the snapshot chunks from the copy (`SnapshotBegin`, synthetic `MapTransaction`s with the join position, `SnapshotEnd`) and then drains the live events. The snapshot keeps dead point slots, sends references first and the graph last, and chunks at about 1 MiB; the client's `AtlasMirror` rebuilds an Atlas equal to the source, distance included. SLAM's own components keep DEC-2026-10-10-8 (connect before `Start()`). Rejected: copying the Mapper's map (a lock or a second writer), building snapshot chunks on the observer thread (stalls every client), compacting point ids in the snapshot (a later merge would diverge). See "Late joining (snapshot on connect)". | The observer sees every transaction, so its replica is the only complete one at any time; one copy per batch bounds the observer-thread cost, and the join at an event boundary gives "no gap, no duplicate" without a lock. |
 | 2026-12-13 | **Per-client stream options: types plus source groups, negative-form omits, a light preset (D-07, D-08, D-08a, D-19).** [USER DECISION 2026-12-13: D-07 the default is everything, D-08 per-client choice of events and payload, D-08a groups, snapshot only with MapTransaction; D-19 LoopRejected in the loop group. The option set itself is under Claude's discretion.] A client selects event types and/or the groups Tracking, Mapping, LoopClosing, GlobalBA (a union; empty means all) and leaves payload out with `omit_measurements`, `omit_descriptors`, `omit_bow`, `omit_observations`, `omit_snapshot`, all negative so the proto3 zero value means everything. `StreamOptions::MapAndPoses()` is the light stream. A left-out measurement is a timestamp-only stub of the same kind, never null; each event is encoded once per distinct payload key and fanned out; only a session that selects MapTransaction gets a snapshot. A stripped stream does not rebuild an equal Atlas. Rejected: a second light event type in the core (two sources of truth), a null measurement (the replica asserts), dropping NewFrame timestamps (D-17 needs them), positive-form flags (the zero value would mean nothing). See "Per-client options". | What a viewer needs (poses and points) is a fraction of a full stream's bytes; deriving each view from the one published event at encode time keeps SLAM's events single-sourced, and the key normalization keeps the encode cost bounded by distinct views, not clients. |
 | 2026-12-13 | **Slow observer clients: byte-bounded queues, snapshot resync, Gap for live-only (D-05, D-08a, GRPC-03).** [USER DECISION 2026-12-13: D-05 a slow client never stalls SLAM or other clients and is resynced, not disconnected, MapTransactions never silently dropped for a client in sync. The bound and the mechanism are under Claude's discretion; the bound is documented as required.] Each session's queue is bounded in bytes (`max_pending_bytes`, default 128 MiB, server-side only, inclusive, one oversize message always fits an empty queue). On overflow the observer purges the queue and bumps the session generation; a client that gets snapshots becomes `NeedsSnapshot` and is resynced with a fresh snapshot only after its handler signals it is ready (one replica copy per drained backlog, not per event); a client without snapshots gets one `Gap{dropped_messages, stream_position}` and stays live. The handler drops items older than the newest SnapshotBegin or Gap it wrote. `ObserverServer::stats()` and one warning per overflow make it visible. Rejected: an event-count bound (event sizes differ by five orders of magnitude), disconnecting a slow client, a resync copy at overflow time (a client that never keeps up would cost a copy per event), blocking the observer on a full queue (stalls every client and SLAM's inbox grows). See "Slow clients". | The observer is the one thread that sees every event, so it must not wait on any client; flow control then stalls only that client's handler thread. Memory is what a stalled client costs, hence bytes. Generations judged by the handler make "nothing of the old stream after the new" hold without a lock and keep `written + counted == selected` exact. |
+| 2026-12-13 | **Camera images: `PublishImage`, a second RPC, latest-only slots, an image worker, an own channel, box downscale (D-13, D-14, D-15, D-17, D-22, D-23, D-24; GRPC-05).** [USER DECISION 2026-12-13: D-13 to D-15 and D-17 images enter through the server, two streams, lossy video; D-22 to D-24 an image worker thread, the client's own channel, integer downscale default 2. The per-client skip count derived on the client from sequence gaps, the intake bound and its drop-oldest policy, the duplicate warning, and the slot mechanics are Claude's discretion.] The app calls `ObserverServer::PublishImage(timestamp, camera, image)` next to `Track()`; it copies the pixels only while an image client is connected and pushes into a bounded intake (`image_intake_capacity`, oldest dropped), a dedicated worker downscales and encodes once per distinct option set into a shared message and stores it in each client's latest-only slot per camera; `SubscribeImages` writes the slots. The client opens the stream on a second channel with its own subchannel pool. The image identity is `(timestamp bit pattern, camera)`; a repeat warns once and is still delivered. Rejected: images on the event stream (they would hold up `MapTransaction`s), a queue per image client (memory, and lag instead of loss), a per-client skip counter on the wire (it would stop one encoded message from serving every client), arbitrary target sizes (an integer factor keeps the coordinate mapping exact), image ids in the core (D-17). See "Camera images". | Video wants the opposite of the event stream: freshness over completeness. One slot per camera bounds the memory a stalled client can pin to one image per camera, and replacing in the slot keeps the worker from ever waiting. The copy on the caller's thread is what makes the app's buffer reusable on return (Pitfall 12), and doing it only for connected clients keeps `PublishImage` free for a server nobody watches. |
 
 ## 9. Open Questions
 

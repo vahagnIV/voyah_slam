@@ -47,11 +47,14 @@ struct ObserverServerOptions {
     // or other clients (D-05). Must be positive.
     uint64_t max_pending_bytes = uint64_t{128} << 20;
     // Image streams (SubscribeImages) served at once; one more is refused with
-    // RESOURCE_EXHAUSTED. Counted apart from the event streams. Every active
-    // stream holds one gRPC handler thread.
+    // RESOURCE_EXHAUSTED (0 refuses every image stream). Counted apart from the
+    // event streams. Every active stream holds one gRPC handler thread. The image
+    // memory per client is bounded by design: one latest image per camera.
     uint32_t max_image_clients = 4;
     // Images PublishImage may have queued for the image worker while image
-    // clients are connected (D-13); the bound is applied from the guards task.
+    // clients are connected (D-13). When the image worker does not keep up the
+    // oldest queued image is dropped (counted in ObserverStats), so the app's
+    // thread never waits. Must be positive.
     uint32_t image_intake_capacity = 8;
 };
 
@@ -66,6 +69,15 @@ struct ObserverStats {
     // Images a client's handler never saw because a newer one of the same camera
     // replaced them first (D-15), summed over the clients.
     uint64_t image_replaced = 0;
+    uint64_t image_intake_pushed = 0;   // images PublishImage queued for the image worker
+    uint64_t image_intake_dropped = 0;  // queued images dropped (oldest first) at the bound
+};
+
+// The peers of the open streams as gRPC reports them ("ipv4:127.0.0.1:50321").
+// A test hook (see ObserverServer::peers_for_testing()).
+struct StreamPeers {
+    std::vector<std::string> event_streams;
+    std::vector<std::string> image_streams;
 };
 
 // Streams the library's events to remote clients over gRPC (voyah_grpc,
@@ -92,8 +104,8 @@ struct ObserverStats {
 class ObserverServer {
 public:
     // Throws std::invalid_argument for an empty address, max_clients 0, a
-    // non-positive keepalive value or max_pending_bytes 0. Nothing listens
-    // until Start().
+    // non-positive keepalive value, max_pending_bytes 0 or image_intake_capacity
+    // 0. Nothing listens until Start().
     explicit ObserverServer(ObserverServerOptions options = {});
     // Calls Stop().
     ~ObserverServer();
@@ -120,7 +132,8 @@ public:
     // an error and not a second server on the same port); UsageError if the
     // server was started already or stopped (Stopped is terminal).
     void Start();
-    // Ends every client's stream and stops listening. Idempotent; terminal.
+    // Ends every client's stream (events and images) and stops listening.
+    // Idempotent; terminal.
     void Stop();
 
     // The port the server listens on (after Start()); 0 before.
@@ -133,7 +146,9 @@ public:
     // pixels on the caller's thread, so the app may reuse its buffer when this
     // returns, and the downscaling and encoding run on the server's image worker.
     // `image` may be a view. The gray overload sends one channel; the RGB overload
-    // expects interleaved R, G, B. Thread-safe.
+    // expects interleaved R, G, B. Thread-safe. Throws std::invalid_argument for
+    // an image with a zero width or height (a caller bug); after Stop() it logs
+    // once and returns.
     //
     // The image's identity is (timestamp, camera): the timestamp crosses the wire
     // bit-exactly, and the client matches it to its events by the same pair
@@ -143,6 +158,10 @@ public:
 
     // The counters, readable from any thread at any time.
     [[nodiscard]] ObserverStats stats() const;
+
+    // A test hook: the peer of every open event stream and image stream, so a
+    // test can tell that the two streams of one client use two connections (D-23).
+    [[nodiscard]] StreamPeers peers_for_testing() const;
 
 private:
     friend class ObserverClient;

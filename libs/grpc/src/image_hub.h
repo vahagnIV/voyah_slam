@@ -76,7 +76,8 @@ public:
 };
 
 struct ImageHubOptions {
-    // Images the intake queue may hold (D-13); applied from the guards task.
+    // Images the intake queue may hold (D-13). When it is full, Publish drops the
+    // oldest queued image, so the app's thread never waits. At least 1.
     uint32_t intake_capacity = 8;
 };
 
@@ -92,15 +93,16 @@ public:
     ImageHub& operator=(const ImageHub&) = delete;
 
     // Starts / stops the image worker. Start() twice is a no-op. Stop() closes
-    // every session, notifies its handler and frees the intake queue; idempotent.
-    // One controlling thread.
+    // every session, notifies its handler and frees the intake queue; idempotent,
+    // and terminal: Publish after it only logs once. One controlling thread.
     void Start();
     void Stop();
 
     // Any thread; never blocks. Counts the image in its camera's sequence; if no
     // image session exists that is all (no copy, no allocation). Otherwise the
     // pixels are copied (the app may reuse its buffer on return) and queued for
-    // the worker.
+    // the worker; a full intake drops its oldest image to make room. After Stop()
+    // it logs once and returns.
     void Publish(double timestamp, Camera camera, const images::Image<uint8_t, 1>& image);
     void Publish(double timestamp, Camera camera, const images::Image<uint8_t, 3>& image);
 
@@ -128,6 +130,15 @@ public:
     [[nodiscard]] uint64_t intake_pushed() const {
         return intake_pushed_.load(std::memory_order_acquire);
     }
+    // Queued images dropped at the intake bound, oldest first.
+    [[nodiscard]] uint64_t intake_dropped() const {
+        return intake_dropped_.load(std::memory_order_acquire);
+    }
+    // Images queued for the worker now (never above ImageHubOptions::
+    // intake_capacity).
+    [[nodiscard]] uint32_t intake_depth() const {
+        return intake_depth_.load(std::memory_order_acquire);
+    }
     // Images that replaced a message the client's handler had not taken yet
     // (D-15: what a slow client never sees).
     [[nodiscard]] uint64_t replaced() const { return replaced_.load(std::memory_order_acquire); }
@@ -149,6 +160,8 @@ private:
     void PublishImpl(double timestamp, Camera camera, const images::Image<uint8_t, C>& image);
     [[nodiscard]] bool ProcessPending();
     void FanOut(const Intake& image);
+    void PushBounded(Intake&& image);
+    void NoteTimestamp(const Intake& image);
     void CloseAll();
 
     ImageHubOptions options_;
@@ -157,6 +170,10 @@ private:
     std::array<std::atomic<uint64_t>, kNumCameras> sequence_{};
     std::atomic<uint32_t> image_sessions_{0};
     std::atomic<uint64_t> intake_pushed_{0};
+    std::atomic<uint64_t> intake_dropped_{0};
+    std::atomic<uint32_t> intake_depth_{0};
+    std::atomic<bool> stopped_{false};
+    std::atomic<bool> stop_warned_{false};
     std::atomic<uint64_t> encodes_{0};
     std::atomic<uint64_t> replaced_{0};
     std::atomic<uint64_t> ticks_{0};
@@ -164,6 +181,20 @@ private:
     moodycamel::ConcurrentQueue<Intake> intake_;
     moodycamel::ConcurrentQueue<std::shared_ptr<ImageSession>> registrations_;
     std::vector<std::shared_ptr<ImageSession>> sessions_;  // worker thread only
+    // The image identity is (timestamp bit pattern, camera) (D-17): the last 64
+    // timestamps per camera, to warn of a repeat, and the last 16 repeats
+    // warned of, so one duplicate logs once. Worker thread only.
+    struct TimestampHistory {
+        static constexpr size_t kRemembered = 64;
+        static constexpr size_t kWarned = 16;
+        std::array<uint64_t, kRemembered> seen{};
+        size_t seen_count = 0;
+        size_t seen_next = 0;
+        std::array<uint64_t, kWarned> warned{};
+        size_t warned_count = 0;
+        size_t warned_next = 0;
+    };
+    std::array<TimestampHistory, kNumCameras> history_;
     uint64_t seen_ticks_ = 0;                              // worker thread only
     std::shared_ptr<spdlog::logger> log_ = Logger::CreateLogger("ObserverServer");
 };

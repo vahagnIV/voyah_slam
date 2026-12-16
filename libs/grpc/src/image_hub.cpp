@@ -1,9 +1,11 @@
 #include "image_hub.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "image_downscale.h"
@@ -89,11 +91,13 @@ void ImageHub::Start() {
 }
 
 void ImageHub::Stop() {
+    stopped_.store(true, std::memory_order_seq_cst);
     worker_.Stop();
     CloseAll();
     // Whatever is still queued is freed here: nothing reads it any more.
     Intake dropped;
     while (intake_.try_dequeue(dropped)) {
+        intake_depth_.fetch_sub(1, std::memory_order_acq_rel);
     }
 }
 
@@ -110,6 +114,12 @@ void ImageHub::Publish(double timestamp, Camera camera,
 template <int C>
 void ImageHub::PublishImpl(double timestamp, Camera camera,
                            const images::Image<uint8_t, C>& image) {
+    if (stopped_.load(std::memory_order_acquire)) {
+        if (!stop_warned_.exchange(true, std::memory_order_acq_rel)) {
+            log_->warn("ObserverServer: PublishImage after Stop(): images are ignored");
+        }
+        return;
+    }
     const uint64_t sequence =
         sequence_[CameraIndex(camera)].fetch_add(1, std::memory_order_acq_rel);
     if (image_sessions_.load(std::memory_order_acquire) == 0) return;
@@ -117,7 +127,33 @@ void ImageHub::PublishImpl(double timestamp, Camera camera,
     // be a view: a compact copy of the pixels, made here (Pitfall 12).
     images::Image<uint8_t, C> copy(image.Width(), image.Height());
     image.CopyTo(copy);
-    intake_.enqueue(Intake{sequence, timestamp, camera, PixelBuffer(std::move(copy))});
+    PushBounded(Intake{sequence, timestamp, camera, PixelBuffer(std::move(copy))});
+}
+
+void ImageHub::PushBounded(Intake&& image) {
+    // A place is reserved first, so the queue never holds more than the capacity;
+    // when none is free the oldest queued image is dropped to make one. Nothing
+    // here waits for the worker or for a client: the loop only retries while
+    // another thread is between its reservation and its enqueue.
+    uint32_t depth = intake_depth_.load(std::memory_order_acquire);
+    while (true) {
+        if (depth < options_.intake_capacity) {
+            if (intake_depth_.compare_exchange_weak(depth, depth + 1, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+                break;
+            }
+            continue;  // `depth` was reloaded by the failed exchange
+        }
+        Intake oldest;
+        if (intake_.try_dequeue(oldest)) {
+            intake_depth_.fetch_sub(1, std::memory_order_acq_rel);
+            intake_dropped_.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+            std::this_thread::yield();
+        }
+        depth = intake_depth_.load(std::memory_order_acquire);
+    }
+    intake_.enqueue(std::move(image));
     intake_pushed_.fetch_add(1, std::memory_order_acq_rel);
     wake_.Notify();
 }
@@ -176,6 +212,8 @@ bool ImageHub::ProcessPending() {
     Intake image;
     for (uint32_t popped = 0; popped < kMaxImagesPerPass && intake_.try_dequeue(image); ++popped) {
         did_work = true;
+        intake_depth_.fetch_sub(1, std::memory_order_acq_rel);
+        NoteTimestamp(image);
         FanOut(image);
     }
     image = Intake{};
@@ -190,6 +228,30 @@ bool ImageHub::ProcessPending() {
         return session->state.load(std::memory_order_acquire) == ImageSession::State::Closed;
     });
     return did_work;
+}
+
+void ImageHub::NoteTimestamp(const Intake& image) {
+    TimestampHistory& history = history_[CameraIndex(image.camera)];
+    const uint64_t key = std::bit_cast<uint64_t>(image.timestamp);
+    const auto known = [key](const auto& keys, size_t count) {
+        return std::find(keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(count), key) !=
+               keys.begin() + static_cast<std::ptrdiff_t>(count);
+    };
+    if (!known(history.seen, history.seen_count)) {
+        history.seen[history.seen_next] = key;
+        history.seen_next = (history.seen_next + 1) % TimestampHistory::kRemembered;
+        history.seen_count = std::min(history.seen_count + 1, TimestampHistory::kRemembered);
+        return;
+    }
+    // A repeat: delivered all the same, warned of once per distinct timestamp.
+    if (known(history.warned, history.warned_count)) return;
+    history.warned[history.warned_next] = key;
+    history.warned_next = (history.warned_next + 1) % TimestampHistory::kWarned;
+    history.warned_count = std::min(history.warned_count + 1, TimestampHistory::kWarned);
+    log_->warn(
+        "ObserverServer: image timestamp {:.9f} on the {} camera was published twice; the image "
+        "identity is (timestamp, camera), so a client cannot tell the two apart (both are sent)",
+        image.timestamp, image.camera == Camera::Left ? "Left" : "Right");
 }
 
 void ImageHub::FanOut(const Intake& image) {

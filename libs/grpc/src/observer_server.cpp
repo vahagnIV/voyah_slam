@@ -40,6 +40,10 @@ void ValidateOptions(const ObserverServerOptions& options) {
         throw std::invalid_argument(
             "voyahslam::remote::ObserverServer: max_pending_bytes must be positive");
     }
+    if (options.image_intake_capacity == 0) {
+        throw std::invalid_argument(
+            "voyahslam::remote::ObserverServer: image_intake_capacity must be positive");
+    }
 }
 
 // True for an address that only this machine can reach: IPv4 loopback
@@ -75,6 +79,19 @@ private:
     bool admitted_ = false;
 };
 
+// Records the peer of a stream for the test hook while the handler runs.
+class PeerRecord {
+public:
+    PeerRecord(PeerBoard& board, std::string peer) : board_(board), index_(board.Claim(std::move(peer))) {}
+    ~PeerRecord() { board_.Release(index_); }
+    PeerRecord(const PeerRecord&) = delete;
+    PeerRecord& operator=(const PeerRecord&) = delete;
+
+private:
+    PeerBoard& board_;
+    size_t index_;
+};
+
 // Marks the session finished on every exit path, so the observer thread prunes it.
 class SessionCloser {
 public:
@@ -88,6 +105,17 @@ public:
 private:
     detail::EventSession& session_;
 };
+
+// An empty image is a caller bug (DESIGN "Argument-error policy"): it throws
+// before anything is counted or copied.
+template <int C>
+void CheckNotEmpty(const images::Image<uint8_t, C>& image) {
+    if (image.Width() == 0 || image.Height() == 0) {
+        throw std::invalid_argument("voyahslam::remote::ObserverServer: PublishImage: the image is empty (" +
+                                    std::to_string(image.Width()) + "x" +
+                                    std::to_string(image.Height()) + ")");
+    }
+}
 
 // Image options from the network: refused before anything is registered
 // (T-03.2-28). Throws std::invalid_argument naming the field. every_nth 0 means
@@ -155,7 +183,9 @@ ObserverServer::Impl::Impl(ObserverServerOptions server_options)
       hub(detail::EventHubOptions{.max_pending_bytes = options.max_pending_bytes},
           inbox.wake_signal()),
       images(detail::ImageHubOptions{.intake_capacity = options.image_intake_capacity}),
-      observer_thread(inbox.wake_signal()) {}
+      observer_thread(inbox.wake_signal()),
+      event_peers(options.max_clients),
+      image_peers(options.max_image_clients) {}
 
 ObserverServer::Impl::~Impl() { Stop(); }
 
@@ -262,6 +292,7 @@ grpc::Status ObserverServer::Impl::SubscribeService::Subscribe(
 
     std::shared_ptr<detail::EventSession> session = impl_.hub.Register(options);
     SessionCloser closer(*session);
+    const PeerRecord peer(impl_.event_peers, context->peer());
 
     v1::ServerMessage hello;
     v1::Hello* body = hello.mutable_hello();
@@ -311,6 +342,7 @@ grpc::Status ObserverServer::Impl::SubscribeService::SubscribeImages(
     }
     std::shared_ptr<detail::ImageSession> session = impl_.images.Register(options);
     ImageSessionCloser closer(impl_.images, *session);
+    const PeerRecord peer(impl_.image_peers, context->peer());
 
     const detail::SessionEnd end = detail::RunImageSession(
         *session, impl_.stopping,
@@ -348,12 +380,18 @@ int ObserverServer::port() const { return impl_->port; }
 
 void ObserverServer::PublishImage(double timestamp, Camera camera,
                                   const images::Image<uint8_t, 1>& image) {
+    CheckNotEmpty(image);
     impl_->images.Publish(timestamp, camera, image);
 }
 
 void ObserverServer::PublishImage(double timestamp, Camera camera,
                                   const images::Image<uint8_t, 3>& image) {
+    CheckNotEmpty(image);
     impl_->images.Publish(timestamp, camera, image);
+}
+
+StreamPeers ObserverServer::peers_for_testing() const {
+    return {impl_->event_peers.Snapshot(), impl_->image_peers.Snapshot()};
 }
 
 ObserverStats ObserverServer::stats() const {
@@ -365,6 +403,8 @@ ObserverStats ObserverServer::stats() const {
     stats.dropped_messages = impl_->hub.dropped_messages();
     stats.image_clients = impl_->images.image_sessions();
     stats.image_replaced = impl_->images.replaced();
+    stats.image_intake_pushed = impl_->images.intake_pushed();
+    stats.image_intake_dropped = impl_->images.intake_dropped();
     return stats;
 }
 
