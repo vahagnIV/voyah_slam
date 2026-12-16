@@ -5,6 +5,7 @@ voyah_add_test_binary(voyah_grpc_tests
     SOURCES
         codec_test.cpp
         codec_validation_test.cpp
+        image_stream_test.cpp
         observer_server_test.cpp
         session_fan_out_test.cpp
         session_overflow_test.cpp

@@ -6,7 +6,9 @@
 #include <memory>
 #include <string>
 #include <voyahslam/events/event_types.h>
+#include <voyahslam/remote/image_types.h>
 #include <voyahslam/remote/stream_options.h>
+#include <voyahslam/remote/stream_status.h>
 
 namespace voyahslam::remote {
 
@@ -22,15 +24,6 @@ struct ServerHello {
     // when MapTransaction is not selected). A client that asked for nothing sees
     // every type.
     StreamOptions effective_options;
-};
-
-// How a stream ended: the gRPC status code (0 = OK, 1 = CANCELLED, 3 =
-// INVALID_ARGUMENT, 8 = RESOURCE_EXHAUSTED, 13 = INTERNAL, 14 = UNAVAILABLE)
-// and its message. A message the client could not decode, or an exception from
-// a handler, ends the stream with code 13.
-struct StreamStatus {
-    int code = 0;
-    std::string message;
 };
 
 // Callbacks of one stream. They run on the client's reader thread, one at a
@@ -75,7 +68,12 @@ struct ObserverClientOptions {
 // stream and hands the events, rebuilt as the library's own types, to the
 // handlers. It never sends anything but the subscription itself.
 //
-// Subscribe(), Stop() and the destructor belong to one controlling thread.
+// Camera images come over a second stream on a channel of their own (D-23):
+// SubscribeImages() opens it, so a stalled or slow image stream never delays the
+// events (and the events never delay the images).
+//
+// Subscribe(), SubscribeImages(), StopImages(), Stop() and the destructor belong
+// to one controlling thread.
 class ObserverClient {
 public:
     // A channel to options.target over TCP (insecure). Throws
@@ -96,9 +94,21 @@ public:
     // D-07); invalid values end the stream with INVALID_ARGUMENT. Throws
     // UsageError if called a second time (also after Stop()).
     void Subscribe(EventHandlers handlers, StreamOptions options = StreamOptions::Everything());
-    // Cancels the stream and joins the reader thread; on_closed has run when it
-    // returns. Idempotent. Throws UsageError when called from a handler (on the
-    // reader thread itself).
+    // Opens the image stream on a second channel (a second connection over TCP)
+    // and starts its reader thread: on_image for every image the server sends,
+    // then on_closed. `options` choose cameras, every Nth image and the downscale
+    // (default: both cameras, every image, downscale 2); invalid values end the
+    // stream with INVALID_ARGUMENT. Independent of Subscribe(): either may be
+    // used alone. Throws UsageError if called a second time (also after
+    // StopImages() or Stop()).
+    void SubscribeImages(ImageHandlers handlers, ImageStreamOptions options = {});
+    // Cancels the image stream and joins its reader thread; on_closed has run
+    // when it returns. Idempotent. Throws UsageError when called from an image
+    // handler.
+    void StopImages();
+    // Cancels both streams and joins both reader threads; on_closed has run for
+    // each when it returns. Idempotent. Throws UsageError when called from a
+    // handler (on a reader thread itself).
     void Stop();
 
 private:

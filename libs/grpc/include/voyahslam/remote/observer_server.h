@@ -7,6 +7,8 @@
 #include <vector>
 #include <voyahslam/events/async_observer.h>
 #include <voyahslam/events/subscription.h>
+#include <voyahslam/images/image.h>
+#include <voyahslam/remote/image_types.h>
 
 namespace voyahslam::features {
 class OrbFeatureExtractor;
@@ -44,6 +46,13 @@ struct ObserverServerOptions {
     // message and continues live. A slow client never slows SLAM, the observer
     // or other clients (D-05). Must be positive.
     uint64_t max_pending_bytes = uint64_t{128} << 20;
+    // Image streams (SubscribeImages) served at once; one more is refused with
+    // RESOURCE_EXHAUSTED. Counted apart from the event streams. Every active
+    // stream holds one gRPC handler thread.
+    uint32_t max_image_clients = 4;
+    // Images PublishImage may have queued for the image worker while image
+    // clients are connected (D-13); the bound is applied from the guards task.
+    uint32_t image_intake_capacity = 8;
 };
 
 // Counters of an ObserverServer (see ObserverServer::stats()).
@@ -53,6 +62,7 @@ struct ObserverStats {
     uint64_t resyncs = 0;           // overflows answered with a fresh snapshot
     uint64_t gaps = 0;              // overflows answered with a Gap message
     uint64_t dropped_messages = 0;  // queued messages discarded by those overflows
+    uint32_t image_clients = 0;     // image streams open now
 };
 
 // Streams the library's events to remote clients over gRPC (voyah_grpc,
@@ -112,6 +122,21 @@ public:
 
     // The port the server listens on (after Start()); 0 before.
     [[nodiscard]] int port() const;
+
+    // Hands a camera image to the image clients (D-13). Call it next to
+    // Tracker::Track() with the same timestamp, once per image and camera. It
+    // returns at once and never touches SLAM: with no image client connected it
+    // only counts the image (no copy, no allocation); with one it copies the
+    // pixels on the caller's thread, so the app may reuse its buffer when this
+    // returns, and the downscaling and encoding run on the server's image worker.
+    // `image` may be a view. The gray overload sends one channel; the RGB overload
+    // expects interleaved R, G, B. Thread-safe.
+    //
+    // The image's identity is (timestamp, camera): the timestamp crosses the wire
+    // bit-exactly, and the client matches it to its events by the same pair
+    // (D-17). A repeated pair is logged once and still delivered.
+    void PublishImage(double timestamp, Camera camera, const images::Image<uint8_t, 1>& image);
+    void PublishImage(double timestamp, Camera camera, const images::Image<uint8_t, 3>& image);
 
     // The counters, readable from any thread at any time.
     [[nodiscard]] ObserverStats stats() const;

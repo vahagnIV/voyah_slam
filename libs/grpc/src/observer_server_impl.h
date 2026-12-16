@@ -17,6 +17,7 @@
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 
 #include "event_hub.h"
+#include "image_hub.h"
 
 namespace voyahslam::remote {
 
@@ -31,12 +32,15 @@ struct ObserverServer::Impl {
     void Start();
     void Stop();
 
-    // The gRPC side: one Subscribe call is one handler thread.
+    // The gRPC side: one Subscribe or SubscribeImages call is one handler thread.
     class SubscribeService final : public v1::SlamObserver::Service {
     public:
         explicit SubscribeService(Impl& impl) : impl_(impl) {}
         grpc::Status Subscribe(grpc::ServerContext* context, const v1::SubscribeRequest* request,
                                grpc::ServerWriter<v1::ServerMessage>* writer) override;
+        grpc::Status SubscribeImages(grpc::ServerContext* context,
+                                     const v1::ImageSubscribeRequest* request,
+                                     grpc::ServerWriter<v1::ImageMessage>* writer) override;
 
     private:
         Impl& impl_;
@@ -45,10 +49,12 @@ struct ObserverServer::Impl {
     ObserverServerOptions options;
     events::AsyncObserver inbox{"SlamObserver"};
     detail::EventHub hub;
+    detail::ImageHub images;  // PublishImage and the image streams (own worker thread)
     events::WorkerThread observer_thread;  // runs hub.ProcessPending on the inbox
     std::atomic<Lifecycle> lifecycle{Lifecycle::Created};
     std::atomic<bool> stopping{false};
     std::atomic<uint32_t> active_clients{0};
+    std::atomic<uint32_t> active_image_clients{0};
     // A coarse clock for the observer thread: every tick it wakes the sessions
     // once, so a handler waiting on an idle stream notices a client that left.
     std::atomic<uint64_t> ticks{0};

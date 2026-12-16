@@ -2,6 +2,7 @@
 
 #include <grpc/impl/channel_arg_names.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <stdexcept>
@@ -88,12 +89,46 @@ private:
     detail::EventSession& session_;
 };
 
+// Wire to library: the camera mask and the fields as they are. The values are
+// not checked yet (the options task does that before registering).
+detail::ImageSessionOptions ImageOptionsFromWire(const v1::ImageStreamOptions& wire) {
+    detail::ImageSessionOptions options;
+    if (wire.cameras_size() > 0) {
+        options.camera_mask = 0;
+        for (const int camera : wire.cameras()) {
+            if (camera == v1::CAMERA_LEFT) {
+                options.camera_mask |= uint32_t{1} << detail::CameraIndex(Camera::Left);
+            } else if (camera == v1::CAMERA_RIGHT) {
+                options.camera_mask |= uint32_t{1} << detail::CameraIndex(Camera::Right);
+            }
+        }
+    }
+    options.every_nth = std::max<uint32_t>(wire.every_nth(), 1);
+    options.downscale = wire.has_downscale() ? wire.downscale() : 2;
+    return options;
+}
+
+// Marks the image session finished on every exit path.
+class ImageSessionCloser {
+public:
+    ImageSessionCloser(detail::ImageHub& hub, detail::ImageSession& session)
+        : hub_(hub), session_(session) {}
+    ~ImageSessionCloser() { hub_.Close(session_); }
+    ImageSessionCloser(const ImageSessionCloser&) = delete;
+    ImageSessionCloser& operator=(const ImageSessionCloser&) = delete;
+
+private:
+    detail::ImageHub& hub_;
+    detail::ImageSession& session_;
+};
+
 }  // namespace
 
 ObserverServer::Impl::Impl(ObserverServerOptions server_options)
     : options(std::move(server_options)),
       hub(detail::EventHubOptions{.max_pending_bytes = options.max_pending_bytes},
           inbox.wake_signal()),
+      images(detail::ImageHubOptions{.intake_capacity = options.image_intake_capacity}),
       observer_thread(inbox.wake_signal()) {}
 
 ObserverServer::Impl::~Impl() { Stop(); }
@@ -137,8 +172,10 @@ void ObserverServer::Impl::Start() {
             std::this_thread::sleep_for(kLivenessPeriod);
             ticks.fetch_add(1, std::memory_order_acq_rel);
             inbox.wake_signal().Notify();
+            images.Tick();
         }
     });
+    images.Start();
     uint64_t seen_ticks = 0;
     observer_thread.Start([this, seen_ticks]() mutable {
         const bool did_work = hub.ProcessPending(inbox);
@@ -162,6 +199,7 @@ void ObserverServer::Impl::Stop() {
     ticker_stop.store(true, std::memory_order_release);
     observer_thread.Stop();
     hub.CloseAll();
+    images.Stop();
     if (ticker.joinable()) ticker.join();
     if (server) {
         // The handlers return now (their sessions are closed); a Write blocked on
@@ -223,6 +261,32 @@ grpc::Status ObserverServer::Impl::SubscribeService::Subscribe(
     return grpc::Status::CANCELLED;
 }
 
+grpc::Status ObserverServer::Impl::SubscribeService::SubscribeImages(
+    grpc::ServerContext* context, const v1::ImageSubscribeRequest* request,
+    grpc::ServerWriter<v1::ImageMessage>* writer) {
+    ClientSlot slot(impl_.active_image_clients, impl_.options.max_image_clients);
+    if (!slot.admitted()) {
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+                            "ObserverServer: too many image clients");
+    }
+    if (request->schema_version() != detail::kSchemaVersion) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            "ObserverServer: unsupported schema version " +
+                                std::to_string(request->schema_version()) + ", expected " +
+                                std::to_string(detail::kSchemaVersion));
+    }
+
+    std::shared_ptr<detail::ImageSession> session =
+        impl_.images.Register(ImageOptionsFromWire(request->options()));
+    ImageSessionCloser closer(impl_.images, *session);
+
+    const detail::SessionEnd end = detail::RunImageSession(
+        *session, impl_.stopping,
+        [writer](const v1::ImageMessage& message) { return writer->Write(message); },
+        [context] { return context->IsCancelled(); });
+    return end == detail::SessionEnd::Stopped ? grpc::Status::OK : grpc::Status::CANCELLED;
+}
+
 ObserverServer::ObserverServer(ObserverServerOptions options) {
     ValidateOptions(options);
     impl_ = std::make_unique<Impl>(std::move(options));
@@ -250,6 +314,16 @@ void ObserverServer::Stop() { impl_->Stop(); }
 
 int ObserverServer::port() const { return impl_->port; }
 
+void ObserverServer::PublishImage(double timestamp, Camera camera,
+                                  const images::Image<uint8_t, 1>& image) {
+    impl_->images.Publish(timestamp, camera, image);
+}
+
+void ObserverServer::PublishImage(double timestamp, Camera camera,
+                                  const images::Image<uint8_t, 3>& image) {
+    impl_->images.Publish(timestamp, camera, image);
+}
+
 ObserverStats ObserverServer::stats() const {
     ObserverStats stats;
     stats.clients = impl_->active_clients.load(std::memory_order_acquire);
@@ -257,6 +331,7 @@ ObserverStats ObserverServer::stats() const {
     stats.resyncs = impl_->hub.resyncs();
     stats.gaps = impl_->hub.gaps();
     stats.dropped_messages = impl_->hub.dropped_messages();
+    stats.image_clients = impl_->images.image_sessions();
     return stats;
 }
 

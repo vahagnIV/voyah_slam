@@ -11,6 +11,12 @@ package voyahslam.remote.v1;
 service SlamObserver {
   // The event stream. The first message of every stream is Hello.
   rpc Subscribe(SubscribeRequest) returns (stream ServerMessage);
+
+  // Camera images (D-14): a second server-streaming RPC, so the video never
+  // delays the ordered event stream. Lossy by design (D-15): a client that does
+  // not keep up gets the newest image of each camera and nothing else. There is
+  // no Hello, no snapshot and no resync; a stream carries ImageMessages only.
+  rpc SubscribeImages(ImageSubscribeRequest) returns (stream ImageMessage);
 }
 
 message SubscribeRequest {
@@ -503,4 +509,73 @@ message GlobalBAFinished {
   uint32 map_epoch = 1;
   repeated FramePose frame_poses = 2;
   repeated PointPosition point_positions = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Camera images (D-13 to D-17, D-22 to D-24)
+// ---------------------------------------------------------------------------
+
+enum Camera {
+  CAMERA_UNSPECIFIED = 0;
+  CAMERA_LEFT = 1;
+  CAMERA_RIGHT = 2;
+}
+
+enum ImageFormat {
+  // In a request: the default, RAW. The server never writes it.
+  IMAGE_FORMAT_UNSPECIFIED = 0;
+  IMAGE_FORMAT_RAW = 1;
+  IMAGE_FORMAT_PNG = 2;
+  IMAGE_FORMAT_JPEG = 3;
+}
+
+// What one image client wants. The request is the only thing a client sends.
+message ImageStreamOptions {
+  // Empty: every camera. An unspecified or unknown camera is refused with
+  // INVALID_ARGUMENT.
+  repeated Camera cameras = 1;
+  // Every Nth image of a camera, by the server's per-camera sequence
+  // (sequence % N == 0, a phase that does not depend on when the client joined).
+  // 0 and 1 mean every image.
+  uint32 every_nth = 2;
+  // Integer box-average factor, 1 (full resolution) to 16 (D-24). Unset: 2.
+  optional uint32 downscale = 3;
+  ImageFormat format = 4;
+  // PNG compression level and JPEG quality; validated and used by the PNG and
+  // JPEG formats.
+  optional uint32 png_level = 5;
+  optional uint32 jpeg_quality = 6;
+}
+
+message ImageSubscribeRequest {
+  // Must equal the server's schema version, otherwise INVALID_ARGUMENT.
+  uint32 schema_version = 1;
+  ImageStreamOptions options = 2;
+}
+
+// One camera image. It carries no per-client field, so one encoded message
+// serves every client with the same options. A client derives how many images
+// it skipped per camera from the gaps of `sequence` and `every_nth`.
+message ImageMessage {
+  // The app's own timestamp, bit-exact (D-17); (timestamp, camera) is the
+  // image's identity.
+  double timestamp = 1;
+  Camera camera = 2;
+  ImageFormat format = 3;
+  // Size of the image in `data` (after the downscale).
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 channels = 6;  // 1 (gray) or 3 (RGB, interleaved)
+  // Size of the image the app published.
+  uint32 source_width = 7;
+  uint32 source_height = 8;
+  // The server's per-camera count of PublishImage calls before this one (the
+  // first image of a camera is 0). Message-scoped: it counts and phases the
+  // stream, it is not an identity to match events with.
+  uint64 sequence = 9;
+  // The box factor actually applied: min(requested, source_width, source_height).
+  uint32 downscale = 10;
+  uint32 every_nth = 11;
+  // RAW: width * height * channels bytes, row-major interleaved.
+  bytes data = 12;
 }

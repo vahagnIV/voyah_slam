@@ -8,6 +8,7 @@ add_library(voyah_grpc
     src/atlas_mirror.cpp
     src/event_codec.cpp
     src/event_hub.cpp
+    src/image_hub.cpp
     src/measurement_codec.cpp
     src/observer_client.cpp
     src/observer_server.cpp
