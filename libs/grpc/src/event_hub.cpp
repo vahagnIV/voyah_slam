@@ -23,8 +23,8 @@ void CloseSession(EventSession& session) {
 EventHub::EventHub(EventHubOptions options, events::WakeSignal& observer_wake)
     : options_(options), observer_wake_(observer_wake) {}
 
-std::shared_ptr<EventSession> EventHub::Register() {
-    auto session = std::make_shared<EventSession>();
+std::shared_ptr<EventSession> EventHub::Register(const StreamOptions& options) {
+    auto session = std::make_shared<EventSession>(options);
     registrations_.enqueue(session);
     // Pairs with the fence in CloseAll(): either CloseAll() sees this
     // registration, or the registering handler sees the server's `stopping`.
@@ -45,14 +45,21 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
     while (registrations_.try_dequeue(registration)) {
         did_work = true;
         if (registration->state.load(std::memory_order_acquire) == EventSession::State::Registering) {
-            if (!batch_snapshot) batch_snapshot = std::make_shared<const SnapshotAtlas>(replica_);
-            registration->snapshot.store(batch_snapshot, std::memory_order_relaxed);
+            // Only a session that wants a snapshot costs a copy of the replica; one
+            // that does not goes straight to Live and gets events k + 1 onward.
+            const bool snapshot = registration->wants_snapshot;
+            if (snapshot && !batch_snapshot) {
+                batch_snapshot = std::make_shared<const SnapshotAtlas>(replica_);
+            }
+            if (snapshot) registration->snapshot.store(batch_snapshot, std::memory_order_relaxed);
             registration->join_position.store(position_, std::memory_order_relaxed);
             // The handler is the only other writer of `state` here (it closes the
             // session when its client leaves); the exchange publishes both fields.
             EventSession::State expected = EventSession::State::Registering;
             if (registration->state.compare_exchange_strong(
-                    expected, EventSession::State::Snapshotting, std::memory_order_acq_rel)) {
+                    expected,
+                    snapshot ? EventSession::State::Snapshotting : EventSession::State::Live,
+                    std::memory_order_acq_rel)) {
                 sessions_.push_back(registration);
             } else {
                 registration->snapshot.store(nullptr, std::memory_order_relaxed);
@@ -67,16 +74,21 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
          ++popped) {
         did_work = true;
         const uint64_t position = ++position_;
+        const events::EventType type = event->type;
         stream_position_.store(position, std::memory_order_release);
-        if (event->type == events::EventType::MapTransaction) {
+        if (type == events::EventType::MapTransaction) {
             replica_.Apply(static_cast<const SnapshotTransaction&>(*event));
         }
-        if (!CanEncode(event->type)) {
+        if (!CanEncode(type)) {
             unencodable_events_.fetch_add(1, std::memory_order_acq_rel);
             event.reset();
             continue;
         }
-        if (sessions_.empty()) {
+        const auto wants = [type](const std::shared_ptr<EventSession>& session) {
+            return session->Selects(type) &&
+                   session->state.load(std::memory_order_acquire) != EventSession::State::Closed;
+        };
+        if (!std::ranges::any_of(sessions_, wants)) {
             event.reset();
             continue;
         }
@@ -95,7 +107,8 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         event.reset();
         const MessagePtr shared = std::move(message);
         for (const auto& session : sessions_) {
-            if (session->state.load(std::memory_order_acquire) == EventSession::State::Closed) {
+            if (!session->Selects(type) ||
+                session->state.load(std::memory_order_acquire) == EventSession::State::Closed) {
                 continue;
             }
             session->queue.enqueue(shared);

@@ -17,6 +17,7 @@
 #include <voyahslam/events/async_observer.h>
 #include <voyahslam/events/wake_signal.h>
 #include <voyahslam/features/orb_feature_extractor.h>
+#include <voyahslam/remote/stream_options.h>
 #include <voyahslam/remote/v1/slam_observer.pb.h>
 #include <voyahslam/tracking/atlas_replica.h>
 
@@ -45,6 +46,25 @@ public:
         Closed,        // finished: nobody pushes any more
     };
 
+    // `options` are the client's effective options (Normalized()). Fixed at
+    // construction, before the session is shared.
+    explicit EventSession(StreamOptions session_options = StreamOptions::Everything())
+        : options(session_options.Normalized()), wants_snapshot(options.WantsSnapshot()) {
+        for (const events::EventType type : options.types) {
+            type_mask |= uint32_t{1} << static_cast<uint32_t>(type);
+        }
+    }
+
+    // True if the client selected events of `type`.
+    [[nodiscard]] bool Selects(events::EventType type) const {
+        return (type_mask >> static_cast<uint32_t>(type) & 1U) != 0;
+    }
+
+    const StreamOptions options;
+    // Whether the session gets a snapshot on connect: it selects MapTransaction
+    // and did not omit the snapshot (D-08a).
+    const bool wants_snapshot;
+
     moodycamel::ConcurrentQueue<MessagePtr> queue;
     // Notified by the observer thread (a message or a state change) and by the
     // server (Stop); the handler thread waits on it.
@@ -56,6 +76,9 @@ public:
     // the handler takes it (exchange) and drops it when the snapshot is written.
     std::atomic<std::shared_ptr<const SnapshotAtlas>> snapshot;
     std::atomic<uint64_t> join_position{0};
+
+private:
+    uint32_t type_mask = 0;  // bit i: the client selected EventType i
 };
 
 // Owned by the observer: ProcessPending runs on the observer's WorkerThread and
@@ -68,8 +91,11 @@ public:
     EventHub(EventHubOptions options, events::WakeSignal& observer_wake);
 
     // Any thread. The returned session is Registering until the observer thread
-    // admits it; events popped afterwards reach it.
-    [[nodiscard]] std::shared_ptr<EventSession> Register();
+    // admits it; events of the types `options` select, popped afterwards, reach
+    // it. A session that does not want a snapshot (EventSession::wants_snapshot)
+    // is admitted straight to Live, with no copy of the replica made for it.
+    [[nodiscard]] std::shared_ptr<EventSession> Register(
+        const StreamOptions& options = StreamOptions::Everything());
 
     // Observer thread. Admits every queued registration between two whole
     // events (Registering -> Snapshotting at the current stream position k, with

@@ -27,10 +27,12 @@
 #include <voyahslam/remote/atlas_mirror.h>
 #include <voyahslam/remote/observer_client.h>
 #include <voyahslam/remote/observer_server.h>
+#include <voyahslam/remote/stream_options.h>
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 #include <voyahslam/slam/slam.h>
 
 #include "event_codec.h"
+#include "stream_options_wire.h"
 #include "support/atlas_equality.h"
 #include "support/event_equality.h"
 #include "support/test_events.h"
@@ -61,12 +63,15 @@ class CollectingClient {
 public:
     // With a mirror, the client feeds it from its reader thread; the mirror must
     // outlive this object.
-    explicit CollectingClient(remote::ObserverServer& server, remote::AtlasMirror* mirror = nullptr)
+    explicit CollectingClient(remote::ObserverServer& server, remote::AtlasMirror* mirror = nullptr,
+                              remote::StreamOptions options = remote::StreamOptions::Everything())
         : client_(server) {
-        Start(mirror);
+        Start(mirror, std::move(options));
     }
-    explicit CollectingClient(remote::ObserverClientOptions options) : client_(std::move(options)) {
-        Start(nullptr);
+    explicit CollectingClient(remote::ObserverClientOptions options,
+                              remote::StreamOptions stream_options = remote::StreamOptions::Everything())
+        : client_(std::move(options)) {
+        Start(nullptr, std::move(stream_options));
     }
 
     bool WaitForHello() { return WaitUntil([this] { return hello_count_.load() > 0; }); }
@@ -101,7 +106,7 @@ public:
     void Stop() { client_.Stop(); }
 
 private:
-    void Start(remote::AtlasMirror* mirror) {
+    void Start(remote::AtlasMirror* mirror, remote::StreamOptions options) {
         remote::EventHandlers handlers;
         handlers.on_snapshot_begin = [this](uint64_t position) {
             begin_position_.store(position);
@@ -125,7 +130,7 @@ private:
             closed_.store(true);
         };
         if (mirror != nullptr) handlers = mirror->MakeHandlers(std::move(handlers));
-        client_.Subscribe(std::move(handlers));
+        client_.Subscribe(std::move(handlers), std::move(options));
     }
 
     moodycamel::ConcurrentQueue<events::EventPtr> queue_;
@@ -147,13 +152,16 @@ private:
 // fields the client API does not show (the stream position of an event).
 class RawStream {
 public:
-    explicit RawStream(int port, uint32_t schema_version = 1)
+    // `options` is sent as given (also a hand-made message with invalid values).
+    explicit RawStream(int port, uint32_t schema_version = 1,
+                       v1::StreamOptions options = v1::StreamOptions())
         : stub_(v1::SlamObserver::NewStub(
               grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
                                   grpc::InsecureChannelCredentials()))) {
-        reader_ = std::thread([this, schema_version] {
+        reader_ = std::thread([this, schema_version, options = std::move(options)] {
             v1::SubscribeRequest request;
             request.set_schema_version(schema_version);
+            *request.mutable_options() = options;
             auto stream = stub_->Subscribe(&context_, request);
             v1::ServerMessage message;
             while (stream->Read(&message)) {
@@ -722,4 +730,74 @@ TEST(ObserverServerTest, LateClientRebuildsEqualAtlas) {
     EXPECT_EQ(messages[3 + snapshot_transactions].event().stream_position(), 4u);
     ASSERT_TRUE(messages[4 + snapshot_transactions].has_event());
     EXPECT_EQ(messages[4 + snapshot_transactions].event().stream_position(), 5u);
+}
+
+namespace {
+
+std::vector<events::EventType> TypesOfEvents(const std::vector<events::EventPtr>& events) {
+    std::vector<events::EventType> types;
+    for (const events::EventPtr& event : events) types.push_back(event->type);
+    return types;
+}
+
+}  // namespace
+
+// A tracking-only client gets Hello and then live events of its group from the
+// moment it connects: no snapshot, no copy of the replica. A default client
+// connecting at the same time gets the snapshot, then everything (D-07, D-08a).
+TEST(ObserverServerTest, TrackingOnlyClientGetsNoSnapshot) {
+    remote::ObserverServer server;
+    server.Start();
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    remote_test::TransactionScript script;
+
+    // An early client tells when the observer applied the first two events.
+    CollectingClient early(server);
+    ASSERT_TRUE(early.WaitForHello());
+    source.Notify(script.NewMap(1, /*num_keyframes=*/2, /*num_points=*/12));
+    source.Notify(script.UpdatePoints(1, {1, 4}));
+    ASSERT_TRUE(early.WaitForEvents(2));
+
+    remote::StreamOptions tracking_only;
+    tracking_only.groups = {remote::SourceGroup::Tracking};
+    CollectingClient tracking(server, nullptr, tracking_only);
+    CollectingClient everything(server);
+    ASSERT_TRUE(tracking.WaitForHello());
+    ASSERT_TRUE(everything.WaitForHello());
+    ASSERT_TRUE(WaitUntil([&] { return everything.snapshot_ends() == 1; }));
+    const size_t snapshot_transactions = everything.events_at_snapshot_end();
+    EXPECT_GT(snapshot_transactions, 0u);
+
+    source.Notify(script.AddKeyframe(1));
+    source.Notify(remote_test::MakeTestFrameTracked());
+    source.Notify(remote_test::MakeTestLoopDetected());
+    source.Notify(remote_test::MakeTestTrackingLost());
+
+    ASSERT_TRUE(tracking.WaitForEvents(2));
+    ASSERT_TRUE(everything.WaitForEvents(snapshot_transactions + 4));
+    EXPECT_EQ(tracking.event_count(), 2u);
+    tracking.Stop();
+    everything.Stop();
+
+    EXPECT_EQ(TypesOfEvents(tracking.Events()),
+              (std::vector<events::EventType>{events::EventType::FrameTracked,
+                                              events::EventType::TrackingLost}));
+    EXPECT_EQ(tracking.snapshot_begins(), 0);
+    EXPECT_EQ(tracking.snapshot_ends(), 0);
+    const std::vector<events::EventPtr> all = everything.Events();
+    ASSERT_EQ(all.size(), snapshot_transactions + 4);
+    EXPECT_EQ(all[snapshot_transactions + 1]->type, events::EventType::FrameTracked);
+    EXPECT_EQ(all[snapshot_transactions + 2]->type, events::EventType::LoopDetected);
+    EXPECT_EQ(all[snapshot_transactions + 3]->type, events::EventType::TrackingLost);
+    EXPECT_EQ(everything.begin_position(), 2u);
+
+    // What each client was told it gets.
+    EXPECT_EQ(tracking.hello().effective_options.types,
+              (std::vector<events::EventType>{events::EventType::FrameTracked,
+                                              events::EventType::InitializationMeasurement,
+                                              events::EventType::RelocalizedInMap,
+                                              events::EventType::TrackingLost}));
+    EXPECT_TRUE(tracking.hello().effective_options.groups.empty());
+    EXPECT_EQ(everything.hello().effective_options.types.size(), 9u);
 }

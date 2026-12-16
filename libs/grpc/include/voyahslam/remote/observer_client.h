@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <voyahslam/events/event_types.h>
+#include <voyahslam/remote/stream_options.h>
 
 namespace voyahslam::remote {
 
@@ -16,6 +17,11 @@ struct ServerHello {
     uint32_t schema_version = 0;
     std::string library_version;
     uint32_t descriptor_size = 0;  // bytes per feature descriptor (32 for ORB)
+    // What this stream carries: the options the client asked for, normalized by
+    // the server (groups expanded into a sorted type list, omit_snapshot cleared
+    // when MapTransaction is not selected). A client that asked for nothing sees
+    // every type.
+    StreamOptions effective_options;
 };
 
 // How a stream ended: the gRPC status code (0 = OK, 1 = CANCELLED, 3 =
@@ -78,8 +84,10 @@ public:
     ObserverClient& operator=(const ObserverClient&) = delete;
 
     // Starts the reader thread; the handlers receive Hello, then the events, then
-    // on_closed. Throws UsageError if called a second time (also after Stop()).
-    void Subscribe(EventHandlers handlers);
+    // on_closed. `options` choose what the server sends (default: everything,
+    // D-07); invalid values end the stream with INVALID_ARGUMENT. Throws
+    // UsageError if called a second time (also after Stop()).
+    void Subscribe(EventHandlers handlers, StreamOptions options = StreamOptions::Everything());
     // Cancels the stream and joins the reader thread; on_closed has run when it
     // returns. Idempotent. Throws UsageError when called from a handler (on the
     // reader thread itself).

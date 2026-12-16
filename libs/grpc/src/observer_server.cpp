@@ -14,6 +14,7 @@
 
 #include "event_codec.h"
 #include "observer_server_impl.h"
+#include "stream_options_wire.h"
 
 namespace voyahslam::remote {
 
@@ -180,7 +181,17 @@ grpc::Status ObserverServer::Impl::SubscribeService::Subscribe(
                                 std::to_string(detail::kSchemaVersion));
     }
 
-    std::shared_ptr<detail::EventSession> session = impl_.hub.Register();
+    // The client's options come from the network: refused before anything is
+    // registered (T-03.2-16). They never raise a server-side bound.
+    StreamOptions options;
+    try {
+        options = detail::StreamOptionsFromWire(request->options()).Normalized();
+    } catch (const std::invalid_argument& error) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            std::string("ObserverServer: invalid stream options: ") + error.what());
+    }
+
+    std::shared_ptr<detail::EventSession> session = impl_.hub.Register(options);
     SessionCloser closer(*session);
 
     v1::ServerMessage hello;
@@ -188,6 +199,7 @@ grpc::Status ObserverServer::Impl::SubscribeService::Subscribe(
     body->set_schema_version(detail::kSchemaVersion);
     body->set_library_version(VOYAHSLAM_VERSION_STRING);
     body->set_descriptor_size(features::OrbFeatureExtractor::DescriptorSize);
+    *body->mutable_effective_options() = detail::StreamOptionsToWire(session->options);
 
     const detail::SessionEnd end = detail::RunEventSession(
         *session, hello, impl_.stopping,

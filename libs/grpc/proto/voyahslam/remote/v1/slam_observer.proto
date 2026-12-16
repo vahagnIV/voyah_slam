@@ -2,7 +2,8 @@
 //
 // One-way: SLAM is the server, clients subscribe to a server-streaming RPC and
 // receive what SLAM publishes. Nothing a client sends changes SLAM state: the
-// only request is the schema version (later: stream options).
+// only request is the schema version and what the client wants to receive
+// (StreamOptions).
 syntax = "proto3";
 
 package voyahslam.remote.v1;
@@ -16,6 +17,52 @@ message SubscribeRequest {
   // Must equal the server's schema version (Hello.schema_version), otherwise
   // the call ends with INVALID_ARGUMENT.
   uint32 schema_version = 1;
+  // What to send. Absent or all-default means everything: every event type, the
+  // full payload and the snapshot on connect (D-07).
+  StreamOptions options = 2;
+}
+
+// The event types a client can select. The numbers are this wire's own and never
+// mirror events::EventType (those moved twice): the codec maps them with
+// exhaustive switches.
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;
+  EVENT_KIND_MAP_TRANSACTION = 1;
+  EVENT_KIND_LOOP_DETECTED = 2;
+  EVENT_KIND_FRAME_TRACKED = 3;
+  EVENT_KIND_INITIALIZATION_MEASUREMENT = 4;
+  EVENT_KIND_GLOBAL_BA_FINISHED = 5;
+  EVENT_KIND_LOOP_REJECTED = 6;
+  EVENT_KIND_LOOP_CANDIDATES = 7;
+  EVENT_KIND_RELOCALIZED_IN_MAP = 8;
+  EVENT_KIND_TRACKING_LOST = 9;
+}
+
+// Named sets of event types: TRACKING = FrameTracked, TrackingLost,
+// InitializationMeasurement, RelocalizedInMap; MAPPING = MapTransaction;
+// LOOP_CLOSING = LoopDetected, LoopCandidates, LoopRejected; GLOBAL_BA =
+// GlobalBAFinished.
+enum SourceGroup {
+  SOURCE_GROUP_UNSPECIFIED = 0;
+  SOURCE_GROUP_TRACKING = 1;
+  SOURCE_GROUP_MAPPING = 2;
+  SOURCE_GROUP_LOOP_CLOSING = 3;
+  SOURCE_GROUP_GLOBAL_BA = 4;
+}
+
+// Negative-form flags, so that the proto3 zero value means "send everything".
+// kinds and groups are a union; both empty means every type. An unspecified or
+// unknown kind or group is refused with INVALID_ARGUMENT; duplicates are
+// accepted.
+message StreamOptions {
+  repeated EventKind kinds = 1;
+  repeated SourceGroup groups = 2;
+  bool omit_measurements = 3;
+  bool omit_descriptors = 4;
+  bool omit_bow = 5;
+  bool omit_observations = 6;
+  // Only meaningful for a client that selects MapTransaction.
+  bool omit_snapshot = 7;
 }
 
 message ServerMessage {
@@ -52,6 +99,11 @@ message Hello {
   string library_version = 2;
   // ORB descriptor length in bytes (32 today); a later extractor may differ.
   uint32 descriptor_size = 3;
+  // What this stream carries: the request's options with the groups expanded
+  // into kinds (sorted by number, no duplicates; every kind for a request
+  // without a selection) and omit_snapshot cleared when MapTransaction is not
+  // selected.
+  StreamOptions effective_options = 4;
 }
 
 message Event {

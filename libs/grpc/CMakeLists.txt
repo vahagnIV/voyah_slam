@@ -12,6 +12,7 @@ add_library(voyah_grpc
     src/observer_client.cpp
     src/observer_server.cpp
     src/snapshot_builder.cpp
+    src/stream_options.cpp
 )
 
 voyah_optimize_target(voyah_grpc)

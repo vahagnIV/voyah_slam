@@ -14,6 +14,7 @@
 #include "event_codec.h"
 #include "measurement_codec.h"
 #include "observer_server_impl.h"
+#include "stream_options_wire.h"
 
 namespace voyahslam::remote {
 
@@ -40,6 +41,7 @@ struct ObserverClient::Impl {
     std::shared_ptr<grpc::Channel> channel;
     std::unique_ptr<v1::SlamObserver::Stub> stub;
     EventHandlers handlers;
+    StreamOptions options;
     std::unique_ptr<grpc::ClientContext> context;
     std::thread reader;
     std::atomic<std::thread::id> reader_id{};
@@ -65,6 +67,7 @@ void ObserverClient::Impl::ReadLoop() {
     reader_id.store(std::this_thread::get_id(), std::memory_order_release);
     v1::SubscribeRequest request;
     request.set_schema_version(detail::kSchemaVersion);
+    *request.mutable_options() = detail::StreamOptionsToWire(options);
     std::unique_ptr<grpc::ClientReader<v1::ServerMessage>> stream =
         stub->Subscribe(context.get(), request);
 
@@ -82,6 +85,8 @@ void ObserverClient::Impl::ReadLoop() {
                         hello.schema_version = message.hello().schema_version();
                         hello.library_version = message.hello().library_version();
                         hello.descriptor_size = message.hello().descriptor_size();
+                        hello.effective_options =
+                            detail::StreamOptionsFromWire(message.hello().effective_options());
                         handlers.on_hello(hello);
                     }
                     break;
@@ -160,12 +165,13 @@ ObserverClient::~ObserverClient() {
     }
 }
 
-void ObserverClient::Subscribe(EventHandlers handlers) {
+void ObserverClient::Subscribe(EventHandlers handlers, StreamOptions options) {
     if (impl_->subscribed) {
         throw UsageError("ObserverClient::Subscribe() called twice");
     }
     impl_->subscribed = true;
     impl_->handlers = std::move(handlers);
+    impl_->options = std::move(options);
     impl_->context = std::make_unique<grpc::ClientContext>();
     impl_->reader = std::thread([impl = impl_.get()] { impl->ReadLoop(); });
 }
