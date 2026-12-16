@@ -1,0 +1,81 @@
+#ifndef VOYAHSLAM_REMOTE_OBSERVER_SERVER_H
+#define VOYAHSLAM_REMOTE_OBSERVER_SERVER_H
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <voyahslam/events/async_observer.h>
+
+namespace voyahslam::remote {
+
+struct ObserverServerOptions {
+    // gRPC listening address. The default is loopback with a port chosen by the
+    // operating system (read it back with ObserverServer::port()): the stream
+    // has no TLS and no authentication, so the app decides if and how it is
+    // exposed (D-12).
+    std::string address = "127.0.0.1:0";
+    // Event streams served at once; one more is refused with RESOURCE_EXHAUSTED.
+    // Every active stream holds one gRPC handler thread.
+    uint32_t max_clients = 8;
+    // HTTP/2 keepalive pings, in milliseconds: a peer that stops answering is
+    // dropped, so a dead client cannot hold a handler thread for hours.
+    int keepalive_time_ms = 30000;
+    int keepalive_timeout_ms = 10000;
+};
+
+// Streams the library's events to remote clients over gRPC (voyah_grpc,
+// DESIGN "gRPC Event Observer"). One-way and read-only: a client subscribes to a
+// server-streaming RPC and receives what SLAM publishes; nothing a client sends
+// changes SLAM state, and the server keeps no reference to the Slam.
+//
+// An app-owned observer like voyahviz::MapViewer, not a SLAM component: it has
+// an inbox the app connects to the producers (before they start), a worker
+// thread that drains the inbox and fans every event out to the connected
+// clients, and one gRPC handler thread per client. The threads exchange events
+// and messages only through lock-free queues, wake signals and atomics.
+//
+// Usage order: connect the producers to inbox() before they start and keep the
+// returned events::Subscriptions (in a vector declared before the Slam); Start()
+// at any time; stop the producers, then Stop() (or destroy the server).
+//
+// Why a concrete class and not a template: gRPC and protobuf stay behind the
+// pimpl, so no public header of voyah_grpc includes them, and the codecs are
+// .cpp code. The library is ORB-only today; Hello carries the descriptor size
+// for a later extractor.
+//
+// Start(), Stop() and the destructor belong to one controlling thread.
+class ObserverServer {
+public:
+    // Throws std::invalid_argument for an empty address, max_clients 0 or a
+    // non-positive keepalive value. Nothing listens until Start().
+    explicit ObserverServer(ObserverServerOptions options = {});
+    // Calls Stop().
+    ~ObserverServer();
+    ObserverServer(const ObserverServer&) = delete;
+    ObserverServer& operator=(const ObserverServer&) = delete;
+
+    // The inbox of this observer ("SlamObserver" in the "consumer is behind"
+    // log); connect producers with AddObserver(server.inbox()) or
+    // Observable::ConnectAsync. Events queue here until Start().
+    [[nodiscard]] events::AsyncObserver& inbox();
+
+    // Starts listening and the worker thread. Throws std::runtime_error if the
+    // address cannot be bound (GRPC_ARG_ALLOW_REUSEPORT is 0, so a taken port is
+    // an error and not a second server on the same port); UsageError if the
+    // server was started already or stopped (Stopped is terminal).
+    void Start();
+    // Ends every client's stream and stops listening. Idempotent; terminal.
+    void Stop();
+
+    // The port the server listens on (after Start()); 0 before.
+    [[nodiscard]] int port() const;
+
+private:
+    friend class ObserverClient;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace voyahslam::remote
+
+#endif  // VOYAHSLAM_REMOTE_OBSERVER_SERVER_H

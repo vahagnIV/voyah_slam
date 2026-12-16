@@ -1,0 +1,197 @@
+#include <voyahslam/remote/observer_server.h>
+
+#include <grpc/impl/channel_arg_names.h>
+
+#include <chrono>
+#include <stdexcept>
+#include <utility>
+#include <voyahslam/errors.h>
+#include <voyahslam/features/orb_feature_extractor.h>
+
+#include "event_codec.h"
+#include "observer_server_impl.h"
+
+namespace voyahslam::remote {
+
+namespace {
+
+// How often the observer thread wakes the sessions of idle streams (see
+// Impl::ticks). Sets how soon a handler notices that its client is gone.
+constexpr std::chrono::milliseconds kLivenessPeriod{100};
+
+void ValidateOptions(const ObserverServerOptions& options) {
+    if (options.address.empty()) {
+        throw std::invalid_argument("voyahslam::remote::ObserverServer: address must not be empty");
+    }
+    if (options.max_clients == 0) {
+        throw std::invalid_argument("voyahslam::remote::ObserverServer: max_clients must be positive");
+    }
+    if (options.keepalive_time_ms <= 0 || options.keepalive_timeout_ms <= 0) {
+        throw std::invalid_argument(
+            "voyahslam::remote::ObserverServer: keepalive times must be positive");
+    }
+}
+
+// Counts one active stream and releases it on every exit path of the handler.
+class ClientSlot {
+public:
+    ClientSlot(std::atomic<uint32_t>& active, uint32_t max_clients) : active_(active) {
+        admitted_ = active_.fetch_add(1, std::memory_order_acq_rel) < max_clients;
+        if (!admitted_) active_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    ~ClientSlot() {
+        if (admitted_) active_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    ClientSlot(const ClientSlot&) = delete;
+    ClientSlot& operator=(const ClientSlot&) = delete;
+    [[nodiscard]] bool admitted() const { return admitted_; }
+
+private:
+    std::atomic<uint32_t>& active_;
+    bool admitted_ = false;
+};
+
+// Marks the session finished on every exit path, so the observer thread prunes it.
+class SessionCloser {
+public:
+    explicit SessionCloser(detail::EventSession& session) : session_(session) {}
+    ~SessionCloser() {
+        session_.state.store(detail::EventSession::State::Closed, std::memory_order_release);
+    }
+    SessionCloser(const SessionCloser&) = delete;
+    SessionCloser& operator=(const SessionCloser&) = delete;
+
+private:
+    detail::EventSession& session_;
+};
+
+}  // namespace
+
+ObserverServer::Impl::Impl(ObserverServerOptions server_options)
+    : options(std::move(server_options)),
+      hub(detail::EventHubOptions{}, inbox.wake_signal()),
+      observer_thread(inbox.wake_signal()) {}
+
+ObserverServer::Impl::~Impl() { Stop(); }
+
+void ObserverServer::Impl::Start() {
+    Lifecycle expected = Lifecycle::Created;
+    if (!lifecycle.compare_exchange_strong(expected, Lifecycle::Starting,
+                                           std::memory_order_acq_rel)) {
+        throw UsageError(expected == Lifecycle::Stopped
+                             ? "ObserverServer::Start() after Stop(): a stopped server is terminal"
+                             : "ObserverServer::Start() called twice");
+    }
+
+    grpc::ServerBuilder builder;
+    // A second server on a taken port must fail, not share it: the stream has no
+    // authentication (D-12).
+    builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
+    builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIME_MS, options.keepalive_time_ms);
+    builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, options.keepalive_timeout_ms);
+    int chosen_port = 0;
+    builder.AddListeningPort(options.address, grpc::InsecureServerCredentials(), &chosen_port);
+    builder.RegisterService(&service);
+    std::unique_ptr<grpc::Server> built = builder.BuildAndStart();
+    if (!built) {
+        lifecycle.store(Lifecycle::Created, std::memory_order_release);
+        throw std::runtime_error("voyahslam::remote::ObserverServer: cannot listen on " +
+                                 options.address);
+    }
+    server = std::move(built);
+    port = chosen_port;
+
+    ticker_stop.store(false, std::memory_order_release);
+    ticker = std::thread([this] {
+        while (!ticker_stop.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(kLivenessPeriod);
+            ticks.fetch_add(1, std::memory_order_acq_rel);
+            inbox.wake_signal().Notify();
+        }
+    });
+    uint64_t seen_ticks = 0;
+    observer_thread.Start([this, seen_ticks]() mutable {
+        const bool did_work = hub.ProcessPending(inbox);
+        const uint64_t ticks_now = ticks.load(std::memory_order_acquire);
+        if (ticks_now != seen_ticks) {
+            seen_ticks = ticks_now;
+            hub.WakeSessions();
+        }
+        return did_work;
+    });
+    lifecycle.store(Lifecycle::Started, std::memory_order_release);
+}
+
+void ObserverServer::Impl::Stop() {
+    if (lifecycle.exchange(Lifecycle::Stopped, std::memory_order_acq_rel) == Lifecycle::Stopped) {
+        return;
+    }
+    // Handlers check `stopping` after registering and before every wait; the
+    // observer thread ends first, then CloseAll wakes every session.
+    stopping.store(true, std::memory_order_seq_cst);
+    ticker_stop.store(true, std::memory_order_release);
+    observer_thread.Stop();
+    hub.CloseAll();
+    if (ticker.joinable()) ticker.join();
+    if (server) {
+        // The handlers return now (their sessions are closed); a Write blocked on
+        // flow control is cancelled at the deadline.
+        server->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(1));
+        server.reset();
+    }
+}
+
+grpc::Status ObserverServer::Impl::SubscribeService::Subscribe(
+    grpc::ServerContext* context, const v1::SubscribeRequest* request,
+    grpc::ServerWriter<v1::ServerMessage>* writer) {
+    ClientSlot slot(impl_.active_clients, impl_.options.max_clients);
+    if (!slot.admitted()) {
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+                            "ObserverServer: too many clients");
+    }
+    if (request->schema_version() != detail::kSchemaVersion) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            "ObserverServer: unsupported schema version " +
+                                std::to_string(request->schema_version()) + ", expected " +
+                                std::to_string(detail::kSchemaVersion));
+    }
+
+    std::shared_ptr<detail::EventSession> session = impl_.hub.Register();
+    SessionCloser closer(*session);
+
+    v1::ServerMessage hello;
+    v1::Hello* body = hello.mutable_hello();
+    body->set_schema_version(detail::kSchemaVersion);
+    body->set_library_version(VOYAHSLAM_VERSION_STRING);
+    body->set_descriptor_size(features::OrbFeatureExtractor::DescriptorSize);
+
+    const detail::SessionEnd end = detail::RunEventSession(
+        *session, hello, impl_.stopping,
+        [writer](const v1::ServerMessage& message) { return writer->Write(message); },
+        [context] { return context->IsCancelled(); });
+    switch (end) {
+        case detail::SessionEnd::Stopped:
+            return grpc::Status::OK;
+        case detail::SessionEnd::PeerGone:
+        case detail::SessionEnd::Cancelled:
+            break;
+    }
+    return grpc::Status::CANCELLED;
+}
+
+ObserverServer::ObserverServer(ObserverServerOptions options) {
+    ValidateOptions(options);
+    impl_ = std::make_unique<Impl>(std::move(options));
+}
+
+ObserverServer::~ObserverServer() = default;
+
+events::AsyncObserver& ObserverServer::inbox() { return impl_->inbox; }
+
+void ObserverServer::Start() { impl_->Start(); }
+
+void ObserverServer::Stop() { impl_->Stop(); }
+
+int ObserverServer::port() const { return impl_->port; }
+
+}  // namespace voyahslam::remote

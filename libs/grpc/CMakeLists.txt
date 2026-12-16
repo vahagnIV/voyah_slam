@@ -5,6 +5,10 @@
 # this library includes them.
 add_library(voyah_grpc
     proto/voyahslam/remote/v1/slam_observer.proto
+    src/event_codec.cpp
+    src/event_hub.cpp
+    src/observer_client.cpp
+    src/observer_server.cpp
 )
 
 voyah_optimize_target(voyah_grpc)
@@ -45,3 +49,7 @@ target_link_libraries(voyah_grpc
     PRIVATE gRPC::grpc++
     PRIVATE protobuf::libprotobuf
 )
+
+if(VOYAHSLAM_BUILD_TESTS)
+    add_subdirectory(tests)
+endif()

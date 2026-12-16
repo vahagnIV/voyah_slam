@@ -1,0 +1,86 @@
+#ifndef VOYAHSLAM_REMOTE_OBSERVER_CLIENT_H
+#define VOYAHSLAM_REMOTE_OBSERVER_CLIENT_H
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <voyahslam/events/event_types.h>
+
+namespace voyahslam::remote {
+
+class ObserverServer;
+
+// What the server says about itself in the first message of every stream.
+struct ServerHello {
+    uint32_t schema_version = 0;
+    std::string library_version;
+    uint32_t descriptor_size = 0;  // bytes per feature descriptor (32 for ORB)
+};
+
+// How a stream ended: the gRPC status code (0 = OK, 1 = CANCELLED, 3 =
+// INVALID_ARGUMENT, 8 = RESOURCE_EXHAUSTED, 13 = INTERNAL, 14 = UNAVAILABLE)
+// and its message. A message the client could not decode, or an exception from
+// a handler, ends the stream with code 13.
+struct StreamStatus {
+    int code = 0;
+    std::string message;
+};
+
+// Callbacks of one stream. They run on the client's reader thread, one at a
+// time, in stream order. They must not block for long: a blocked handler stops
+// the client reading, which is how gRPC flow control slows the server's writer
+// for this client only. Any of them may be empty.
+struct EventHandlers {
+    std::function<void(const ServerHello&)> on_hello;
+    // The library's own event type, rebuilt from the wire message.
+    std::function<void(events::EventPtr)> on_event;
+    // Called once when the stream has ended, for any reason (also after Stop()).
+    std::function<void(const StreamStatus&)> on_closed;
+};
+
+struct ObserverClientOptions {
+    // "host:port" of an ObserverServer (used by the TCP constructor only).
+    std::string target;
+    // Largest message the client accepts. gRPC's own default is 4 MB; live events
+    // are atomic units that can exceed it (a loop-correction MapTransaction), so
+    // the default is high. Must be positive.
+    int max_receive_message_bytes = 1 << 30;
+};
+
+// A read-only subscriber: connects to an ObserverServer, subscribes to its event
+// stream and hands the events, rebuilt as the library's own types, to the
+// handlers. It never sends anything but the subscription itself.
+//
+// Subscribe(), Stop() and the destructor belong to one controlling thread.
+class ObserverClient {
+public:
+    // A channel to options.target over TCP (insecure). Throws
+    // std::invalid_argument for an empty target or a non-positive size. Connects
+    // lazily: an unreachable server shows up as on_closed (UNAVAILABLE).
+    explicit ObserverClient(ObserverClientOptions options);
+    // A channel to a started server in this process (no sockets; for tests).
+    // `options.target` is ignored. Throws UsageError if the server is not
+    // started.
+    explicit ObserverClient(ObserverServer& server, ObserverClientOptions options = {});
+    // Calls Stop().
+    ~ObserverClient();
+    ObserverClient(const ObserverClient&) = delete;
+    ObserverClient& operator=(const ObserverClient&) = delete;
+
+    // Starts the reader thread; the handlers receive Hello, then the events, then
+    // on_closed. Throws UsageError if called a second time (also after Stop()).
+    void Subscribe(EventHandlers handlers);
+    // Cancels the stream and joins the reader thread; on_closed has run when it
+    // returns. Idempotent. Throws UsageError when called from a handler (on the
+    // reader thread itself).
+    void Stop();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace voyahslam::remote
+
+#endif  // VOYAHSLAM_REMOTE_OBSERVER_CLIENT_H
