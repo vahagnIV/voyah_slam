@@ -6,6 +6,7 @@ voyah_add_test_binary(voyah_grpc_tests
         codec_test.cpp
         codec_validation_test.cpp
         observer_server_test.cpp
+        session_fan_out_test.cpp
         snapshot_test.cpp
     LIBS
         voyah_grpc

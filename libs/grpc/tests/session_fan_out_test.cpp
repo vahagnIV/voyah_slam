@@ -1,0 +1,427 @@
+// SessionFanOutTest: the join boundary of a late client, without sockets. The
+// tests drive the EventHub (the observer's side) and RunEventSession (the
+// handler's side) directly, the way ObserverServer does, with a collecting write
+// function in place of gRPC. They prove that a client that registers at any
+// moment gets a snapshot of exactly the events up to its join position k and
+// then exactly the events k + 1 onward: no gap, no duplicate (D-03, D-04).
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <random>
+#include <thread>
+#include <utility>
+#include <vector>
+#include <voyahslam/events/async_observer.h>
+#include <voyahslam/events/observable.h>
+#include <voyahslam/events/subscription.h>
+#include <voyahslam/events/tracking_lost.h>
+#include <voyahslam/events/worker_thread.h>
+#include <voyahslam/remote/atlas_mirror.h>
+
+#include "event_codec.h"
+#include "event_hub.h"
+#include "measurement_codec.h"
+#include "support/atlas_equality.h"
+#include "support/transaction_script.h"
+
+using namespace voyahslam;
+using remote_test::ExpectAtlasEqual;
+using remote_test::TestAtlas;
+using remote_test::TransactionScript;
+
+namespace {
+
+using std::chrono::milliseconds;
+
+constexpr size_t kTransactions = 150;
+constexpr size_t kTrackingLost = 50;
+constexpr size_t kEvents = kTransactions + kTrackingLost;
+
+// Polls `condition` until it holds or the deadline passes (no fixed sleep as
+// synchronization).
+template <typename Condition>
+bool WaitUntil(Condition condition, milliseconds timeout = milliseconds(5000)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// One valid, Mapper-like step on a live map; deterministic in `rng`.
+void RandomStep(TransactionScript& script, std::mt19937& rng, std::vector<uint32_t>& live,
+                size_t step) {
+    if (step == 20) {
+        script.NewMap(2, 2, 12);
+        live.push_back(2);
+        return;
+    }
+    if (step == 110) {
+        script.Merge(1, 2);
+        live.erase(std::find(live.begin(), live.end(), 2u));
+        return;
+    }
+    const uint32_t map = live[rng() % live.size()];
+    const auto& replica = *script.reference().map(map::MapId{map});
+    std::vector<uint32_t> alive;
+    for (uint32_t p = 0; p < replica.num_points(); ++p) {
+        if (replica.IsAlive(map::MapPointId{p})) alive.push_back(p);
+    }
+    const auto pick = [&]() { return alive[rng() % alive.size()]; };
+    const std::vector<map::FrameId> frames = replica.keyframe_ids();
+    switch (alive.empty() ? 2 : rng() % 10) {
+        case 0:
+        case 1:
+            script.AddKeyframe(map);
+            return;
+        case 2:
+        case 3:
+        case 4:
+            script.AddPoints(map, 3 + static_cast<uint32_t>(rng() % 4));
+            return;
+        case 5:
+        case 6:
+            script.UpdatePoints(map, {pick(), pick()});
+            return;
+        case 7: {
+            const uint32_t point = pick();
+            const auto& observations = replica.covisibility().Observations(map::MapPointId{point});
+            script.RemoveObservation(map, observations[rng() % observations.size()].frame, point);
+            return;
+        }
+        case 8:
+            script.RemovePoints(map, {pick()});
+            return;
+        default:
+            if (frames.size() >= 2 && rng() % 2 == 0) {
+                const size_t a = rng() % frames.size();
+                const size_t b = (a + 1 + rng() % (frames.size() - 1)) % frames.size();
+                script.AddLoopEdge(map, frames[a], frames[b]);
+            } else {
+                script.UpdatePoses(map);
+            }
+            return;
+    }
+}
+
+// kEvents events: kTransactions script transactions with a TrackingLost after
+// every third; `script` ends holding the state after all of them.
+std::vector<events::EventPtr> MakeStream(TransactionScript& script, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> live{1};
+    std::vector<events::EventPtr> stream;
+    script.NewMap(1, 3, 40);
+    stream.push_back(script.history().back());
+    for (size_t step = 1; step < kTransactions; ++step) {
+        RandomStep(script, rng, live, step);
+        stream.push_back(script.history().back());
+        if (step % 3 == 0) {
+            auto lost = std::make_shared<events::TrackingLost>();
+            lost->map_id = map::MapId{1};
+            lost->timestamp = static_cast<double>(step);
+            stream.push_back(std::move(lost));
+        }
+    }
+    // Pad with TrackingLost up to kEvents.
+    while (stream.size() < kEvents) {
+        auto lost = std::make_shared<events::TrackingLost>();
+        lost->map_id = map::MapId{1};
+        stream.push_back(std::move(lost));
+    }
+    return stream;
+}
+
+// The Atlas after the first `count` events of `stream`.
+TestAtlas ReferenceAt(const std::vector<events::EventPtr>& stream, size_t count) {
+    TestAtlas atlas;
+    for (size_t i = 0; i < count; ++i) {
+        if (stream[i]->type == events::EventType::MapTransaction) {
+            atlas.Apply(static_cast<const remote_test::TestTransaction&>(*stream[i]));
+        }
+    }
+    return atlas;
+}
+
+// What one handler thread wrote, as a client would see it.
+struct ClientRun {
+    std::shared_ptr<remote::detail::EventSession> session;
+    remote::AtlasMirror mirror;
+    remote::detail::DistortionModelCache cache;
+    // Written by the handler thread; read after it was joined (except the atomics).
+    int hellos = 0;
+    int begins = 0;
+    int ends = 0;
+    uint64_t begin_position = 0;
+    uint64_t end_position = 0;
+    uint32_t end_count = 0;
+    std::vector<uint64_t> snapshot_positions;
+    std::vector<uint64_t> live_positions;
+    std::unique_ptr<TestAtlas> snapshot_atlas;  // the mirror at SnapshotEnd
+    bool ordered = true;                        // Hello, Begin, events, End, events
+    std::atomic<uint64_t> last_position{0};
+    std::atomic<bool> snapshot_done{false};
+    remote::detail::SessionEnd end = remote::detail::SessionEnd::PeerGone;
+    std::thread thread;
+
+    ~ClientRun() {
+        if (thread.joinable()) thread.join();
+    }
+
+    bool Write(const remote::v1::ServerMessage& message) {
+        switch (message.payload_case()) {
+            case remote::v1::ServerMessage::kHello:
+                ordered = ordered && hellos == 0 && begins == 0;
+                ++hellos;
+                break;
+            case remote::v1::ServerMessage::kSnapshotBegin:
+                ordered = ordered && hellos == 1 && begins == 0;
+                ++begins;
+                begin_position = message.snapshot_begin().stream_position();
+                mirror.OnSnapshotBegin(begin_position);
+                break;
+            case remote::v1::ServerMessage::kEvent: {
+                const uint64_t position = message.event().stream_position();
+                const events::EventPtr event = remote::detail::DecodeEvent(message.event(), cache);
+                if (begins > ends) {
+                    snapshot_positions.push_back(position);
+                } else {
+                    ordered = ordered && ends == 1;
+                    live_positions.push_back(position);
+                    last_position.store(position, std::memory_order_release);
+                }
+                mirror.OnEvent(event);
+                break;
+            }
+            case remote::v1::ServerMessage::kSnapshotEnd:
+                ordered = ordered && begins == 1 && ends == 0;
+                ++ends;
+                end_position = message.snapshot_end().stream_position();
+                end_count = message.snapshot_end().num_transactions();
+                mirror.OnSnapshotEnd(end_position);
+                snapshot_atlas = std::make_unique<TestAtlas>(mirror.atlas());
+                last_position.store(end_position, std::memory_order_release);
+                snapshot_done.store(true, std::memory_order_release);
+                break;
+            case remote::v1::ServerMessage::PAYLOAD_NOT_SET:
+                ordered = false;
+                break;
+        }
+        return true;
+    }
+};
+
+// The observer's side (a hub and its inbox) plus the handler threads. The
+// destructor stops everything, so a failed assertion leaves no thread behind.
+class FanOutHarness {
+public:
+    explicit FanOutHarness(uint32_t max_events_per_pass)
+        : hub_(remote::detail::EventHubOptions{max_events_per_pass}, inbox_.wake_signal()),
+          subscription_(source_.ConnectAsync(inbox_)) {
+        hello_.mutable_hello()->set_schema_version(remote::detail::kSchemaVersion);
+    }
+    ~FanOutHarness() { Shutdown(); }
+
+    remote::detail::EventHub& hub() { return hub_; }
+    events::AsyncObserver& inbox() { return inbox_; }
+
+    void Publish(events::EventPtr event) { source_.Notify(std::move(event)); }
+
+    // Registers a session and starts its handler thread (any thread).
+    std::unique_ptr<ClientRun> Join() {
+        auto run = std::make_unique<ClientRun>();
+        run->session = hub_.Register();
+        ClientRun* raw = run.get();
+        run->thread = std::thread([this, raw] {
+            raw->end = remote::detail::RunEventSession(
+                *raw->session, hello_, stopping_,
+                [raw](const remote::v1::ServerMessage& message) { return raw->Write(message); },
+                [] { return false; });
+        });
+        return run;
+    }
+
+    // Starts the observer on a real worker thread (as ObserverServer does).
+    void StartObserver() {
+        observer_ = std::make_unique<events::WorkerThread>(inbox_.wake_signal());
+        observer_->Start([this] { return hub_.ProcessPending(inbox_); });
+    }
+
+    void Shutdown() {
+        if (observer_) observer_->Stop();
+        stopping_.store(true, std::memory_order_seq_cst);
+        hub_.CloseAll();
+    }
+
+private:
+    // Declared in the order they are needed: the inbox before the hub that waits
+    // on its signal, the source's subscription last.
+    events::AsyncObserver inbox_{"SessionFanOutTest"};
+    remote::detail::EventHub hub_;
+    events::Observable source_;
+    events::Subscription subscription_;
+    remote::v1::ServerMessage hello_;
+    std::atomic<bool> stopping_{false};
+    std::unique_ptr<events::WorkerThread> observer_;
+};
+
+// The invariants of one client that joined at `join_position` of `stream`.
+void ExpectClientCorrect(ClientRun& run, uint64_t join_position,
+                         const std::vector<events::EventPtr>& stream) {
+    SCOPED_TRACE("join position " + std::to_string(join_position));
+    EXPECT_EQ(run.hellos, 1);
+    EXPECT_EQ(run.begins, 1);
+    EXPECT_EQ(run.ends, 1);
+    EXPECT_TRUE(run.ordered);
+    EXPECT_EQ(run.begin_position, join_position);
+    EXPECT_EQ(run.end_position, join_position);
+    // Every snapshot transaction carries the join position, and the end marker
+    // counts them.
+    EXPECT_EQ(run.end_count, run.snapshot_positions.size());
+    for (const uint64_t position : run.snapshot_positions) EXPECT_EQ(position, join_position);
+    // Then exactly the events join_position + 1 ... n, each once, in order.
+    std::vector<uint64_t> expected;
+    for (uint64_t position = join_position + 1; position <= stream.size(); ++position) {
+        expected.push_back(position);
+    }
+    EXPECT_EQ(run.live_positions, expected);
+    // The snapshot is the Atlas after exactly join_position events, and the whole
+    // stream ends in the Atlas of all of them.
+    ASSERT_NE(run.snapshot_atlas, nullptr);
+    ExpectAtlasEqual(*run.snapshot_atlas, ReferenceAt(stream, join_position));
+    EXPECT_TRUE(run.mirror.in_sync());
+    EXPECT_EQ(run.mirror.stream_position(), stream.size());
+    ExpectAtlasEqual(run.mirror.atlas(), ReferenceAt(stream, stream.size()));
+}
+
+}  // namespace
+
+// Six clients register at seeded random points of a stream of 150 transactions
+// and 50 TrackingLost, while the test thread drives the observer one event at a
+// time. Each gets a snapshot of the events before it and every later event once.
+TEST(SessionFanOutTest, LateJoinersSeeNoGapNoDuplicate) {
+    TransactionScript script(/*seed=*/5, /*features_per_keyframe=*/400);
+    const std::vector<events::EventPtr> stream = MakeStream(script, /*seed=*/11);
+    ASSERT_EQ(stream.size(), kEvents);
+
+    std::mt19937 rng(2024);
+    std::vector<size_t> joins;
+    for (int i = 0; i < 6; ++i) joins.push_back(rng() % (kEvents + 1));
+    joins.push_back(kEvents);  // also one after the last event
+    std::sort(joins.begin(), joins.end());
+
+    // The clients are declared first, so the harness (which closes the sessions)
+    // is destroyed before their threads are joined, also when an assertion fails.
+    std::vector<std::pair<std::unique_ptr<ClientRun>, uint64_t>> clients;
+    FanOutHarness harness(/*max_events_per_pass=*/1);
+    size_t next_join = 0;
+    for (size_t position = 0; position <= kEvents; ++position) {
+        // Registered now: the events processed so far are exactly `position`.
+        ASSERT_EQ(harness.hub().stream_position(), position);
+        while (next_join < joins.size() && joins[next_join] == position) {
+            clients.emplace_back(harness.Join(), position);
+            ++next_join;
+        }
+        if (position == kEvents) break;
+        harness.Publish(stream[position]);
+        ASSERT_TRUE(harness.hub().ProcessPending(harness.inbox()));
+    }
+    // Admits a client that registered after the last event.
+    harness.hub().ProcessPending(harness.inbox());
+    ASSERT_EQ(clients.size(), joins.size());
+
+    for (auto& entry : clients) {
+        ClientRun& run = *entry.first;
+        ASSERT_TRUE(WaitUntil([&] { return run.last_position.load() == kEvents; }))
+            << "client of position " << entry.second << " stopped at " << run.last_position.load();
+    }
+    harness.Shutdown();
+    for (auto& entry : clients) {
+        ClientRun& run = *entry.first;
+        run.thread.join();
+        EXPECT_EQ(run.end, remote::detail::SessionEnd::Stopped);
+        ExpectClientCorrect(run, entry.second, stream);
+    }
+}
+
+// Twenty clients register from a second thread while the observer thread (a real
+// WorkerThread, 64 events per pass) processes the stream. Each session's join
+// position is whatever the observer made it; the snapshot must be the Atlas after
+// exactly that many events and the live events must follow without a gap.
+TEST(SessionFanOutTest, RegistrationRacingProcessPending) {
+    TransactionScript script(/*seed=*/6, /*features_per_keyframe=*/400);
+    const std::vector<events::EventPtr> stream = MakeStream(script, /*seed=*/12);
+    constexpr size_t kClients = 20;
+
+    std::vector<std::unique_ptr<ClientRun>> clients;  // before the harness, see above
+    FanOutHarness harness(/*max_events_per_pass=*/64);
+    std::atomic<bool> registrar_done{false};
+    harness.StartObserver();
+    std::thread registrar([&] {
+        for (size_t i = 0; i < kClients; ++i) {
+            // Spread over the stream: the i-th client waits for the observer to
+            // pass the i-th twentieth of it.
+            const uint64_t target = i * kEvents / kClients;
+            while (harness.hub().stream_position() < target) std::this_thread::yield();
+            clients.push_back(harness.Join());
+        }
+        registrar_done.store(true, std::memory_order_release);
+    });
+    for (const events::EventPtr& event : stream) {
+        harness.Publish(event);
+        std::this_thread::yield();
+    }
+    registrar.join();
+    ASSERT_TRUE(registrar_done.load());
+    ASSERT_EQ(clients.size(), kClients);
+    for (auto& run : clients) {
+        ASSERT_TRUE(WaitUntil([&] { return run->last_position.load() == kEvents; }))
+            << "client stopped at " << run->last_position.load();
+    }
+    harness.Shutdown();
+    std::vector<uint64_t> joined_at;
+    for (auto& run : clients) {
+        run->thread.join();
+        EXPECT_EQ(run->end, remote::detail::SessionEnd::Stopped);
+        const uint64_t join_position = run->session->join_position.load();
+        joined_at.push_back(join_position);
+        ExpectClientCorrect(*run, join_position, stream);
+    }
+    // The clients joined at different points: the boundary was exercised, not
+    // the same position twenty times.
+    std::sort(joined_at.begin(), joined_at.end());
+    joined_at.erase(std::unique(joined_at.begin(), joined_at.end()), joined_at.end());
+    EXPECT_GT(joined_at.size(), 1u);
+}
+
+// A client that registers before the observer saw any event gets an empty
+// snapshot (begin 0, end 0, nothing between) and then every event live.
+TEST(SessionFanOutTest, JoinBeforeAnyMapGetsEverythingLive) {
+    TransactionScript script(/*seed=*/7, /*features_per_keyframe=*/400);
+    const std::vector<events::EventPtr> stream = MakeStream(script, /*seed=*/13);
+
+    std::unique_ptr<ClientRun> run;  // before the harness, see above
+    FanOutHarness harness(/*max_events_per_pass=*/64);
+    run = harness.Join();
+    harness.hub().ProcessPending(harness.inbox());  // admits it at position 0
+    ASSERT_TRUE(WaitUntil([&] { return run->snapshot_done.load(std::memory_order_acquire); }));
+    EXPECT_EQ(run->begin_position, 0u);
+    EXPECT_EQ(run->end_position, 0u);
+    EXPECT_EQ(run->end_count, 0u);
+    EXPECT_TRUE(run->snapshot_positions.empty());
+    EXPECT_TRUE(run->snapshot_atlas->map_ids().empty());
+
+    for (const events::EventPtr& event : stream) harness.Publish(event);
+    while (harness.hub().stream_position() < stream.size()) {
+        harness.hub().ProcessPending(harness.inbox());
+    }
+    ASSERT_TRUE(WaitUntil([&] { return run->last_position.load() == kEvents; }));
+    harness.Shutdown();
+    run->thread.join();
+    ExpectClientCorrect(*run, 0, stream);
+}

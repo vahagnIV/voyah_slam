@@ -640,7 +640,13 @@ Rules:
   is gone): the Tracker's last-frame matches follow it (Task 6, "Loop
   Closing", Tracker across a merge). The Mapper builds map n+1 only after a
   final `TrackingLost(n)`, so a newer map never appears while the Tracker
-  tracks an older one.
+  tracks an older one. **Late joining** (a replica built from a snapshot, not
+  from the first transaction) exists only for the clients of the gRPC observer
+  (Phase 3.2, "Late joining (snapshot on connect)"): the observer's own replica
+  is fed from the first transaction, and a client that connects later is sent
+  that replica as synthetic transactions. SLAM's own components (Tracker, Mapper,
+  LoopCloser, GlobalBA, `MapFollower`) are unchanged: they connect before
+  `Start()` (DEC-2026-10-10-8).
 - **No subscription filtering:** an `Observable` delivers every event to every
   connected observer (the viewer also receives `InitializationMeasurement` and
   just counts it). A future serializing observer chooses what to send.
@@ -976,9 +982,10 @@ Specs: `docs/superpowers/specs/2026-10-04-pangolin-viewer-design.md`
 
 ## gRPC Event Observer (voyah_grpc, Phase 3.2)
 
-*Status (plan 03.2-01): the skeleton and one event type (`TrackingLost`) cross
-the wire. The later plans of Phase 3.2 extend this section: the codec for every
-event type, snapshots, per-client options, slow clients, camera images.*
+*Status (plan 03.2-03): every event type crosses the wire (plan 03.2-02), and a
+client that connects mid-run gets the map as a snapshot, then the live events
+(this plan). The later plans of Phase 3.2 extend this section: per-client
+options, slow clients, camera images.*
 
 **Purpose.** REMOTE-01's first step: a remote process watches a running SLAM
 (a viewer, a recorder, app monitoring). **One-way (D-01):** SLAM to listeners.
@@ -1001,7 +1008,7 @@ GlobalBA when there is one) before `Slam::Start()` and keeps the returned
 or after the `Slam`. It is not a component of `Slam`, so DEC-2026-10-10-8
 (components exist from the start or not at all) is untouched. Because the
 observer sees every `MapTransaction` from the first, a client that connects
-later can get a complete snapshot (plan 03.2-03).
+later gets a complete snapshot (see "Late joining (snapshot on connect)").
 
 **Threads (no locks).** The observer `WorkerThread` drains the inbox and owns
 the `EventHub`: it pops events, counts a stream position per popped event,
@@ -1127,6 +1134,83 @@ and any number it does not know.
 - **Encoding errors**: an event with data that has no wire form (a distortion
   model class outside the three the library ships) is skipped and counted by the
   hub (`unencodable_events()`), never thrown into the observer thread.
+
+### Late joining (snapshot on connect)
+
+LATE-01 for this observer's clients only (GRPC-03, D-03, D-04, D-06, D-18). A
+client that subscribes while SLAM runs gets the map as it is, then every later
+event, with no gap and no duplicate, and rebuilds an Atlas equal to the source.
+
+- **The observer's own replica (D-04).** `EventHub` holds a
+  `tracking::AtlasReplica<OrbFeatureExtractor>` and applies every
+  `MapTransaction` it pops from its inbox before it fans the event out. It sees
+  every transaction from the first (the app attaches before `Slam::Start()`), so
+  the replica is complete however late a client connects. It costs one more
+  replica of memory (descriptors, BoW, covisibility) next to the Tracker's, the
+  Mapper's and the others, for as long as the server runs.
+- **The join sits between two whole events.** A new session is queued by its
+  handler thread (`Register()`); the observer thread admits the registrations at
+  the start of `ProcessPending`, never between the replica update and the
+  fan-out of one event. Admission copies the replica once per batch of
+  registrations (`shared_ptr<const AtlasReplica>`), stores it and the join
+  position k (the events popped so far) in each session, and sets the state to
+  `Snapshotting`. From then on the observer queues every event into that session,
+  so the snapshot holds exactly the events at positions up to k and the queue
+  starts at k + 1. This holds for a registration made at any moment, also while
+  `ProcessPending` runs (`SessionFanOutTest`, without sockets).
+- **Stream shape.** `Hello`, `SnapshotBegin{stream_position = k, num_maps}`, the
+  snapshot transactions as ordinary `Event` messages whose `stream_position` is
+  k, `SnapshotEnd{k, num_transactions}`, then the live events k + 1, k + 2, ...
+  A client with no map yet (before the first transaction) gets begin and end with
+  nothing between. A later plan may send another snapshot on the same stream
+  (resync): `SnapshotBegin` means "forget the map you hold".
+- **Built on the handler thread (Pitfall 8).** The handler thread builds the
+  snapshot from the session's copy and encodes it chunk by chunk (one transaction
+  alive at a time), writes it, and drops the copy. The observer thread only makes
+  the copy (O(map), once per batch of registrations) and keeps encoding each live
+  event once. Live events queued during the snapshot wait in the session queue
+  (their size is bounded in plan 03.2-05).
+- **Snapshot transactions, in this order (Pattern 2).** Per live map in ascending
+  id, every transaction carries the map id, the map's final epoch and the Atlas's
+  final active map: (1) `new_map` and the Frames in ascending id (pose, shared
+  measurement, BoW data; no parent, no observation); (2) every point slot
+  `[0, num_points())`, dead slots too: a dead slot is zero-filled and listed in
+  the transaction's `removed_points`, so the rebuilt map has the same number of
+  slots and a merge that follows the join hands out the same point ids as the
+  source (the id rule counts slots); an alive slot carries its reference distance
+  (D-18); (3) the observations, first each point's reference observation, then
+  all the others, in ascending (Frame, feature) order: a replica takes a point's
+  reference from the first observation it applies, so this reproduces the
+  reference keyframe, feature and level even when the reference is not the
+  smallest Frame; (4) the parents and the loop edges (each undirected pair once)
+  last, when every Frame exists, so a parent with a larger id is fine. An Atlas
+  with no live map yields no transaction; with no active map every transaction
+  names none.
+- **Chunks.** A snapshot transaction holds at most about 1 MiB by an estimate
+  (65 bytes per feature, 108 per point slot, 12 per observation, 16 per graph
+  edge); a single Frame larger than that is a transaction of its own. Far below
+  the 4 MB default receive limit, so a snapshot never depends on the client's
+  raised limit.
+- **Equality (D-06, D-18).** The client's `AtlasMirror` (public, out of line like
+  `MapFollower`, one thread, `MakeHandlers()` wires it to an `ObserverClient`)
+  equals the source Atlas exactly: the same live map ids and active map; per map
+  the same epoch, `num_points()` and Frame ids; per Frame the same pose,
+  measurement, BoW data, parent, children, loop edges and observation set; the
+  same alive points with equal position, normal, descriptor and `Reference`
+  (keyframe, feature, level and distance, bit for bit). Excluded are the contents
+  of dead slots and the replica's private absorption and removed-map history
+  (`tests/support/atlas_equality.h`). An earlier research note proposed leaving
+  the distance out because it depended on history; D-18 sends it, so it is
+  compared. A stream that strips data (plan 03.2-04) does not rebuild an equal
+  Atlas.
+- **Cost and limits.** One more replica in the server, plus one transient copy
+  per batch of registrations (freed when the last session of the batch has
+  written its snapshot) and `max_clients` bounds how many snapshots are built at
+  once. The whole map goes to any client that connects (D-03); exposure follows
+  D-12.
+- **SLAM's own components are unchanged.** Tracker, Mapper, LoopCloser and
+  GlobalBA still connect before `Start()` and have no late joining
+  (DEC-2026-10-10-8); LATE-01 is met for observer clients only.
 
 ## ORB Extractor Workspace (ownership audit #7, 0.7.0)
 
@@ -5410,6 +5494,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-13 | **The observer is concrete for `OrbFeatureExtractor`, gRPC and protobuf stay behind a pimpl, the namespace is `voyahslam::remote` (D-10, D-11).** (Planning decision under Claude's discretion; the user may override.) No gRPC, protobuf, libpng or turbojpeg header in a public header of `voyah_grpc`; `ObserverServer` is not a template (every codec is `.cpp` code; `Hello` carries the descriptor size for a later extractor). The namespace is not `voyahslam::grpc`: inside `namespace voyahslam` the name `grpc::Server` would resolve to it. The proto package is `voyahslam.remote.v1`, and its field numbers never mirror `events::EventType`. |
 | 2026-12-13 | **Synchronous gRPC server, one handler thread per stream; the observer thread owns the hub.** (Claude's discretion under D-02; revisit with the callback API only if clients number in the hundreds.) The observer `WorkerThread` pops the inbox, encodes each event once and pushes the same immutable message into every live session's `ConcurrentQueue`; a handler thread waits on its session's `WakeSignal` and writes. Only `ConcurrentQueue`, `WakeSignal` and atomics cross the threads (no lock). The sync API has no cancel callback, so a 100 ms ticker wakes idle sessions to notice a client that left. |
 | 2026-12-13 | **Remote wire: own field numbers, measurements by value, explicit NewFrame timestamp (D-07, D-09, D-17, D-18).** (D-07 and D-09 user decisions; numbering, the stub case and the validation rules are Claude's discretion.) Every event type has its own message with numbers fixed in the proto and independent of `EventType`, guarded by exhaustive switches and a `static_assert`; doubles cross as fixed64, bit for bit; measurements are sent whole and by value, the client interns distortion models per stream; `NewFrame.timestamp` is explicit and checked against the measurement; `MapTransaction` carries the D-18 distance columns; the decoder validates every wire size and throws `DecodeError` instead of asserting. Rejected: mirroring `EventType` numbers (they moved twice), sending each measurement once with references (deferred to the TODO). See "Wire format" in "gRPC Event Observer (voyah_grpc, Phase 3.2)". |
+| 2026-12-13 | **Observer clients join late through a snapshot of the observer's own Atlas copy (D-03, D-04, D-06, D-18; LATE-01 for this observer only).** [USER DECISION 2026-12-13: D-03 snapshot on connect, D-04 the observer's own replica, D-06 exact equality; D-18 sends the reference distance.] The observer keeps a `tracking::AtlasReplica` fed from the first transaction; the observer thread admits a registration between two whole events, copies the replica once per batch, and queues every later event into the session; the handler thread builds the snapshot chunks from the copy (`SnapshotBegin`, synthetic `MapTransaction`s with the join position, `SnapshotEnd`) and then drains the live events. The snapshot keeps dead point slots, sends references first and the graph last, and chunks at about 1 MiB; the client's `AtlasMirror` rebuilds an Atlas equal to the source, distance included. SLAM's own components keep DEC-2026-10-10-8 (connect before `Start()`). Rejected: copying the Mapper's map (a lock or a second writer), building snapshot chunks on the observer thread (stalls every client), compacting point ids in the snapshot (a later merge would diverge). See "Late joining (snapshot on connect)". | The observer sees every transaction, so its replica is the only complete one at any time; one copy per batch bounds the observer-thread cost, and the join at an event boundary gives "no gap, no duplicate" without a lock. |
 
 ## 9. Open Questions
 
