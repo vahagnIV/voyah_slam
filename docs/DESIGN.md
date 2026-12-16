@@ -842,6 +842,7 @@ reference applications:
 | `voyahslam_dataset_reader` | static lib (`examples/dataset_reader/`) | `EurocDatasetReader`, `PlaybackClock` |
 | `monocular_full_slam` | executable (`examples/full_slam/`) | cam0 → `MonocularMeasurement` → `Tracker::Track()` |
 | `binocular_full_slam` | executable (`examples/full_slam/`) | cam0+cam1 → `BinocularMeasurement` → `Tracker::Track()` |
+| `grpc_observer_monitor` | executable (`examples/grpc_observer/`; `with_grpc` builds only) | Console client of the gRPC observer (see "Remote watch" below) |
 | `dataset_reader_tests` | gtest | Synthetic-dataset tests for the reader and clock |
 
 Usage: `<app> <dataset_root> [--rate=R] [--max-frames=N]` (rate 1 = real
@@ -850,7 +851,65 @@ timings. Further options: `--show`, `--viewer`, `--trajectory_out <file>`,
 `--vocabulary <file.bin>`, `--loop_closing` (opt-in, needs the vocabulary;
 off by default, see "Loop Closing"), `--drop_frames a:b` (may repeat),
 `--keep_lost_maps`, `--max_old_maps=N`, `--reloc_max_candidates=N` (see
-"Relocalization into inactive maps").
+"Relocalization into inactive maps"), `--grpc=ADDRESS` and `--grpc_linger=S`
+(see "Remote watch" below; `with_grpc` builds only).
+
+**Remote watch (`--grpc`, REMOTE-01).** `--grpc=ADDRESS` serves the read-only
+gRPC observer stream (see "gRPC Event Observer") on ADDRESS, for example
+`127.0.0.1:50051`; `--grpc_linger=S` (default 0) keeps it serving S seconds
+after playback, so a client can finish reading. Off by default: the stream has
+no TLS and no authentication (D-12), so keep it on loopback or a trusted
+network (the server logs a warning for any other address). The wiring is the
+`MapViewer`'s: an `std::optional<remote::ObserverServer>` declared before the
+`subscriptions` vector (and the `Slam`), `Attach(slam)` before `slam.Start()`
+with the returned Subscriptions kept in that vector, `Start()` before playback
+(the app prints `gRPC observer listening on <host>:<bound port>`), and `Stop()`
+after `Slam::Stop()` and the linger (the app prints the observer's resync, gap
+and drop counts). Next to `Tracker::Track()` the app calls
+`PublishImage(frame.timestamp, ...)` for the left (and, binocular, the right)
+image: the same timestamp as the measurement, so a client matches images to
+events by it (D-13, D-17); with no image client connected that call only counts
+the image. Without the `with_grpc` build option the apps compile and link
+exactly as before (no `voyah_grpc` include; the apps get the `voyah_grpc` link
+and the `VOYAHSLAM_WITH_GRPC` definition only when the target exists, D-11) and
+`--grpc` makes them exit with status 1 and a message that names `with_grpc`,
+before the dataset is loaded: an option is never silently ignored.
+
+**`grpc_observer_monitor`** (`examples/grpc_observer/`) is the client side in
+one short file: `grpc_observer_monitor <host:port> [--stream=everything|map-and-poses|tracking]
+[--images=off|raw|png|jpeg] [--downscale=K] [--every=N] [--wait] [--seconds=S]`.
+It prints the Hello (`hello: schema 1 library <version>`), a line per 50 tracked
+frames, every 20th image (`image left 512x512 png seq 29 skipped 0`), and at the
+end the events per type and the size of the map its `AtlasMirror` rebuilt
+(`maps: N, keyframes: K, points: P`). `--wait` uses
+`ObserverClientOptions::wait_for_ready`, so the monitor may be started before the
+app; `--seconds` ends it after S seconds; unknown option values exit with status
+2 and the usage; the exit status is 0 when a Hello arrived and 1 otherwise.
+`--stream=map-and-poses` asks for `StreamOptions::MapAndPoses()` (stub
+measurements): the mirror is then a usable map of poses and points, **not an
+exact Atlas**; `tracking` selects the Tracking group only, so the mirror stays
+empty.
+
+To watch a run on another machine, keep the observer on loopback and forward
+the port over SSH (the safe default): on the SLAM machine
+`binocular_full_slam <dataset> --grpc=127.0.0.1:50051 --grpc_linger=30`, on the
+second machine `ssh -L 50051:127.0.0.1:50051 <slam-machine>` and then
+`grpc_observer_monitor 127.0.0.1:50051 --wait --images=jpeg --downscale=2`.
+
+**Manual release-gate step (real remote watch, VALIDATION manual gates, SC-3).**
+The automated tests cover the pieces and the synthetic run over loopback; the
+real thing is two machines and a dataset, so it stays a manual step before a
+release: run a Release app built with `with_grpc` as above on the SLAM machine,
+forward the port with `ssh -L 50051:127.0.0.1:50051`, run the monitor on the
+second machine with `--images=jpeg --downscale=2`, and expect the Hello line,
+growing keyframe counts at the end of the run (use a long run, or
+`--grpc_linger`, and read the final line) and image lines; the SLAM frame rate
+(`stats` at the end of the app's output) should be the same with and without the
+monitor connected. The 40-frame corridor1 smokes of the Debug apps with a waiting
+monitor on loopback (plan 03.2-09) are the automated-by-hand part of this gate:
+binocular 37 `FrameTracked`, 7 `MapTransaction`, `maps: 1, keyframes: 3,
+points: 777`; monocular with `--stream=map-and-poses --images=png --downscale=2`
+512 x 512 images of the 1024 x 1024 frames.
 
 **`EurocDatasetReader`** reads the EuRoC layout (`mav0/cam{0,1}/data.csv`,
 `data/<ns>.png`) used by EuRoC MAV and TUM-VI. Calibration: Kalibr
@@ -5895,6 +5954,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-13 | **Camera images: `PublishImage`, a second RPC, latest-only slots, an image worker, an own channel, box downscale (D-13, D-14, D-15, D-17, D-22, D-23, D-24; GRPC-05).** [USER DECISION 2026-12-13: D-13 to D-15 and D-17 images enter through the server, two streams, lossy video; D-22 to D-24 an image worker thread, the client's own channel, integer downscale default 2. The per-client skip count derived on the client from sequence gaps, the intake bound and its drop-oldest policy, the duplicate warning, and the slot mechanics are Claude's discretion.] The app calls `ObserverServer::PublishImage(timestamp, camera, image)` next to `Track()`; it copies the pixels only while an image client is connected and pushes into a bounded intake (`image_intake_capacity`, oldest dropped), a dedicated worker downscales and encodes once per distinct option set into a shared message and stores it in each client's latest-only slot per camera; `SubscribeImages` writes the slots. The client opens the stream on a second channel with its own subchannel pool. The image identity is `(timestamp bit pattern, camera)`; a repeat warns once and is still delivered. Rejected: images on the event stream (they would hold up `MapTransaction`s), a queue per image client (memory, and lag instead of loss), a per-client skip counter on the wire (it would stop one encoded message from serving every client), arbitrary target sizes (an integer factor keeps the coordinate mapping exact), image ids in the core (D-17). See "Camera images". | Video wants the opposite of the event stream: freshness over completeness. One slot per camera bounds the memory a stalled client can pin to one image per camera, and replacing in the slot keeps the worker from ever waiting. The copy on the caller's thread is what makes the app's buffer reusable on return (Pitfall 12), and doing it only for connected clients keeps `PublishImage` free for a server nobody watches. |
 | 2026-12-13 | **Image encodings and client lookups: raw, PNG and JPEG encoded once per key; `ImageStore` by timestamp (D-16, D-17; GRPC-05).** [USER DECISION 2026-12-13: D-16 the client chooses raw, PNG or JPEG; D-17 the image is found by its timestamp, with no image id in the core. The defaults (PNG level 1, JPEG quality 85, decode cap 64 MiB, store capacity 64 per camera), the encode-once key, the decode hardening and the FrameId index are Claude's discretion from the research measurements.] The image worker encodes each image once per distinct (format, PNG level or JPEG quality, effective downscale, `every_nth`) and shares the message; the client decodes under `max_image_bytes` after checking the header against the message; `ImageStore` keeps the newest images per camera by the timestamp's bit pattern and offers `ImageFor` / `ImagesFor` for the frame-bearing events, with a FrameId to timestamp index filled from `NewFrame`s. Rejected: PNG level 6 as the default (about ten times the cost of level 1 for 14 % fewer bytes, it cannot keep up at camera rate), asserting JPEG equality (it is lossy, a tolerance is the honest test), a decoder that trusts the message's size, and an image id in the core (D-17). See "Camera images". | The cost lever is the PNG level, so the default is the cheap one; a hostile or broken server must not be able to make a client allocate gigabytes or crash it through libpng's `longjmp`, so sizes are capped and checked before allocating and every libpng call is contained in plain frames. Timestamps are exact doubles end to end, so a bit-pattern key finds the image without any change to the core types. |
 | 2026-12-16 | **Observer integration tests: a real run over loopback TCP against the Tracker's replica; ballast for the slow-client stall (D-05, D-06, D-15, D-17, D-23).** [Claude's discretion within the plan: the reference is `TrackerTestAccess::Atlas` after a Tracker drain, the clients are real `ObserverClient`s over TCP, the data is synthetic.] `GrpcObserverTest.*` (label integration) compares a remote `AtlasMirror` with the Tracker's replica exactly, for a client from the start, a client that joins mid-run, and a slow client that is resynced; checks the late client's no-gap, no-duplicate adjacency from its snapshot position; times the events of a client whose image stream is stalled against `Track()` (1 s bar, measured under 30 ms); and finds images by timestamp in a real run. The slow-client test publishes ballast events (large `FrameTracked`s that the replica and the mirror ignore) during the stall, because the run's whole 4.5 MB stream is absorbed by gRPC flow control and the kernel's socket buffers whatever bound the server holds. Rejected: lowering the bound until it overflows by chance (512 bytes overflowed in one run of five), loosening the resync assertion, a server or client option that shrinks the transport buffers only for the test, and looping the sequence for more data (the SLAM would see a loop). See "Testing". | The observable promised to the user is that a remote viewer ends with the map SLAM has; comparing with the Tracker's own replica tests that, not a mock. A stall test that passes only by a race would say nothing about D-05, and the only honest way to reach the bound without a product change is traffic of realistic size. |
+| 2026-12-16 | **Example apps serve the observer with `--grpc`; console monitor example (REMOTE-01, D-10, D-11, D-13).** [Claude's discretion within the plan: option names, the monitor's output lines.] `monocular_full_slam` and `binocular_full_slam` take `--grpc=ADDRESS` and `--grpc_linger=S`; the observer is wired like the `MapViewer` and the app publishes the camera images next to `Track()` under the measurement's timestamp. The gRPC code is behind `VOYAHSLAM_WITH_GRPC`, defined only when the `voyah_grpc` target exists; without it `--grpc` exits 1 naming `with_grpc` before the dataset loads. `examples/grpc_observer/grpc_observer_monitor` is the client example (event counts, an `AtlasMirror` summary, images) and `ObserverClientOptions::wait_for_ready` lets it start before its server. Rejected: silently ignoring `--grpc` in a build without gRPC, a runtime flag that links gRPC into every app, a listening address default other than off, and a dataset-driven test of the monitor (the 40-frame smokes are the release-gate shape; a real two-machine watch stays a manual step). | The user wants to watch a running app from another process; an option that does nothing without saying so would send them hunting, and an unauthenticated stream must be an explicit opt-in on the address the user chooses. |
 
 ## 9. Open Questions
 
