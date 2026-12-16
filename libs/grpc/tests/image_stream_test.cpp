@@ -721,5 +721,39 @@ TEST(ImageStreamTest, PublishAfterStopIsIgnored) {
     EXPECT_EQ(server.stats().image_intake_pushed, 0u);
 }
 
+// A client that asks for PNG gets the image encoded on the image worker and
+// decodes it to the same pixels (D-16); the message names its format.
+TEST(ImageStreamTest, PngClientReceivesExactImage) {
+    remote::ObserverServer server;
+    server.Start();
+    remote::ImageStreamOptions options = FullResolution();
+    options.format = remote::ImageFormat::Png;
+    CollectingImageClient gray_client(server, options);
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
+
+    images::Image<uint8_t, 1> buffer(700, 500);
+    const images::Image<uint8_t, 1> view = GradientView(buffer, 20, 10, 640, 480);
+    ASSERT_GT(view.Stride(), view.Width());
+    constexpr double kTimestamp = 1520531829.251142058;
+    server.PublishImage(kTimestamp, remote::Camera::Left, view);
+
+    ASSERT_TRUE(gray_client.WaitForImages(1));
+    const auto& received = gray_client.Images();
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(received[0].format, remote::ImageFormat::Png);
+    EXPECT_EQ(std::bit_cast<uint64_t>(received[0].timestamp), std::bit_cast<uint64_t>(kTimestamp));
+    EXPECT_EQ(received[0].source_width, 640u);
+    ASSERT_TRUE((std::holds_alternative<images::Image<uint8_t, 1>>(received[0].image)));
+    EXPECT_TRUE(SamePixels(Gray(received[0]), view));
+
+    // The same for an RGB image, from a second client of the same options.
+    CollectingImageClient rgb_client(server, options);
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 2; }));
+    const auto rgb = RgbRamp(96, 64);
+    server.PublishImage(2000.0, remote::Camera::Right, rgb);
+    ASSERT_TRUE(rgb_client.WaitForImages(1));
+    ASSERT_TRUE((std::holds_alternative<images::Image<uint8_t, 3>>(rgb_client.Images()[0].image)));
+    EXPECT_TRUE(SamePixels(Rgb(rgb_client.Images()[0]), rgb));
+}
 
 }  // namespace

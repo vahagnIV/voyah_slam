@@ -62,6 +62,13 @@ struct ObserverClientOptions {
     // are atomic units that can exceed it (a loop-correction MapTransaction), so
     // the default is high. Must be positive.
     int max_receive_message_bytes = 1 << 30;
+    // Largest decoded camera image the client builds: width x height x channels.
+    // The size comes from the server's message (and, for PNG and JPEG, from the
+    // data's header), so the client checks it against this cap, and against each
+    // other, before it allocates anything; an image beyond it ends the image
+    // stream with INTERNAL (the event stream is unaffected). The default, 64 MiB,
+    // holds a 4096 x 4096 RGB image. Must be positive.
+    uint64_t max_image_bytes = uint64_t{64} << 20;
 };
 
 // A read-only subscriber: connects to an ObserverServer, subscribes to its event

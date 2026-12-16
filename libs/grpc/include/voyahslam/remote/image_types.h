@@ -33,8 +33,13 @@ struct ImageStreamOptions {
     // image smaller than the factor in either side is sent with the effective
     // factor min(k, width, height), reported in ReceivedImage::downscale.
     uint32_t downscale = 2;
-    // Raw (the default, D-16) sends the pixels as they are. The PNG and JPEG
-    // formats and their two values below are used from plan 03.2-07.
+    // Raw (the default, D-16) sends the pixels as they are; PNG is lossless and
+    // decodes to the same pixels; JPEG is lossy. The server encodes an image once
+    // per distinct set of options among its clients, on the image worker.
+    // `png_level` 0 (stored) to 9 (smallest, slowest); level 1 costs about 15 ms
+    // for a 1024 x 1024 gray image and level 6 about ten times more, so the
+    // default is 1. `jpeg_quality` 1 to 100. A value outside its range is refused
+    // with INVALID_ARGUMENT, whatever the format.
     ImageFormat format = ImageFormat::Raw;
     int png_level = 1;
     int jpeg_quality = 85;

@@ -120,7 +120,7 @@ void CheckNotEmpty(const images::Image<uint8_t, C>& image) {
 // Image options from the network: refused before anything is registered
 // (T-03.2-28). Throws std::invalid_argument naming the field. every_nth 0 means
 // every image; cameras empty means every camera; an unset downscale is the
-// default 2 (D-24).
+// default 2 (D-24); png_level 0..9 and jpeg_quality 1..100 (D-16).
 detail::ImageSessionOptions ImageOptionsFromWire(const v1::ImageStreamOptions& wire) {
     detail::ImageSessionOptions options;
     if (wire.cameras_size() > 0) {
@@ -141,9 +141,9 @@ detail::ImageSessionOptions ImageOptionsFromWire(const v1::ImageStreamOptions& w
         throw std::invalid_argument("downscale: " + std::to_string(options.downscale) +
                                     " is not in 1..16");
     }
-    // PNG and JPEG are accepted here; their encoders come with plan 03.2-07, and
-    // until then the server answers every format with raw messages (each message
-    // names the format it carries).
+    // An unset PNG level is 1 and an unset JPEG quality 85 (D-16, Pitfall 11).
+    options.png_level = wire.has_png_level() ? static_cast<int>(wire.png_level()) : 1;
+    options.jpeg_quality = wire.has_jpeg_quality() ? static_cast<int>(wire.jpeg_quality()) : 85;
     switch (wire.format()) {
         case v1::IMAGE_FORMAT_UNSPECIFIED:
         case v1::IMAGE_FORMAT_RAW:

@@ -8,6 +8,7 @@ add_library(voyah_grpc
     src/atlas_mirror.cpp
     src/event_codec.cpp
     src/event_hub.cpp
+    src/image_codec.cpp
     src/image_downscale.cpp
     src/image_hub.cpp
     src/measurement_codec.cpp
@@ -58,6 +59,9 @@ target_link_libraries(voyah_grpc
     PUBLIC voyah_slam
     PRIVATE gRPC::grpc++
     PRIVATE protobuf::libprotobuf
+    # Only src/image_codec.cpp includes the libpng and TurboJPEG headers (D-16).
+    PRIVATE PNG::PNG
+    PRIVATE libjpeg-turbo::libjpeg-turbo
 )
 
 if(VOYAHSLAM_BUILD_TESTS)

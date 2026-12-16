@@ -10,19 +10,13 @@
 #include <voyahslam/remote/stream_options.h>
 #include <voyahslam/remote/v1/slam_observer.pb.h>
 
+#include "decode_error.h"
+
 namespace voyahslam::remote::detail {
 
 // Version of the wire schema: sent in every SubscribeRequest and in Hello. The
 // server refuses a request with another value.
 inline constexpr uint32_t kSchemaVersion = 1;
-
-// Malformed wire data. A client decodes bytes from a server it does not
-// control, so it never asserts on them: it throws this and the reader ends the
-// stream.
-class DecodeError : public std::runtime_error {
-public:
-    using std::runtime_error::runtime_error;
-};
 
 // An event the codec cannot put on the wire (a distortion model class it has
 // no wire type for, a missing measurement). The observer skips the event and

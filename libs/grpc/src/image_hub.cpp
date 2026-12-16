@@ -8,6 +8,7 @@
 #include <thread>
 #include <utility>
 
+#include "image_codec.h"
 #include "image_downscale.h"
 
 namespace voyahslam::remote::detail {
@@ -33,16 +34,29 @@ struct EncodeKey {
     bool operator==(const EncodeKey&) const = default;
 };
 
-// A raw message of `pixels` (compact), the image at the effective factor
-// key.downscale of a source_width x source_height image.
+v1::ImageFormat FormatToWire(ImageFormat format) {
+    switch (format) {
+        case ImageFormat::Raw:
+            return v1::IMAGE_FORMAT_RAW;
+        case ImageFormat::Png:
+            return v1::IMAGE_FORMAT_PNG;
+        case ImageFormat::Jpeg:
+            return v1::IMAGE_FORMAT_JPEG;
+    }
+    return v1::IMAGE_FORMAT_UNSPECIFIED;
+}
+
+// The message of `pixels` (compact), the image at the effective factor
+// key.downscale of a source_width x source_height image, in the format of the
+// key. Throws std::runtime_error when an encoder fails.
 template <int C>
-ImageMessagePtr EncodeRaw(const images::Image<uint8_t, C>& pixels, const EncodeKey& key,
-                          unsigned source_width, unsigned source_height, double timestamp,
-                          Camera camera, uint64_t sequence) {
+ImageMessagePtr MakeMessage(const images::Image<uint8_t, C>& pixels, const EncodeKey& key,
+                            unsigned source_width, unsigned source_height, double timestamp,
+                            Camera camera, uint64_t sequence) {
     auto message = std::make_shared<v1::ImageMessage>();
     message->set_timestamp(timestamp);
     message->set_camera(ToWire(camera));
-    message->set_format(v1::IMAGE_FORMAT_RAW);
+    message->set_format(FormatToWire(key.format));
     message->set_width(pixels.Width());
     message->set_height(pixels.Height());
     message->set_channels(C);
@@ -51,8 +65,17 @@ ImageMessagePtr EncodeRaw(const images::Image<uint8_t, C>& pixels, const EncodeK
     message->set_sequence(sequence);
     message->set_downscale(key.downscale);
     message->set_every_nth(key.every_nth);
-    message->set_data(reinterpret_cast<const char*>(pixels.GetData()),
-                      static_cast<size_t>(pixels.Width()) * pixels.Height() * C);
+    switch (key.format) {
+        case ImageFormat::Raw:
+            message->set_data(EncodeRaw(pixels));
+            break;
+        case ImageFormat::Png:
+            message->set_data(EncodePng(pixels, key.png_level));
+            break;
+        case ImageFormat::Jpeg:
+            message->set_data(EncodeJpeg(pixels, key.jpeg_quality));
+            break;
+    }
     return message;
 }
 
@@ -63,19 +86,19 @@ uint32_t EffectiveDownscale(uint32_t requested, unsigned width, unsigned height)
     return std::max<uint32_t>(1, std::min({requested, width, height}));
 }
 
-// The message of one image for one key (raw): the downscale runs here, on the
-// image worker, never on the app's thread.
+// The message of one image for one key: the downscale and the encoding run
+// here, on the image worker, never on the app's thread.
 ImageMessagePtr Encode(const PixelBuffer& pixels, const EncodeKey& key, double timestamp,
                        Camera camera, uint64_t sequence) {
     return std::visit(
         [&](const auto& image) {
             if (key.downscale == 1) {
-                return EncodeRaw(image, key, image.Width(), image.Height(), timestamp, camera,
-                                 sequence);
+                return MakeMessage(image, key, image.Width(), image.Height(), timestamp, camera,
+                                   sequence);
             }
             const auto reduced = BoxDownscale(image, key.downscale);
-            return EncodeRaw(reduced, key, image.Width(), image.Height(), timestamp, camera,
-                             sequence);
+            return MakeMessage(reduced, key, image.Width(), image.Height(), timestamp, camera,
+                               sequence);
         },
         pixels);
 }
@@ -270,16 +293,27 @@ void ImageHub::FanOut(const Intake& image) {
         const auto [width, height] = std::visit(
             [](const auto& pixels) { return std::pair<unsigned, unsigned>(pixels.Width(), pixels.Height()); },
             image.pixels);
+        // Only the option of the chosen format is part of the key, so raw clients
+        // with different PNG levels still share one message.
         const EncodeKey key{options.format, EffectiveDownscale(options.downscale, width, height),
-                            options.every_nth, options.png_level, options.jpeg_quality};
+                            options.every_nth,
+                            options.format == ImageFormat::Png ? options.png_level : 0,
+                            options.format == ImageFormat::Jpeg ? options.jpeg_quality : 0};
         auto known = std::ranges::find(encoded, key, &Encoded::key);
         if (known == encoded.end()) {
-            ImageMessagePtr message =
-                Encode(image.pixels, key, image.timestamp, image.camera, image.sequence);
-            encodes_.fetch_add(1, std::memory_order_acq_rel);
+            ImageMessagePtr message;
+            try {
+                message = Encode(image.pixels, key, image.timestamp, image.camera, image.sequence);
+                encodes_.fetch_add(1, std::memory_order_acq_rel);
+            } catch (const std::exception& error) {
+                // An encoder failure costs these clients this image, never the
+                // worker (and with it every other client).
+                log_->error("ObserverServer: encoding an image failed: {}", error.what());
+            }
             encoded.push_back({key, std::move(message)});
             known = std::prev(encoded.end());
         }
+        if (!known->message) continue;
         // Latest-only: whatever the handler has not taken yet is replaced.
         if (session->slots[camera_index].exchange(known->message, std::memory_order_acq_rel)) {
             replaced_.fetch_add(1, std::memory_order_acq_rel);

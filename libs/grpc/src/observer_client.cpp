@@ -9,14 +9,17 @@
 #include <cstring>
 #include <exception>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <voyahslam/errors.h>
 #include <voyahslam/logging/logger.h>
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 
 #include "event_codec.h"
+#include "image_codec.h"
 #include "measurement_codec.h"
 #include "observer_server_impl.h"
 #include "stream_options_wire.h"
@@ -31,6 +34,10 @@ void ValidateOptions(const ObserverClientOptions& options) {
     if (options.max_receive_message_bytes <= 0) {
         throw std::invalid_argument(
             "voyahslam::remote::ObserverClient: max_receive_message_bytes must be positive");
+    }
+    if (options.max_image_bytes == 0) {
+        throw std::invalid_argument(
+            "voyahslam::remote::ObserverClient: max_image_bytes must be positive");
     }
 }
 
@@ -77,12 +84,14 @@ v1::ImageStreamOptions ImageOptionsToWire(const ImageStreamOptions& options) {
     return wire;
 }
 
-// Rebuilds one raw image from the wire. The sizes come from the network: the
-// byte count is checked in 64 bits against the data that arrived before any
-// pixel buffer is allocated, so a message cannot make the client allocate more
-// than it received (T-03.2-29). Throws detail::DecodeError.
-ReceivedImage DecodeRawImage(const v1::ImageMessage& message,
-                             std::array<std::optional<uint64_t>, 2>& previous_sequence) {
+// Rebuilds one image from the wire. The sizes and the compressed data come from
+// the network: the decoded size is capped (limits.max_image_bytes) and checked
+// against the message, and for PNG and JPEG against the data's own header,
+// before any pixel buffer is allocated (T-03.2-29, T-03.2-31). Throws
+// detail::DecodeError.
+ReceivedImage DecodeImage(const v1::ImageMessage& message,
+                          std::array<std::optional<uint64_t>, 2>& previous_sequence,
+                          const detail::DecodeLimits& limits) {
     Camera camera = Camera::Left;
     switch (message.camera()) {
         case v1::CAMERA_LEFT:
@@ -95,9 +104,21 @@ ReceivedImage DecodeRawImage(const v1::ImageMessage& message,
             throw detail::DecodeError("ImageMessage: unknown camera " +
                                       std::to_string(static_cast<int>(message.camera())));
     }
-    if (message.format() != v1::IMAGE_FORMAT_RAW) {
-        throw detail::DecodeError("ImageMessage: format " + std::to_string(static_cast<int>(message.format())) +
-                                  " is not supported by this client");
+    ImageFormat format = ImageFormat::Raw;
+    switch (message.format()) {
+        case v1::IMAGE_FORMAT_RAW:
+            format = ImageFormat::Raw;
+            break;
+        case v1::IMAGE_FORMAT_PNG:
+            format = ImageFormat::Png;
+            break;
+        case v1::IMAGE_FORMAT_JPEG:
+            format = ImageFormat::Jpeg;
+            break;
+        default:
+            throw detail::DecodeError("ImageMessage: format " +
+                                      std::to_string(static_cast<int>(message.format())) +
+                                      " is not supported by this client");
     }
     const uint32_t channels = message.channels();
     if (channels != 1 && channels != 3) {
@@ -106,17 +127,6 @@ ReceivedImage DecodeRawImage(const v1::ImageMessage& message,
     }
     const uint32_t width = message.width();
     const uint32_t height = message.height();
-    if (width == 0 || height == 0) {
-        throw detail::DecodeError("ImageMessage: empty image");
-    }
-    const uint64_t pixel_count = uint64_t{width} * height;  // fits: two 32-bit values
-    // Bounded before it is multiplied by the channels, so the product cannot wrap.
-    if (pixel_count > (uint64_t{1} << 40) || pixel_count * channels != message.data().size()) {
-        throw detail::DecodeError("ImageMessage: " + std::to_string(width) + "x" +
-                                  std::to_string(height) + "x" + std::to_string(channels) +
-                                  " does not match " + std::to_string(message.data().size()) +
-                                  " bytes of data");
-    }
 
     ReceivedImage received;
     received.timestamp = message.timestamp();
@@ -125,7 +135,28 @@ ReceivedImage DecodeRawImage(const v1::ImageMessage& message,
     received.downscale = std::max<uint32_t>(message.downscale(), 1);
     received.source_width = message.source_width();
     received.source_height = message.source_height();
-    received.format = ImageFormat::Raw;
+    received.format = format;
+
+    const std::span<const uint8_t> data(
+        reinterpret_cast<const uint8_t*>(message.data().data()), message.data().size());
+    const auto decode = [&](auto channel_tag) {
+        constexpr int C = decltype(channel_tag)::value;
+        switch (format) {
+            case ImageFormat::Raw:
+                return detail::DecodeRaw<C>(data, width, height, limits);
+            case ImageFormat::Png:
+                return detail::DecodePng<C>(data, width, height, limits);
+            case ImageFormat::Jpeg:
+                return detail::DecodeJpeg<C>(data, width, height, limits);
+        }
+        throw detail::DecodeError("ImageMessage: unknown format");
+    };
+    if (channels == 1) {
+        received.image = decode(std::integral_constant<int, 1>{});
+    } else {
+        received.image = decode(std::integral_constant<int, 3>{});
+    }
+
     // Images this stream skipped since the previous one of the camera: the gaps
     // of `sequence`, in steps of every_nth.
     std::optional<uint64_t>& previous = previous_sequence[static_cast<size_t>(camera)];
@@ -135,16 +166,6 @@ ReceivedImage DecodeRawImage(const v1::ImageMessage& message,
         received.skipped_before = static_cast<uint32_t>(std::min<uint64_t>(skipped, UINT32_MAX));
     }
     previous = message.sequence();
-
-    if (channels == 1) {
-        images::Image<uint8_t, 1> pixels(width, height);
-        std::memcpy(pixels.GetData(), message.data().data(), message.data().size());
-        received.image = std::move(pixels);
-    } else {
-        images::Image<uint8_t, 3> pixels(width, height);
-        std::memcpy(pixels.GetData(), message.data().data(), message.data().size());
-        received.image = std::move(pixels);
-    }
     return received;
 }
 
@@ -158,6 +179,7 @@ struct ObserverClient::Impl {
     std::unique_ptr<v1::SlamObserver::Stub> image_stub;
     ImageHandlers image_handlers;
     ImageStreamOptions image_options;
+    uint64_t max_image_bytes = 0;
     std::unique_ptr<grpc::ClientContext> image_context;
     std::thread image_reader;
     std::atomic<std::thread::id> image_reader_id{};
@@ -207,12 +229,13 @@ void ObserverClient::Impl::ImageReadLoop() {
         image_stub->SubscribeImages(image_context.get(), request);
 
     std::array<std::optional<uint64_t>, 2> previous_sequence;
+    const detail::DecodeLimits limits{max_image_bytes};
     bool failed = false;
     StreamStatus failure;
     v1::ImageMessage message;
     while (stream->Read(&message)) {
         try {
-            ReceivedImage image = DecodeRawImage(message, previous_sequence);
+            ReceivedImage image = DecodeImage(message, previous_sequence, limits);
             if (image_handlers.on_image) image_handlers.on_image(std::move(image));
         } catch (const std::exception& error) {
             failed = true;
@@ -317,6 +340,7 @@ ObserverClient::ObserverClient(ObserverClientOptions options) : impl_(std::make_
         throw std::invalid_argument("voyahslam::remote::ObserverClient: target must not be empty");
     }
     ValidateOptions(options);
+    impl_->max_image_bytes = options.max_image_bytes;
     impl_->channel = grpc::CreateCustomChannel(options.target, grpc::InsecureChannelCredentials(),
                                                ChannelArgs(options));
     impl_->stub = v1::SlamObserver::NewStub(impl_->channel);
@@ -328,6 +352,7 @@ ObserverClient::ObserverClient(ObserverClientOptions options) : impl_(std::make_
 ObserverClient::ObserverClient(ObserverServer& server, ObserverClientOptions options)
     : impl_(std::make_unique<Impl>()) {
     ValidateOptions(options);
+    impl_->max_image_bytes = options.max_image_bytes;
     ObserverServer::Impl& server_impl = *server.impl_;
     if (server_impl.lifecycle.load(std::memory_order_acquire) !=
             ObserverServer::Impl::Lifecycle::Started ||
