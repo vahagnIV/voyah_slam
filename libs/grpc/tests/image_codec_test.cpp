@@ -4,7 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <random>
 #include <span>
@@ -130,6 +132,83 @@ TEST(ImageCodecTest, RawRoundTripsExact) {
 TEST(ImageCodecTest, PngRoundTripsExact) {
     RoundTripAll<1>();
     RoundTripAll<3>();
+}
+
+template <int C>
+double MeanAbsError(const images::Image<uint8_t, C>& a, const images::Image<uint8_t, C>& b,
+                    int* max_error) {
+    double sum = 0.0;
+    *max_error = 0;
+    for (unsigned y = 0; y < a.Height(); ++y) {
+        for (unsigned x = 0; x < a.Width(); ++x) {
+            for (int c = 0; c < C; ++c) {
+                const int difference = std::abs(int{a.At(y, x, c)} - int{b.At(y, x, c)});
+                sum += difference;
+                *max_error = std::max(*max_error, difference);
+            }
+        }
+    }
+    return sum / (static_cast<double>(a.Width()) * a.Height() * C);
+}
+
+template <int C>
+void ExpectJpegTolerance() {
+    const auto source = SmoothImage<C>(128, 96);
+    const detail::DecodeLimits limits;
+    const std::string at_90 = detail::EncodeJpeg(source, 90);
+    const std::string at_100 = detail::EncodeJpeg(source, 100);
+    const auto decoded_90 = detail::DecodeJpeg<C>(Bytes(at_90), 128, 96, limits);
+    const auto decoded_100 = detail::DecodeJpeg<C>(Bytes(at_100), 128, 96, limits);
+    int max_90 = 0;
+    int max_100 = 0;
+    const double mean_90 = MeanAbsError(source, decoded_90, &max_90);
+    const double mean_100 = MeanAbsError(source, decoded_100, &max_100);
+    EXPECT_LT(mean_90, 2.0) << "C=" << C;
+    EXPECT_LT(max_90, 40) << "C=" << C;
+    EXPECT_LT(mean_100, mean_90) << "C=" << C;
+    EXPECT_GT(at_100.size(), at_90.size()) << "C=" << C;
+    // A strided view encodes the same pixels as its compact copy.
+    images::Image<uint8_t, C> parent(150, 110);
+    for (unsigned y = 0; y < 110; ++y) {
+        for (unsigned x = 0; x < 150; ++x) {
+            for (int c = 0; c < C; ++c) parent.Set(y, x, c, static_cast<uint8_t>(x + 2 * y + c));
+        }
+    }
+    const images::Image<uint8_t, C> view(parent, 9, 7, 128, 96);
+    images::Image<uint8_t, C> compact(128, 96);
+    view.CopyTo(compact);
+    EXPECT_EQ(detail::EncodeJpeg(view, 90), detail::EncodeJpeg(compact, 90));
+}
+
+TEST(ImageCodecTest, JpegWithinTolerance) {
+    ExpectJpegTolerance<1>();
+    ExpectJpegTolerance<3>();
+}
+
+template <int C>
+void ExpectPngLevels() {
+    // Structured with a little noise: it compresses, and more at higher levels.
+    auto source = SmoothImage<C>(160, 120);
+    std::mt19937 random(3);
+    for (unsigned y = 0; y < source.Height(); ++y) {
+        for (unsigned x = 0; x < source.Width(); ++x) {
+            source.Set(y, x, 0, static_cast<uint8_t>(source.At(y, x, 0) ^ (random() % 4)));
+        }
+    }
+    const detail::DecodeLimits limits;
+    const std::string level_0 = detail::EncodePng(source, 0);
+    const std::string level_1 = detail::EncodePng(source, 1);
+    const std::string level_9 = detail::EncodePng(source, 9);
+    EXPECT_GT(level_0.size(), level_1.size()) << "C=" << C;
+    EXPECT_LE(level_9.size(), level_1.size()) << "C=" << C;
+    for (const std::string* encoded : {&level_0, &level_1, &level_9}) {
+        EXPECT_TRUE(SamePixels(source, detail::DecodePng<C>(Bytes(*encoded), 160, 120, limits)));
+    }
+}
+
+TEST(ImageCodecTest, PngLevelChangesSizeNotPixels) {
+    ExpectPngLevels<1>();
+    ExpectPngLevels<3>();
 }
 
 }  // namespace

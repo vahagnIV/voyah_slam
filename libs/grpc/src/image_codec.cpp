@@ -297,17 +297,122 @@ images::Image<uint8_t, C> DecodePng(std::span<const uint8_t> data, uint32_t widt
 }
 
 // ---------------------------------------------------------------------------
-// JPEG.
+// JPEG (TurboJPEG 3). The library reports errors by return value (it contains
+// its own longjmp), so only the handle and the compressed buffer need an owner.
+
+namespace {
+
+class TurboHandle {
+public:
+    explicit TurboHandle(int init_type) : handle_(tj3Init(init_type)) {}
+    ~TurboHandle() { tj3Destroy(handle_); }  // null is allowed
+    TurboHandle(const TurboHandle&) = delete;
+    TurboHandle& operator=(const TurboHandle&) = delete;
+
+    [[nodiscard]] tjhandle get() const { return handle_; }
+    [[nodiscard]] std::string Error() const {
+        return handle_ != nullptr ? tj3GetErrorStr(handle_) : "could not create a TurboJPEG instance";
+    }
+
+private:
+    tjhandle handle_;
+};
+
+// The buffer tj3Compress8 allocates.
+class TurboBuffer {
+public:
+    TurboBuffer() = default;
+    ~TurboBuffer() { tj3Free(data_); }
+    TurboBuffer(const TurboBuffer&) = delete;
+    TurboBuffer& operator=(const TurboBuffer&) = delete;
+
+    unsigned char** out() { return &data_; }
+    [[nodiscard]] const unsigned char* data() const { return data_; }
+
+private:
+    unsigned char* data_ = nullptr;
+};
+
+}  // namespace
 
 template <int C>
-std::string EncodeJpeg(const images::Image<uint8_t, C>&, int) {
-    throw std::runtime_error("JPEG encoding is not available yet");
+std::string EncodeJpeg(const images::Image<uint8_t, C>& image, int quality) {
+    if (quality < 1 || quality > 100) {
+        throw std::invalid_argument("EncodeJpeg: quality " + std::to_string(quality) +
+                                    " is not in 1..100");
+    }
+    if (image.Width() == 0 || image.Height() == 0) {
+        throw std::invalid_argument("EncodeJpeg: the image is empty");
+    }
+    constexpr auto kMax = static_cast<unsigned>(std::numeric_limits<int>::max());
+    if (image.Width() > kMax || image.Height() > kMax || image.Stride() > kMax / C) {
+        throw std::runtime_error("JPEG encode: the image is too large");
+    }
+    TurboHandle handle(TJINIT_COMPRESS);
+    if (handle.get() == nullptr) throw std::runtime_error("JPEG encode: " + handle.Error());
+    // Gray stays gray; RGB uses the usual 4:2:0 chroma subsampling.
+    if (tj3Set(handle.get(), TJPARAM_QUALITY, quality) != 0 ||
+        tj3Set(handle.get(), TJPARAM_SUBSAMP, C == 1 ? TJSAMP_GRAY : TJSAMP_420) != 0) {
+        throw std::runtime_error("JPEG encode: " + handle.Error());
+    }
+    TurboBuffer buffer;
+    size_t size = 0;
+    // The rows are read in place: the pitch is the view's row length in bytes.
+    if (tj3Compress8(handle.get(), RowOf(image, 0), static_cast<int>(image.Width()),
+                     static_cast<int>(image.Stride() * C), static_cast<int>(image.Height()),
+                     C == 1 ? TJPF_GRAY : TJPF_RGB, buffer.out(), &size) != 0) {
+        throw std::runtime_error("JPEG encode: " + handle.Error());
+    }
+    return std::string(reinterpret_cast<const char*>(buffer.data()), size);
 }
 
 template <int C>
-images::Image<uint8_t, C> DecodeJpeg(std::span<const uint8_t>, uint32_t, uint32_t,
-                                     const DecodeLimits&) {
-    throw DecodeError("JPEG decoding is not available yet");
+images::Image<uint8_t, C> DecodeJpeg(std::span<const uint8_t> data, uint32_t width,
+                                     uint32_t height, const DecodeLimits& limits) {
+    CheckDecodedSize(width, height, C, limits, "JPEG");
+    if (data.empty()) throw DecodeError("JPEG: no data");
+    TurboHandle handle(TJINIT_DECOMPRESS);
+    if (handle.get() == nullptr) throw DecodeError("JPEG: " + handle.Error());
+    // Corrupt data is an error, not a half-decoded image, and a progressive
+    // file cannot make the decoder run through an endless list of scans.
+    if (tj3Set(handle.get(), TJPARAM_STOPONWARNING, 1) != 0 ||
+        tj3Set(handle.get(), TJPARAM_SCANLIMIT, 100) != 0) {
+        throw DecodeError("JPEG: " + handle.Error());
+    }
+    // The header first: no pixel buffer exists yet.
+    if (tj3DecompressHeader(handle.get(), data.data(), data.size()) != 0) {
+        throw DecodeError("JPEG header: " + handle.Error());
+    }
+    const int header_width = tj3Get(handle.get(), TJPARAM_JPEGWIDTH);
+    const int header_height = tj3Get(handle.get(), TJPARAM_JPEGHEIGHT);
+    if (header_width <= 0 || header_height <= 0) throw DecodeError("JPEG header: empty image");
+    CheckDecodedSize(static_cast<uint32_t>(header_width), static_cast<uint32_t>(header_height), C,
+                     limits, "JPEG header");
+    if (static_cast<uint32_t>(header_width) != width ||
+        static_cast<uint32_t>(header_height) != height) {
+        throw DecodeError("JPEG: the header says " + std::to_string(header_width) + "x" +
+                          std::to_string(header_height) + ", the message says " +
+                          std::to_string(width) + "x" + std::to_string(height));
+    }
+    const int precision = tj3Get(handle.get(), TJPARAM_PRECISION);
+    if (precision != 8) {
+        throw DecodeError("JPEG: " + std::to_string(precision) +
+                          " bits per sample is not supported (8 only)");
+    }
+    const int colorspace = tj3Get(handle.get(), TJPARAM_COLORSPACE);
+    const bool is_gray = colorspace == TJCS_GRAY;
+    const bool is_color = colorspace == TJCS_YCbCr || colorspace == TJCS_RGB;
+    if ((C == 1 && !is_gray) || (C == 3 && !is_color)) {
+        throw DecodeError("JPEG: color space " + std::to_string(colorspace) + " does not match " +
+                          std::to_string(C) + " channel(s)");
+    }
+
+    images::Image<uint8_t, C> image(width, height);
+    if (tj3Decompress8(handle.get(), data.data(), data.size(), image.GetData(),
+                       static_cast<int>(width * C), C == 1 ? TJPF_GRAY : TJPF_RGB) != 0) {
+        throw DecodeError("JPEG: " + handle.Error());
+    }
+    return image;
 }
 
 // ---------------------------------------------------------------------------

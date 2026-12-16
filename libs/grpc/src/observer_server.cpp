@@ -141,9 +141,20 @@ detail::ImageSessionOptions ImageOptionsFromWire(const v1::ImageStreamOptions& w
         throw std::invalid_argument("downscale: " + std::to_string(options.downscale) +
                                     " is not in 1..16");
     }
-    // An unset PNG level is 1 and an unset JPEG quality 85 (D-16, Pitfall 11).
-    options.png_level = wire.has_png_level() ? static_cast<int>(wire.png_level()) : 1;
-    options.jpeg_quality = wire.has_jpeg_quality() ? static_cast<int>(wire.jpeg_quality()) : 85;
+    // The PNG level and the JPEG quality are checked whatever the format, so a
+    // request with a nonsense value is refused rather than silently ignored; an
+    // unset one takes the default (PNG level 1, JPEG quality 85, D-16).
+    const uint32_t png_level = wire.has_png_level() ? wire.png_level() : 1;
+    if (png_level > 9) {
+        throw std::invalid_argument("png_level: " + std::to_string(png_level) + " is not in 0..9");
+    }
+    options.png_level = static_cast<int>(png_level);
+    const uint32_t jpeg_quality = wire.has_jpeg_quality() ? wire.jpeg_quality() : 85;
+    if (jpeg_quality < 1 || jpeg_quality > 100) {
+        throw std::invalid_argument("jpeg_quality: " + std::to_string(jpeg_quality) +
+                                    " is not in 1..100");
+    }
+    options.jpeg_quality = static_cast<int>(jpeg_quality);
     switch (wire.format()) {
         case v1::IMAGE_FORMAT_UNSPECIFIED:
         case v1::IMAGE_FORMAT_RAW:

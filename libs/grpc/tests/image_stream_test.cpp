@@ -27,6 +27,7 @@
 #include <voyahslam/remote/observer_server.h>
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 
+#include "image_codec.h"
 #include "image_downscale.h"
 #include "image_hub.h"
 
@@ -754,6 +755,187 @@ TEST(ImageStreamTest, PngClientReceivesExactImage) {
     ASSERT_TRUE(rgb_client.WaitForImages(1));
     ASSERT_TRUE((std::holds_alternative<images::Image<uint8_t, 3>>(rgb_client.Images()[0].image)));
     EXPECT_TRUE(SamePixels(Rgb(rgb_client.Images()[0]), rgb));
+}
+
+
+// A PNG or JPEG client gets the image encoded once per distinct option set, not
+// once per client (D-16): clients PNG-1, PNG-1 and JPEG-85 make two encodes per
+// image. Raw clients share one message whatever PNG level they carry.
+TEST(ImageStreamTest, EncodeOncePerImageKey) {
+    remote::detail::ImageHub hub(remote::detail::ImageHubOptions{.intake_capacity = 16});
+    hub.Start();
+    remote::detail::ImageSessionOptions png;
+    png.downscale = 1;
+    png.format = remote::ImageFormat::Png;
+    png.png_level = 1;
+    remote::detail::ImageSessionOptions jpeg = png;
+    jpeg.format = remote::ImageFormat::Jpeg;
+    jpeg.jpeg_quality = 85;
+    const auto first = hub.Register(png);
+    const auto second = hub.Register(png);
+    const auto third = hub.Register(jpeg);  // last: its slot is filled after the others
+
+    const auto image = Ramp(64, 48);
+    for (int i = 0; i < 10; ++i) hub.Publish(100.0 + i, remote::Camera::Left, image);
+    // The last session is served last, so its slot holding the last image means
+    // that image is fully fanned out.
+    const auto last_done = [&] {
+        const auto message = third->slots[0].load();
+        return message && message->timestamp() == 109.0;
+    };
+    ASSERT_TRUE(WaitUntil(last_done));
+    EXPECT_EQ(hub.encodes_for_testing(), 20u);
+    EXPECT_EQ(first->slots[0].load()->format(), v1::IMAGE_FORMAT_PNG);
+    EXPECT_EQ(third->slots[0].load()->format(), v1::IMAGE_FORMAT_JPEG);
+    // The two PNG clients hold the very same message.
+    EXPECT_EQ(first->slots[0].load().get(), second->slots[0].load().get());
+    EXPECT_NE(first->slots[0].load().get(), third->slots[0].load().get());
+    hub.Stop();
+
+    // Different PNG levels are different keys; raw ignores the level.
+    remote::detail::ImageHub levels;
+    levels.Start();
+    remote::detail::ImageSessionOptions level_1 = png;
+    remote::detail::ImageSessionOptions level_9 = png;
+    level_9.png_level = 9;
+    remote::detail::ImageSessionOptions raw_1 = level_1;
+    raw_1.format = remote::ImageFormat::Raw;
+    remote::detail::ImageSessionOptions raw_9 = raw_1;
+    raw_9.png_level = 9;
+    const auto a = levels.Register(level_1);
+    const auto b = levels.Register(level_9);
+    const auto c = levels.Register(raw_1);
+    const auto d = levels.Register(raw_9);
+    levels.Publish(1.0, remote::Camera::Left, image);
+    ASSERT_TRUE(WaitUntil([&] { return d->slots[0].load() != nullptr; }));
+    EXPECT_EQ(levels.encodes_for_testing(), 3u);  // PNG-1, PNG-9, raw
+    EXPECT_EQ(c->slots[0].load().get(), d->slots[0].load().get());
+    EXPECT_NE(a->slots[0].load().get(), b->slots[0].load().get());
+    levels.Stop();
+}
+
+// png_level 0..9 and jpeg_quality 1..100; anything else is refused before the
+// session is registered, whatever the format.
+TEST(ImageStreamTest, CodecOptionBoundsAreChecked) {
+    remote::ObserverServerOptions server_options;
+    server_options.max_image_clients = 16;  // the four accepted clients and the refused ones
+    remote::ObserverServer server(server_options);
+    server.Start();
+    const auto options_of = [](remote::ImageFormat format, int png_level, int jpeg_quality) {
+        remote::ImageStreamOptions options;
+        options.format = format;
+        options.png_level = png_level;
+        options.jpeg_quality = jpeg_quality;
+        return options;
+    };
+    CollectingImageClient level_0(server, options_of(remote::ImageFormat::Png, 0, 85));
+    CollectingImageClient level_9(server, options_of(remote::ImageFormat::Png, 9, 85));
+    CollectingImageClient quality_1(server, options_of(remote::ImageFormat::Jpeg, 1, 1));
+    CollectingImageClient quality_100(server, options_of(remote::ImageFormat::Jpeg, 1, 100));
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 4; }));
+
+    struct Bad {
+        remote::ImageStreamOptions options;
+        const char* field;
+    };
+    const std::vector<Bad> bad = {
+        {options_of(remote::ImageFormat::Png, 10, 85), "png_level"},
+        {options_of(remote::ImageFormat::Png, -1, 85), "png_level"},
+        {options_of(remote::ImageFormat::Jpeg, 1, 0), "jpeg_quality"},
+        {options_of(remote::ImageFormat::Jpeg, 1, 101), "jpeg_quality"},
+        {options_of(remote::ImageFormat::Raw, 10, 85), "png_level"},
+    };
+    for (const Bad& entry : bad) {
+        CollectingImageClient refused(server, entry.options);
+        ASSERT_TRUE(refused.WaitForClosed()) << entry.field;
+        EXPECT_EQ(refused.status().code, static_cast<int>(grpc::StatusCode::INVALID_ARGUMENT))
+            << entry.field;
+        EXPECT_NE(refused.status().message.find(entry.field), std::string::npos)
+            << refused.status().message;
+    }
+    EXPECT_EQ(server.stats().image_clients, 4u);
+    EXPECT_FALSE(level_0.closed());
+    EXPECT_FALSE(level_9.closed());
+    EXPECT_FALSE(quality_1.closed());
+    EXPECT_FALSE(quality_100.closed());
+}
+
+// A request that sets neither value gets PNG level 1 and JPEG quality 85: the
+// bytes of the message are those of the encoders at those values.
+TEST(ImageStreamTest, UnsetCodecOptionsTakeDefaults) {
+    remote::ObserverServer server;
+    server.Start();
+    const auto stub = v1::SlamObserver::NewStub(grpc::CreateChannel(
+        "127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+    const auto image = RgbRamp(80, 60);
+    for (const v1::ImageFormat format : {v1::IMAGE_FORMAT_PNG, v1::IMAGE_FORMAT_JPEG}) {
+        v1::ImageSubscribeRequest request;
+        request.set_schema_version(1);
+        request.mutable_options()->set_downscale(1);
+        request.mutable_options()->set_format(format);
+        grpc::ClientContext context;
+        // A server that never answers fails the test instead of hanging it.
+        context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+        auto reader = stub->SubscribeImages(&context, request);
+        const uint32_t before = server.stats().image_clients;
+        ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == before + 1; }));
+        server.PublishImage(5.0, remote::Camera::Left, image);
+        v1::ImageMessage message;
+        ASSERT_TRUE(reader->Read(&message)) << "no image for format " << format;
+        EXPECT_EQ(message.format(), format);
+        EXPECT_EQ(message.data(), format == v1::IMAGE_FORMAT_PNG
+                                      ? remote::detail::EncodePng(image, 1)
+                                      : remote::detail::EncodeJpeg(image, 85));
+        context.TryCancel();
+        while (reader->Read(&message)) {
+        }
+        reader->Finish();
+        ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == before; }));
+    }
+}
+
+// An image beyond max_image_bytes ends the image stream with INTERNAL and only
+// that: the event stream of the same client keeps running. A bound of 0 is a
+// usage error.
+TEST(ImageStreamTest, OversizeImageEndsOnlyTheImageStream) {
+    EXPECT_THROW(remote::ObserverClient(remote::ObserverClientOptions{.target = "127.0.0.1:1",
+                                                                      .max_image_bytes = 0}),
+                 std::invalid_argument);
+
+    remote::ObserverServer server;
+    server.Start();
+    for (const remote::ImageFormat format :
+         {remote::ImageFormat::Raw, remote::ImageFormat::Png, remote::ImageFormat::Jpeg}) {
+        remote::ObserverClient client(server, remote::ObserverClientOptions{.max_image_bytes = 1000});
+        std::atomic<bool> events_closed{false};
+        std::atomic<bool> images_closed{false};
+        std::atomic<size_t> images_received{0};
+        remote::StreamStatus image_status;
+        remote::EventHandlers event_handlers;
+        event_handlers.on_closed = [&](const remote::StreamStatus&) { events_closed.store(true); };
+        remote::ImageHandlers image_handlers;
+        image_handlers.on_image = [&](remote::ReceivedImage&&) { images_received.fetch_add(1); };
+        image_handlers.on_closed = [&](const remote::StreamStatus& status) {
+            image_status = status;
+            images_closed.store(true);
+        };
+        client.Subscribe(std::move(event_handlers));
+        remote::ImageStreamOptions options = FullResolution();
+        options.format = format;
+        client.SubscribeImages(std::move(image_handlers), options);
+        ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients >= 1; }));
+
+        server.PublishImage(1.0, remote::Camera::Left, Ramp(16, 8));    // 128 bytes: fine
+        server.PublishImage(2.0, remote::Camera::Left, Ramp(64, 48));   // 3072 bytes: beyond
+        ASSERT_TRUE(WaitUntil([&] { return images_closed.load(); }));
+        EXPECT_EQ(image_status.code, static_cast<int>(grpc::StatusCode::INTERNAL));
+        EXPECT_NE(image_status.message.find("max_image_bytes"), std::string::npos)
+            << image_status.message;
+        EXPECT_LE(images_received.load(), 1u);
+        EXPECT_FALSE(events_closed.load());
+        client.Stop();
+        ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 0; }));
+    }
 }
 
 }  // namespace
