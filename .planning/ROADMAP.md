@@ -282,7 +282,7 @@ Plans:
   3. A client that connects mid-run first receives a full-map snapshot of the Atlas (all live maps, active map), then the live events; its rebuilt Atlas ends equal to the Tracker's replica (a test compares them). A client that falls too far behind is brought back in sync by a new snapshot, not disconnected; slow clients never stall SLAM.
   4. What is sent is configurable per client (default everything, including measurements, descriptors and BoW); several clients at once; `check_all` green.
 
-**Plans:** 4/10 plans executed
+**Plans:** 5/10 plans executed
 **Notes**: One-way only (SLAM to listeners); remote components publishing back into SLAM, a remote viewer app and other languages' clients are later work (the .proto allows them). User decisions 2026-12-13.
 
 Plans:
@@ -299,7 +299,7 @@ Plans:
 - [x] 03.2-04-PLAN.md — per-client options: types and source groups, payload omits with timestamp stubs, encode once per key, map-and-poses preset
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 03.2-05-PLAN.md — slow clients: byte-bounded queues, snapshot resync, Gap for live-only clients, stats, stop under stall
+- [x] 03.2-05-PLAN.md — slow clients: byte-bounded queues, snapshot resync, Gap for live-only clients, stats, stop under stall
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 03.2-06-PLAN.md — camera images: PublishImage, SubscribeImages on the client's own channel, image worker, latest-only, every Nth, box downscale (default 2)
