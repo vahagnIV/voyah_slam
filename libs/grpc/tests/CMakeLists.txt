@@ -8,6 +8,7 @@ voyah_add_test_binary(voyah_grpc_tests
         observer_server_test.cpp
         session_fan_out_test.cpp
         snapshot_test.cpp
+        stream_options_test.cpp
     LIBS
         voyah_grpc
         voyah_test_support

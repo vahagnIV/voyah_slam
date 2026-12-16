@@ -35,9 +35,12 @@ namespace voyahslam::remote {
 // before it. atlas() and Snapshot() read the Atlas itself and belong to the
 // thread that runs the three, or to any thread once the client is stopped.
 //
-// A stream with options that strip data (a stream without measurements, or
-// without descriptors) does not rebuild an equal Atlas; the mirror needs the
-// full stream.
+// A stream with options that strip data (StreamOptions with any omit flag set,
+// such as MapAndPoses(), or without MapTransaction) does not rebuild an equal
+// Atlas: Frames stripped to stubs have no features, so their observations are
+// skipped, and omitted descriptors are zeros. Equality holds for the default
+// options (every type, full payload); a mirror of a light stream is still a
+// usable map of poses and points.
 //
 // Every member is defined in atlas_mirror.cpp, not in this header, so that an
 // app built at -O0 instantiates none of the replica code (the MapFollower

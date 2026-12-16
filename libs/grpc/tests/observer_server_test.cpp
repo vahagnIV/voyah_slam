@@ -69,9 +69,10 @@ public:
         Start(mirror, std::move(options));
     }
     explicit CollectingClient(remote::ObserverClientOptions options,
-                              remote::StreamOptions stream_options = remote::StreamOptions::Everything())
+                              remote::StreamOptions stream_options = remote::StreamOptions::Everything(),
+                              remote::AtlasMirror* mirror = nullptr)
         : client_(std::move(options)) {
-        Start(nullptr, std::move(stream_options));
+        Start(mirror, std::move(stream_options));
     }
 
     bool WaitForHello() { return WaitUntil([this] { return hello_count_.load() > 0; }); }
@@ -800,4 +801,307 @@ TEST(ObserverServerTest, TrackingOnlyClientGetsNoSnapshot) {
                                               events::EventType::TrackingLost}));
     EXPECT_TRUE(tracking.hello().effective_options.groups.empty());
     EXPECT_EQ(everything.hello().effective_options.types.size(), 9u);
+}
+
+namespace {
+
+v1::StreamOptions WireOptions(std::initializer_list<int> kinds, std::initializer_list<int> groups) {
+    v1::StreamOptions options;
+    for (const int kind : kinds) options.add_kinds(static_cast<v1::EventKind>(kind));
+    for (const int group : groups) options.add_groups(static_cast<v1::SourceGroup>(group));
+    return options;
+}
+
+std::string TargetOf(const remote::ObserverServer& server) {
+    return "127.0.0.1:" + std::to_string(server.port());
+}
+
+}  // namespace
+
+// Unknown and unspecified kinds and groups are refused before a session exists;
+// the refused streams free their client slot (T-03.2-16).
+TEST(ObserverServerTest, InvalidOptionsAreRefused) {
+    remote::ObserverServerOptions server_options;
+    server_options.max_clients = 1;
+    remote::ObserverServer server(server_options);
+    server.Start();
+
+    const std::vector<v1::StreamOptions> invalid = {
+        WireOptions({0}, {}),          // EVENT_KIND_UNSPECIFIED
+        WireOptions({99}, {}),         // unknown kind
+        WireOptions({1, 99}, {1}),     // one good kind does not excuse a bad one
+        WireOptions({}, {0}),          // SOURCE_GROUP_UNSPECIFIED
+        WireOptions({}, {77}),         // unknown group
+    };
+    for (size_t i = 0; i < invalid.size(); ++i) {
+        SCOPED_TRACE("invalid options " + std::to_string(i));
+        RawStream stream(server.port(), 1, invalid[i]);
+        ASSERT_TRUE(stream.WaitForClosed());
+        EXPECT_EQ(stream.status().error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+        EXPECT_NE(stream.status().error_message().find("stream options"), std::string::npos)
+            << stream.status().error_message();
+        EXPECT_EQ(stream.Messages().size(), 0u);
+    }
+
+    // The only client slot is free again: a valid client connects at once.
+    CollectingClient client(server);
+    ASSERT_TRUE(client.WaitForHello());
+    EXPECT_FALSE(client.closed());
+}
+
+// Hello returns what the stream carries: groups expanded, sorted by wire number,
+// no duplicates, omit_snapshot cleared when MapTransaction is not selected.
+TEST(ObserverServerTest, HelloEchoesEffectiveOptions) {
+    remote::ObserverServer server;
+    server.Start();
+
+    remote::StreamOptions requested;
+    requested.groups = {remote::SourceGroup::LoopClosing};
+    requested.types = {events::EventType::TrackingLost, events::EventType::TrackingLost};
+    requested.omit_snapshot = true;
+    requested.omit_bow = true;
+    CollectingClient client(server, nullptr, requested);
+    ASSERT_TRUE(client.WaitForHello());
+    const remote::StreamOptions& effective = client.hello().effective_options;
+    EXPECT_EQ(effective.types,
+              (std::vector<events::EventType>{events::EventType::LoopDetected,
+                                              events::EventType::LoopRejected,
+                                              events::EventType::LoopCandidates,
+                                              events::EventType::TrackingLost}));
+    EXPECT_TRUE(effective.groups.empty());
+    EXPECT_FALSE(effective.omit_snapshot);
+    EXPECT_TRUE(effective.omit_bow);  // flags are echoed as they were asked
+
+    // On the wire: kinds by number (2, 6, 7, 9), no groups.
+    RawStream raw(server.port(), 1, WireOptions({9, 9}, {3}));
+    ASSERT_TRUE(raw.WaitForHello());
+    const v1::StreamOptions& wire = raw.hello().effective_options();
+    EXPECT_EQ(std::vector<int>(wire.kinds().begin(), wire.kinds().end()),
+              (std::vector<int>{2, 6, 7, 9}));
+    EXPECT_EQ(wire.groups_size(), 0);
+
+    // MapTransaction selected: omit_snapshot stays as asked; nothing asked: all nine.
+    remote::StreamOptions live_only;
+    live_only.groups = {remote::SourceGroup::Mapping};
+    live_only.omit_snapshot = true;
+    CollectingClient live(server, nullptr, live_only);
+    CollectingClient plain(server);
+    ASSERT_TRUE(live.WaitForHello());
+    ASSERT_TRUE(plain.WaitForHello());
+    EXPECT_TRUE(live.hello().effective_options.omit_snapshot);
+    EXPECT_EQ(live.hello().effective_options.types,
+              (std::vector<events::EventType>{events::EventType::MapTransaction}));
+    EXPECT_EQ(plain.hello().effective_options.types.size(), 9u);
+}
+
+// A filtered stream keeps the producers' order; its positions strictly increase,
+// with gaps where the events it did not select were.
+TEST(ObserverServerTest, FilteredStreamKeepsOrder) {
+    remote::ObserverServer server;
+    server.Start();
+    RawStream raw(server.port(), 1,
+                  WireOptions({9 /*TrackingLost*/, 6 /*LoopRejected*/}, {}));
+    ASSERT_TRUE(raw.WaitForHello());
+
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    constexpr int kPublished = 40;
+    std::vector<int> selected;
+    for (int i = 0; i < kPublished; ++i) {
+        switch (i % 4) {
+            case 0: {
+                auto lost = remote_test::MakeTestTrackingLost();
+                lost->timestamp = i;
+                source.Notify(std::move(lost));
+                selected.push_back(i);
+                break;
+            }
+            case 1: {
+                auto rejected = remote_test::MakeTestLoopRejected(
+                    events::LoopKind::Loop, events::LoopRejectionReason::OutlierShare);
+                rejected->query_timestamp = i;
+                source.Notify(std::move(rejected));
+                selected.push_back(i);
+                break;
+            }
+            case 2:
+                source.Notify(remote_test::MakeTestFrameTracked());
+                break;
+            default:
+                source.Notify(remote_test::MakeTestLoopDetected());
+                break;
+        }
+    }
+    ASSERT_TRUE(raw.WaitForEvents(selected.size()));
+    const std::vector<v1::Event> wire = raw.Events();
+    ASSERT_EQ(wire.size(), selected.size());
+    uint64_t previous = 0;
+    for (size_t i = 0; i < wire.size(); ++i) {
+        SCOPED_TRACE("event " + std::to_string(i));
+        const double stamp = wire[i].has_tracking_lost() ? wire[i].tracking_lost().timestamp()
+                                                         : wire[i].loop_rejected().query_timestamp();
+        EXPECT_EQ(stamp, selected[i]);
+        EXPECT_GT(wire[i].stream_position(), previous);
+        // Event number `selected[i]` of the whole stream is at position + 1.
+        EXPECT_EQ(wire[i].stream_position(), static_cast<uint64_t>(selected[i]) + 1);
+        previous = wire[i].stream_position();
+    }
+    // Events 0, 1, 4, 5 of the stream: positions 1, 2, 5, 6, a gap of two between.
+    EXPECT_EQ(wire[2].stream_position() - wire[1].stream_position(), 3u);
+}
+
+// Four clients with four different options at once over loopback TCP (GRPC-04):
+// each gets exactly its selection and payload shape.
+TEST(ObserverServerTest, ClientsWithDifferentOptionsAtOnce) {
+    remote::ObserverServer server;
+    server.Start();
+    remote::ObserverClientOptions target;
+    target.target = TargetOf(server);
+
+    remote::AtlasMirror mirror;
+    remote::StreamOptions tracking;
+    tracking.groups = {remote::SourceGroup::Tracking};
+    remote::StreamOptions global_ba;
+    global_ba.types = {events::EventType::GlobalBAFinished};
+    CollectingClient mirrored(target, remote::StreamOptions::Everything(), &mirror);
+    CollectingClient light(target, remote::StreamOptions::MapAndPoses());
+    CollectingClient trackers(target, tracking);
+    CollectingClient optimizers(target, global_ba);
+    ASSERT_TRUE(mirrored.WaitForHello());
+    ASSERT_TRUE(light.WaitForHello());
+    ASSERT_TRUE(trackers.WaitForHello());
+    ASSERT_TRUE(optimizers.WaitForHello());
+
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    remote_test::TransactionScript script;
+    std::vector<events::EventPtr> published;
+    const auto publish = [&](auto event) {
+        published.push_back(event);
+        source.Notify(std::move(event));
+    };
+    for (int i = 0; i < 60; ++i) {
+        switch (i % 9) {
+            case 0:
+                publish(i == 0 ? script.NewMap(1, 2, 12)
+                               : (i % 2 == 0 ? script.AddKeyframe(1)
+                                             : script.UpdatePoints(1, {1, 2})));
+                break;
+            case 1: publish(remote_test::MakeTestFrameTracked()); break;
+            case 2: publish(remote_test::MakeTestTrackingLost()); break;
+            case 3: publish(remote_test::MakeTestLoopDetected()); break;
+            case 4: publish(remote_test::MakeTestGlobalBA()); break;
+            case 5:
+                publish(remote_test::MakeTestLoopRejected(events::LoopKind::Merge,
+                                                          events::LoopRejectionReason::DryRun));
+                break;
+            case 6: publish(remote_test::MakeTestLoopCandidates(events::LoopGate::Ransac)); break;
+            case 7: publish(remote_test::MakeTestRelocalizedInMap()); break;
+            default: publish(remote_test::MakeTestInitialization(i % 2 == 0)); break;
+        }
+    }
+    ASSERT_EQ(published.size(), 60u);
+
+    const auto selected = [&](const remote::StreamOptions& options) {
+        std::vector<events::EventPtr> events;
+        for (const events::EventPtr& event : published) {
+            if (options.Selects(event->type)) events.push_back(event);
+        }
+        return events;
+    };
+    const std::vector<events::EventPtr> for_mirror = selected(remote::StreamOptions::Everything());
+    const std::vector<events::EventPtr> for_light = selected(remote::StreamOptions::MapAndPoses());
+    const std::vector<events::EventPtr> for_trackers = selected(tracking);
+    const std::vector<events::EventPtr> for_optimizers = selected(global_ba);
+    ASSERT_EQ(for_mirror.size(), 60u);
+    ASSERT_GT(for_optimizers.size(), 0u);
+
+    ASSERT_TRUE(mirrored.WaitForEvents(for_mirror.size()));
+    ASSERT_TRUE(light.WaitForEvents(for_light.size()));
+    ASSERT_TRUE(trackers.WaitForEvents(for_trackers.size()));
+    ASSERT_TRUE(optimizers.WaitForEvents(for_optimizers.size()));
+    mirrored.Stop();
+    light.Stop();
+    trackers.Stop();
+    optimizers.Stop();
+
+    // Full client: everything, equal; its Atlas equals the source's.
+    const std::vector<events::EventPtr> got_mirror = mirrored.Events();
+    ASSERT_EQ(got_mirror.size(), for_mirror.size());
+    for (size_t i = 0; i < got_mirror.size(); ++i) {
+        SCOPED_TRACE("full client event " + std::to_string(i));
+        ASSERT_EQ(got_mirror[i]->type, for_mirror[i]->type);
+        remote_test::ExpectEventEqual(*got_mirror[i], *for_mirror[i]);
+    }
+    EXPECT_TRUE(mirror.in_sync());
+    remote_test::ExpectAtlasEqual(mirror.atlas(), script.reference());
+
+    // Tracking group: its four types, full payload, no snapshot.
+    EXPECT_EQ(trackers.snapshot_begins(), 0);
+    const std::vector<events::EventPtr> got_trackers = trackers.Events();
+    ASSERT_EQ(got_trackers.size(), for_trackers.size());
+    for (size_t i = 0; i < got_trackers.size(); ++i) {
+        SCOPED_TRACE("tracking event " + std::to_string(i));
+        ASSERT_EQ(got_trackers[i]->type, for_trackers[i]->type);
+        EXPECT_NE(got_trackers[i]->type, events::EventType::MapTransaction);
+        remote_test::ExpectEventEqual(*got_trackers[i], *for_trackers[i]);
+    }
+
+    // GlobalBAFinished only.
+    EXPECT_EQ(optimizers.snapshot_begins(), 0);
+    const std::vector<events::EventPtr> got_optimizers = optimizers.Events();
+    ASSERT_EQ(got_optimizers.size(), for_optimizers.size());
+    for (size_t i = 0; i < got_optimizers.size(); ++i) {
+        ASSERT_EQ(got_optimizers[i]->type, events::EventType::GlobalBAFinished);
+        remote_test::ExpectEventEqual(*got_optimizers[i], *for_optimizers[i]);
+    }
+
+    // Map and poses: Mapping and Tracking types in publish order, every image a
+    // stub, and the map's Frames, poses and timestamps intact.
+    EXPECT_EQ(light.snapshot_begins(), 1);
+    const std::vector<events::EventPtr> got_light = light.Events();
+    ASSERT_EQ(got_light.size(), for_light.size());
+    for (size_t i = 0; i < got_light.size(); ++i) {
+        SCOPED_TRACE("light event " + std::to_string(i));
+        ASSERT_EQ(got_light[i]->type, for_light[i]->type);
+        switch (got_light[i]->type) {
+            case events::EventType::MapTransaction: {
+                const auto& got = static_cast<const remote_test::TestTransaction&>(*got_light[i]);
+                const auto& sent = static_cast<const remote_test::TestTransaction&>(*for_light[i]);
+                ASSERT_EQ(got.added_frames.size(), sent.added_frames.size());
+                for (size_t f = 0; f < got.added_frames.size(); ++f) {
+                    ASSERT_TRUE(got.added_frames[f].measurement);
+                    const auto& mono = std::get<remote_test::TestMono>(*got.added_frames[f].measurement);
+                    EXPECT_EQ(mono.points().cols(), 0);
+                    EXPECT_EQ(got.added_frames[f].id, sent.added_frames[f].id);
+                    remote_test::ExpectRigidEqual(got.added_frames[f].T_cw, sent.added_frames[f].T_cw);
+                    remote_test::ExpectBitEqual(
+                        mono.timestamp(),
+                        std::visit([](const auto& m) { return m.timestamp(); },
+                                   *sent.added_frames[f].measurement),
+                        "frame timestamp");
+                }
+                EXPECT_EQ(got.updated_ids, sent.updated_ids);
+                break;
+            }
+            case events::EventType::FrameTracked: {
+                const auto& got = static_cast<const remote_test::TestFrameTracked&>(*got_light[i]);
+                const auto& sent = static_cast<const remote_test::TestFrameTracked&>(*for_light[i]);
+                ASSERT_TRUE(got.measurement);
+                EXPECT_EQ(std::get<remote_test::TestBino>(*got.measurement).left().points().cols(), 0);
+                remote_test::ExpectRigidEqual(got.pose, sent.pose);
+                remote_test::ExpectBitEqual(got.timestamp, sent.timestamp, "timestamp");
+                break;
+            }
+            case events::EventType::InitializationMeasurement: {
+                const auto& got = static_cast<const remote_test::TestInitialization&>(*got_light[i]);
+                const auto& sent = static_cast<const remote_test::TestInitialization&>(*for_light[i]);
+                EXPECT_EQ(got.measurement.index(), sent.measurement.index());
+                break;
+            }
+            default:
+                remote_test::ExpectEventEqual(*got_light[i], *for_light[i]);
+                break;
+        }
+    }
 }

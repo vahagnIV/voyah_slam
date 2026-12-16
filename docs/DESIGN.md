@@ -982,16 +982,17 @@ Specs: `docs/superpowers/specs/2026-10-04-pangolin-viewer-design.md`
 
 ## gRPC Event Observer (voyah_grpc, Phase 3.2)
 
-*Status (plan 03.2-03): every event type crosses the wire (plan 03.2-02), and a
+*Status (plan 03.2-04): every event type crosses the wire (plan 03.2-02), a
 client that connects mid-run gets the map as a snapshot, then the live events
-(this plan). The later plans of Phase 3.2 extend this section: per-client
-options, slow clients, camera images.*
+(plan 03.2-03), and each client chooses what it receives (this plan, "Per-client
+options"). The later plans of Phase 3.2 extend this section: slow clients,
+camera images.*
 
 **Purpose.** REMOTE-01's first step: a remote process watches a running SLAM
 (a viewer, a recorder, app monitoring). **One-way (D-01):** SLAM to listeners.
 Nothing a client sends changes SLAM state: the service has server-streaming
-RPCs only, its request carries a schema version (later: stream options), and
-the server keeps no reference to the `Slam`. Remote components that publish
+RPCs only, its request carries a schema version and the client's stream options
+(what to receive), and the server keeps no reference to the `Slam`. Remote components that publish
 back into SLAM, a remote viewer app, other languages' clients and TLS or
 authentication are later work.
 
@@ -1211,6 +1212,77 @@ event, with no gap and no duplicate, and rebuilds an Atlas equal to the source.
 - **SLAM's own components are unchanged.** Tracker, Mapper, LoopCloser and
   GlobalBA still connect before `Start()` and have no late joining
   (DEC-2026-10-10-8); LATE-01 is met for observer clients only.
+
+### Per-client options
+
+GRPC-04 (D-07, D-08, D-08a, D-19). Each client says what it wants in
+`SubscribeRequest.options` (public `remote::StreamOptions`, passed to
+`ObserverClient::Subscribe`). The server derives every client's view from the
+published event when it encodes it; no second "light" event type exists in the
+core.
+
+- **Fields and wire form (D-07).** `types` and `groups` choose events; five
+  `omit_*` flags choose the payload: `omit_measurements`, `omit_descriptors`,
+  `omit_bow`, `omit_observations`, `omit_snapshot`. The flags are in negative form
+  on purpose: the proto3 zero value (a client that sends nothing, or an old one)
+  then means everything. Empty `types` and empty `groups` together mean every
+  type; otherwise the selection is the union of the listed types and the types of
+  the listed groups. `StreamOptions::Everything()` equals the default-constructed
+  value.
+- **Groups (D-08a, D-19).** `Tracking` = FrameTracked, TrackingLost,
+  InitializationMeasurement, RelocalizedInMap; `Mapping` = MapTransaction;
+  `LoopClosing` = LoopDetected, LoopCandidates, LoopRejected; `GlobalBA` =
+  GlobalBAFinished. The four partition the nine types; `stream_options.cpp`
+  checks it at compile time, so a new `EventType` fails the build until it is put
+  in a group. LoopRejected is a LoopClosing event and still selectable alone.
+- **Snapshots only for map clients (D-08a).** A session gets the snapshot on
+  connect only if it selects MapTransaction and did not set `omit_snapshot`.
+  Any other session goes straight to Live at position k + 1 (a tracking-only
+  client gets Hello and then live events from the moment it connects), and
+  admission copies the observer's replica only if at least one session in the
+  batch wants a snapshot.
+- **The light stream (D-08).** `StreamOptions::MapAndPoses()` = the Mapping and
+  Tracking groups with `omit_measurements`, `omit_descriptors` and `omit_bow`:
+  Frames, poses, points, observations and the trajectory, without the images,
+  descriptors or BoW data (a viewer needs those only to draw). Bandwidth is the
+  reason: a full stream carries every keyframe's keypoints and descriptors and
+  every tracked frame's measurement, about 2 MB/s at 30 fps by the research
+  estimate (not measured).
+- **Stub measurements, never null (D-17).** A measurement left out becomes
+  `MeasurementStub{timestamp, binocular}`; the decoder rebuilds a measurement of
+  the same kind (monocular or binocular) with the timestamp and zero features
+  (identity intrinsics, identity rig, no distortion). It is never null because
+  `MapReplica::ApplyTransaction` asserts on a null `NewFrame::measurement`.
+  `NewFrame.timestamp` stays explicit (D-17) and is still checked against the
+  stub's. The other omits: `omit_descriptors` sends empty descriptor bytes with
+  `descriptors_omitted` (on `ImageFeatures` and on `MapTransaction`) and the
+  client rebuilds zeros of the right size (empty bytes without the flag stay a
+  `DecodeError`); `omit_bow` empties a NewFrame's BoW and feature vector;
+  `omit_observations` empties a NewFrame's observed features and points, a
+  MapTransaction's added and removed observations and a FrameTracked's observed
+  and visible points.
+- **What a stripped stream rebuilds.** A stream with any omit set, or without
+  MapTransaction, does not rebuild an equal Atlas in an `AtlasMirror`: Frames with
+  zero features skip every observation, and omitted descriptors are zeros.
+  Equality (D-06) is for the default options.
+- **One encoding per payload key (Pattern 4).** Each client's options reduce, per
+  event type, to a `PayloadKey` (measurements, descriptors, BoW, observations;
+  true = sent). The key is normalized per type: `omit_bow` does not split a
+  FrameTracked, and the descriptor flag does not split an event whose
+  measurement is a stub. The hub encodes an event once per distinct key among the
+  sessions that selected its type and fans the same `shared_ptr<const
+  ServerMessage>` out to every session with that key; an event no session selects
+  is not encoded. At most 2^4 keys per type, `max_clients` sessions. The test hook
+  `EventHub::encodes_for_testing()` counts the encodes (`SessionFanOutTest`).
+  Snapshot chunks are encoded with the session's MapTransaction key.
+- **Validation and echo.** Unknown or unspecified `EventKind` / `SourceGroup`
+  values are refused with INVALID_ARGUMENT before the session is registered;
+  duplicates are accepted. `Hello.effective_options` returns what the stream
+  carries: the expanded type list sorted by wire number, no groups, and
+  `omit_snapshot` cleared when MapTransaction is not selected. No option raises a
+  server-side bound (queue bytes, chunk size, client cap: plan 03.2-05).
+- **Order.** A filtered stream keeps the producers' relative order; its stream
+  positions strictly increase and have gaps where unselected events were.
 
 ## ORB Extractor Workspace (ownership audit #7, 0.7.0)
 
@@ -5495,6 +5567,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-13 | **Synchronous gRPC server, one handler thread per stream; the observer thread owns the hub.** (Claude's discretion under D-02; revisit with the callback API only if clients number in the hundreds.) The observer `WorkerThread` pops the inbox, encodes each event once and pushes the same immutable message into every live session's `ConcurrentQueue`; a handler thread waits on its session's `WakeSignal` and writes. Only `ConcurrentQueue`, `WakeSignal` and atomics cross the threads (no lock). The sync API has no cancel callback, so a 100 ms ticker wakes idle sessions to notice a client that left. |
 | 2026-12-13 | **Remote wire: own field numbers, measurements by value, explicit NewFrame timestamp (D-07, D-09, D-17, D-18).** (D-07 and D-09 user decisions; numbering, the stub case and the validation rules are Claude's discretion.) Every event type has its own message with numbers fixed in the proto and independent of `EventType`, guarded by exhaustive switches and a `static_assert`; doubles cross as fixed64, bit for bit; measurements are sent whole and by value, the client interns distortion models per stream; `NewFrame.timestamp` is explicit and checked against the measurement; `MapTransaction` carries the D-18 distance columns; the decoder validates every wire size and throws `DecodeError` instead of asserting. Rejected: mirroring `EventType` numbers (they moved twice), sending each measurement once with references (deferred to the TODO). See "Wire format" in "gRPC Event Observer (voyah_grpc, Phase 3.2)". |
 | 2026-12-13 | **Observer clients join late through a snapshot of the observer's own Atlas copy (D-03, D-04, D-06, D-18; LATE-01 for this observer only).** [USER DECISION 2026-12-13: D-03 snapshot on connect, D-04 the observer's own replica, D-06 exact equality; D-18 sends the reference distance.] The observer keeps a `tracking::AtlasReplica` fed from the first transaction; the observer thread admits a registration between two whole events, copies the replica once per batch, and queues every later event into the session; the handler thread builds the snapshot chunks from the copy (`SnapshotBegin`, synthetic `MapTransaction`s with the join position, `SnapshotEnd`) and then drains the live events. The snapshot keeps dead point slots, sends references first and the graph last, and chunks at about 1 MiB; the client's `AtlasMirror` rebuilds an Atlas equal to the source, distance included. SLAM's own components keep DEC-2026-10-10-8 (connect before `Start()`). Rejected: copying the Mapper's map (a lock or a second writer), building snapshot chunks on the observer thread (stalls every client), compacting point ids in the snapshot (a later merge would diverge). See "Late joining (snapshot on connect)". | The observer sees every transaction, so its replica is the only complete one at any time; one copy per batch bounds the observer-thread cost, and the join at an event boundary gives "no gap, no duplicate" without a lock. |
+| 2026-12-13 | **Per-client stream options: types plus source groups, negative-form omits, a light preset (D-07, D-08, D-08a, D-19).** [USER DECISION 2026-12-13: D-07 the default is everything, D-08 per-client choice of events and payload, D-08a groups, snapshot only with MapTransaction; D-19 LoopRejected in the loop group. The option set itself is under Claude's discretion.] A client selects event types and/or the groups Tracking, Mapping, LoopClosing, GlobalBA (a union; empty means all) and leaves payload out with `omit_measurements`, `omit_descriptors`, `omit_bow`, `omit_observations`, `omit_snapshot`, all negative so the proto3 zero value means everything. `StreamOptions::MapAndPoses()` is the light stream. A left-out measurement is a timestamp-only stub of the same kind, never null; each event is encoded once per distinct payload key and fanned out; only a session that selects MapTransaction gets a snapshot. A stripped stream does not rebuild an equal Atlas. Rejected: a second light event type in the core (two sources of truth), a null measurement (the replica asserts), dropping NewFrame timestamps (D-17 needs them), positive-form flags (the zero value would mean nothing). See "Per-client options". | What a viewer needs (poses and points) is a fraction of a full stream's bytes; deriving each view from the one published event at encode time keeps SLAM's events single-sourced, and the key normalization keeps the encode cost bounded by distinct views, not clients. |
 
 ## 9. Open Questions
 
