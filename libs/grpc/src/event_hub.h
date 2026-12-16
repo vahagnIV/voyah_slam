@@ -29,10 +29,22 @@ namespace voyahslam::remote::detail {
 
 using MessagePtr = std::shared_ptr<const v1::ServerMessage>;
 
+// One entry of a session's queue: the encoded message (shared by every session
+// with the same payload key), its serialized size (computed once per encoding,
+// not per session) and the session generation it was queued under.
+struct QueuedItem {
+    MessagePtr message;
+    size_t bytes = 0;
+    uint32_t generation = 0;
+};
+
 struct EventHubOptions {
     // Events the observer thread pops per ProcessPending call before it looks at
     // new registrations again.
     uint32_t max_events_per_pass = 64;
+    // Bytes one session's queue may hold (D-05). Inclusive; a message larger
+    // than the bound is still accepted into an empty queue.
+    uint64_t max_pending_bytes = uint64_t{128} << 20;
 };
 
 // One client's stream, shared by the observer thread (producer) and one gRPC
@@ -45,13 +57,22 @@ public:
                        // writes the snapshot, while the observer already queues
                        // every event after it
         Live,          // the snapshot is written: the handler drains the queue
+        NeedsSnapshot,  // the queue overflowed: it was purged and the observer
+                       // pushes nothing until the handler is ready for a fresh
+                       // snapshot (ready_for_snapshot) and the observer admits
+                       // the session again at a new join position
         Closed,        // finished: nobody pushes any more
     };
 
     // `options` are the client's effective options (Normalized()). Fixed at
     // construction, before the session is shared.
-    explicit EventSession(StreamOptions session_options = StreamOptions::Everything())
-        : options(session_options.Normalized()), wants_snapshot(options.WantsSnapshot()) {
+    // `observer_wake` is the observer thread's signal: the handler notifies it
+    // when it is ready for a fresh snapshot (null: nobody to notify).
+    explicit EventSession(StreamOptions session_options = StreamOptions::Everything(),
+                          events::WakeSignal* observer_wake = nullptr)
+        : options(session_options.Normalized()),
+          wants_snapshot(options.WantsSnapshot()),
+          observer_wake_(observer_wake) {
         for (size_t i = 0; i < payload_keys_.size(); ++i) {
             const auto type = static_cast<events::EventType>(i);
             payload_keys_[i] = KeyFor(type, options);
@@ -74,7 +95,21 @@ public:
     // and did not omit the snapshot (D-08a).
     const bool wants_snapshot;
 
-    moodycamel::ConcurrentQueue<MessagePtr> queue;
+    // Pushed by the observer thread; popped by the handler and, to purge an
+    // overflowed queue, by the observer thread (the queue is multi-consumer).
+    moodycamel::ConcurrentQueue<QueuedItem> queue;
+    // Bytes of the items in `queue` (each item's `bytes`). The observer thread
+    // adds before it enqueues; whoever pops an item subtracts after the pop.
+    std::atomic<uint64_t> queued_bytes{0};
+    // Bumped by the observer thread on every overflow (before the purge). An item
+    // queued under an older generation than the current one is stale: the
+    // handler drops it instead of writing it after the newer SnapshotBegin or Gap.
+    std::atomic<uint32_t> generation{0};
+    // Set by the handler when it is in NeedsSnapshot, has dropped the stale
+    // items and is about to write: the observer then takes a replica copy for
+    // the new snapshot and clears it. Gating the copy on the handler is what
+    // keeps a client that never keeps up from costing a copy per event.
+    std::atomic<bool> ready_for_snapshot{false};
     // Notified by the observer thread (a message or a state change) and by the
     // server (Stop); the handler thread waits on it.
     events::WakeSignal wake;
@@ -86,7 +121,13 @@ public:
     std::atomic<std::shared_ptr<const SnapshotAtlas>> snapshot;
     std::atomic<uint64_t> join_position{0};
 
+    // The handler tells the observer thread that it is ready for a snapshot.
+    void NotifyObserver() const {
+        if (observer_wake_ != nullptr) observer_wake_->Notify();
+    }
+
 private:
+    events::WakeSignal* observer_wake_;
     uint32_t type_mask = 0;  // bit i: the client selected EventType i
     std::array<PayloadKey, static_cast<size_t>(events::EventType::TrackingLost) + 1>
         payload_keys_{};
@@ -108,16 +149,21 @@ public:
     [[nodiscard]] std::shared_ptr<EventSession> Register(
         const StreamOptions& options = StreamOptions::Everything());
 
-    // Observer thread. Admits every queued registration between two whole
-    // events (Registering -> Snapshotting at the current stream position k, with
-    // one copy of the Atlas replica for the whole batch, then notifies it), then
+    // Observer thread. Admits every queued registration, and every session whose
+    // handler is ready for a fresh snapshot after an overflow, between two whole
+    // events (-> Snapshotting at the current stream position k, with one copy of
+    // the Atlas replica for the whole batch, then notifies it), then
     // pops up to max_events_per_pass events from `inbox`, counts a stream
     // position per event, applies each MapTransaction to the replica, encodes
     // each encodable event once per distinct payload key among the sessions that
     // select its type into an immutable message and pushes it into those
     // sessions' queues (notifying them). A session therefore gets
     // exactly the events after its join position k, and its snapshot holds
-    // exactly those up to k. Prunes Closed sessions. True if it did anything.
+    // exactly those up to k. A push that would take a session's queue over
+    // max_pending_bytes overflows it instead (D-05): the queue is purged and its
+    // generation bumped; a session that wants a snapshot becomes NeedsSnapshot,
+    // any other gets a Gap message. This never waits on a session. Prunes
+    // Closed sessions. True if it did anything.
     bool ProcessPending(events::AsyncObserver& inbox);
 
     // Observer thread. Notifies every admitted session, so a handler that waits
@@ -139,6 +185,19 @@ public:
     [[nodiscard]] uint64_t encodes_for_testing() const {
         return encodes_.load(std::memory_order_acquire);
     }
+    // How many times the replica was copied for a snapshot (a registration batch
+    // or a resync batch). A test hook: a client that never keeps up must cost one
+    // copy per drained backlog, not one per event.
+    [[nodiscard]] uint64_t replica_copies_for_testing() const {
+        return replica_copies_.load(std::memory_order_acquire);
+    }
+    // Overflows answered with a fresh snapshot / with a Gap, and the queued
+    // messages they discarded (the one that overflowed the bound included).
+    [[nodiscard]] uint64_t resyncs() const { return resyncs_.load(std::memory_order_acquire); }
+    [[nodiscard]] uint64_t gaps() const { return gaps_.load(std::memory_order_acquire); }
+    [[nodiscard]] uint64_t dropped_messages() const {
+        return dropped_messages_.load(std::memory_order_acquire);
+    }
     // Events popped that could not be encoded: a type without a codec, or data
     // without a wire form (EncodeError). Stays 0 for the library's own events.
     [[nodiscard]] uint64_t unencodable_events() const {
@@ -146,6 +205,10 @@ public:
     }
 
 private:
+    // Observer thread: queues `message` for `session`, or overflows the session
+    // when it would take the queue over the byte bound.
+    void Deliver(EventSession& session, const MessagePtr& message, size_t bytes);
+
     EventHubOptions options_;
     events::WakeSignal& observer_wake_;
     // The observer's own Atlas (D-04): every MapTransaction it popped, applied
@@ -157,6 +220,10 @@ private:
     std::atomic<uint64_t> stream_position_{0};
     std::atomic<uint64_t> unencodable_events_{0};
     std::atomic<uint64_t> encodes_{0};
+    std::atomic<uint64_t> replica_copies_{0};
+    std::atomic<uint64_t> resyncs_{0};
+    std::atomic<uint64_t> gaps_{0};
+    std::atomic<uint64_t> dropped_messages_{0};
 };
 
 enum class SessionEnd {

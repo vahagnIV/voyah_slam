@@ -436,8 +436,11 @@ namespace {
 // The Event messages a session has queued, in order.
 std::vector<remote::detail::MessagePtr> Drain(remote::detail::EventSession& session) {
     std::vector<remote::detail::MessagePtr> messages;
-    remote::detail::MessagePtr message;
-    while (session.queue.try_dequeue(message)) messages.push_back(std::move(message));
+    remote::detail::QueuedItem item;
+    while (session.queue.try_dequeue(item)) {
+        session.queued_bytes.fetch_sub(item.bytes);
+        messages.push_back(std::move(item.message));
+    }
     return messages;
 }
 

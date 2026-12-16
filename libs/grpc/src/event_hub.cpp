@@ -18,13 +18,34 @@ void CloseSession(EventSession& session) {
     session.wake.Notify();
 }
 
+// True if a queue holding `queued` bytes accepts a message of `bytes`: the bound
+// is inclusive, and a message larger than the bound still fits an empty queue
+// (a loop-correction transaction can exceed 10 MB), so the queue never holds
+// more than the bound plus the largest message.
+bool Fits(uint64_t queued, uint64_t bytes, uint64_t bound) {
+    return queued == 0 || queued + bytes <= bound;
+}
+
+// Pops and frees every queued item (observer thread; the handler may pop at the
+// same time, each item goes to exactly one of them). Returns how many messages
+// the discarded items stood for.
+uint64_t Purge(EventSession& session) {
+    uint64_t discarded = 0;
+    QueuedItem item;
+    while (session.queue.try_dequeue(item)) {
+        session.queued_bytes.fetch_sub(item.bytes, std::memory_order_acq_rel);
+        ++discarded;
+    }
+    return discarded;
+}
+
 }  // namespace
 
 EventHub::EventHub(EventHubOptions options, events::WakeSignal& observer_wake)
     : options_(options), observer_wake_(observer_wake) {}
 
 std::shared_ptr<EventSession> EventHub::Register(const StreamOptions& options) {
-    auto session = std::make_shared<EventSession>(options);
+    auto session = std::make_shared<EventSession>(options, &observer_wake_);
     registrations_.enqueue(session);
     // Pairs with the fence in CloseAll(): either CloseAll() sees this
     // registration, or the registering handler sees the server's `stopping`.
@@ -50,6 +71,7 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             const bool snapshot = registration->wants_snapshot;
             if (snapshot && !batch_snapshot) {
                 batch_snapshot = std::make_shared<const SnapshotAtlas>(replica_);
+                replica_copies_.fetch_add(1, std::memory_order_acq_rel);
             }
             if (snapshot) registration->snapshot.store(batch_snapshot, std::memory_order_relaxed);
             registration->join_position.store(position_, std::memory_order_relaxed);
@@ -67,12 +89,40 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         }
         registration->wake.Notify();
     }
+
+    // A session that overflowed is admitted again once its handler has dropped
+    // the stale items and is ready to write (ready_for_snapshot): like a
+    // registration, at the current position, sharing the batch's copy of the
+    // replica. One that is not ready yet costs nothing.
+    for (const auto& session : sessions_) {
+        if (session->state.load(std::memory_order_acquire) != EventSession::State::NeedsSnapshot ||
+            !session->ready_for_snapshot.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (!batch_snapshot) {
+            batch_snapshot = std::make_shared<const SnapshotAtlas>(replica_);
+            replica_copies_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        session->snapshot.store(batch_snapshot, std::memory_order_relaxed);
+        session->join_position.store(position_, std::memory_order_relaxed);
+        session->ready_for_snapshot.store(false, std::memory_order_relaxed);
+        EventSession::State expected = EventSession::State::NeedsSnapshot;
+        if (session->state.compare_exchange_strong(expected, EventSession::State::Snapshotting,
+                                                   std::memory_order_acq_rel)) {
+            resyncs_.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+            session->snapshot.store(nullptr, std::memory_order_relaxed);  // it closed meanwhile
+        }
+        session->wake.Notify();
+        did_work = true;
+    }
     batch_snapshot.reset();
 
     // The messages of the event being fanned out, one per payload key.
     struct Encoded {
         PayloadKey key;
         MessagePtr message;  // null: this key cannot be encoded
+        size_t bytes = 0;    // message->ByteSizeLong(), computed once
     };
     std::vector<Encoded> encoded;
     events::EventPtr event;
@@ -91,8 +141,12 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             continue;
         }
         const auto wants = [type](const std::shared_ptr<EventSession>& session) {
-            return session->Selects(type) &&
-                   session->state.load(std::memory_order_acquire) != EventSession::State::Closed;
+            if (!session->Selects(type)) return false;
+            const EventSession::State state = session->state.load(std::memory_order_acquire);
+            // A session waiting for its fresh snapshot gets nothing: the snapshot
+            // will cover this event.
+            return state != EventSession::State::Closed &&
+                   state != EventSession::State::NeedsSnapshot;
         };
         if (!std::ranges::any_of(sessions_, wants)) {
             event.reset();
@@ -112,7 +166,8 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             auto message = std::make_shared<v1::ServerMessage>();
             try {
                 EncodeEvent(*event, position, key, *message->mutable_event());
-                encoded.push_back({key, std::move(message)});
+                const size_t bytes = message->ByteSizeLong();
+                encoded.push_back({key, std::move(message), bytes});
                 encodes_.fetch_add(1, std::memory_order_acq_rel);
             } catch (const EncodeError&) {
                 // Data without a wire form (a custom distortion model class):
@@ -128,8 +183,7 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             if (!wants(session)) continue;
             const auto found = std::ranges::find(encoded, session->KeyOf(type), &Encoded::key);
             if (found == encoded.end() || !found->message) continue;
-            session->queue.enqueue(found->message);
-            session->wake.Notify();
+            Deliver(*session, found->message, found->bytes);
         }
     }
 
@@ -137,6 +191,37 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         return session->state.load(std::memory_order_acquire) == EventSession::State::Closed;
     });
     return did_work;
+}
+
+void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t bytes) {
+    // Only this thread adds to queued_bytes, so a stale (too high) reading can
+    // only overflow a little early, never accept too much.
+    const uint64_t queued = session.queued_bytes.load(std::memory_order_acquire);
+    // A session that gets no snapshot has no overflow path yet: its queue is not
+    // bounded (the Gap path replaces this).
+    if (Fits(queued, bytes, options_.max_pending_bytes) || !session.wants_snapshot) {
+        // Added before the enqueue: the handler subtracts after its dequeue, so
+        // the count can never go below zero.
+        session.queued_bytes.fetch_add(bytes, std::memory_order_acq_rel);
+        session.queue.enqueue(QueuedItem{message, bytes, session.generation.load(std::memory_order_relaxed)});
+        session.wake.Notify();
+        return;
+    }
+
+    // Overflow (D-05): the client does not keep up. Everything queued is stale
+    // from here on; the new generation tells the handler so, also for an item it
+    // popped before the purge. A Mapping client gets a fresh snapshot, but only
+    // once its handler is ready: the replica is copied then, not now.
+    session.generation.fetch_add(1, std::memory_order_acq_rel);
+    const uint64_t discarded = Purge(session) + 1;  // the new message is dropped too
+    dropped_messages_.fetch_add(discarded, std::memory_order_acq_rel);
+    EventSession::State state = session.state.load(std::memory_order_acquire);
+    while (state != EventSession::State::Closed &&
+           !session.state.compare_exchange_weak(state, EventSession::State::NeedsSnapshot,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+    }
+    session.wake.Notify();
 }
 
 void EventHub::WakeSessions() {
@@ -222,29 +307,52 @@ SessionEnd RunEventSession(EventSession& session, const v1::ServerMessage& hello
 
     if (!write(hello)) return SessionEnd::PeerGone;
 
-    if (session.state.load(std::memory_order_acquire) == EventSession::State::Snapshotting) {
-        // The session's reference is released at once: the copy lives only as
-        // long as this local, so it is freed when the snapshot is written.
-        std::shared_ptr<const SnapshotAtlas> atlas =
-            session.snapshot.exchange(nullptr, std::memory_order_acq_rel);
-        const uint64_t position = session.join_position.load(std::memory_order_acquire);
-        if (atlas) {
-            const std::optional<SessionEnd> ended =
-                WriteSnapshot(*atlas, position, session.KeyOf(events::EventType::MapTransaction),
-                              snapshot_options, stopping, write, cancelled);
-            atlas.reset();
-            if (ended) return *ended;
-        }
-        EventSession::State expected = EventSession::State::Snapshotting;
-        session.state.compare_exchange_strong(expected, EventSession::State::Live,
-                                              std::memory_order_acq_rel);
-    }
-
     while (true) {
         const uint32_t seen = session.wake.Snapshot();
-        MessagePtr message;
-        while (session.queue.try_dequeue(message)) {
-            if (!write(*message)) return SessionEnd::PeerGone;
+        const EventSession::State state = session.state.load(std::memory_order_acquire);
+
+        if (state == EventSession::State::Snapshotting) {
+            // The first snapshot of the stream or a resync after an overflow. The
+            // session's reference is released at once: the copy lives only as
+            // long as this local, so it is freed when the snapshot is written.
+            std::shared_ptr<const SnapshotAtlas> atlas =
+                session.snapshot.exchange(nullptr, std::memory_order_acq_rel);
+            const uint64_t position = session.join_position.load(std::memory_order_acquire);
+            if (atlas) {
+                const std::optional<SessionEnd> ended = WriteSnapshot(
+                    *atlas, position, session.KeyOf(events::EventType::MapTransaction),
+                    snapshot_options, stopping, write, cancelled);
+                atlas.reset();
+                if (ended) return *ended;
+            }
+            // Fails when the queue overflowed again meanwhile (NeedsSnapshot) or
+            // the session closed: the next pass handles either.
+            EventSession::State expected = EventSession::State::Snapshotting;
+            session.state.compare_exchange_strong(expected, EventSession::State::Live,
+                                                  std::memory_order_acq_rel);
+            continue;
+        }
+
+        if (state == EventSession::State::NeedsSnapshot) {
+            // Whatever is still queued is older than the snapshot to come (the
+            // observer purged and pushes nothing now): dropped, then the observer
+            // is told that this handler is about to write.
+            QueuedItem stale;
+            while (session.queue.try_dequeue(stale)) {
+                session.queued_bytes.fetch_sub(stale.bytes, std::memory_order_acq_rel);
+            }
+            if (!session.ready_for_snapshot.exchange(true, std::memory_order_acq_rel)) {
+                session.NotifyObserver();
+            }
+        } else {
+            QueuedItem item;
+            while (session.queue.try_dequeue(item)) {
+                session.queued_bytes.fetch_sub(item.bytes, std::memory_order_acq_rel);
+                // Queued under an older generation than the session's current one:
+                // an overflow discarded it, never write it after what replaced it.
+                if (item.generation != session.generation.load(std::memory_order_acquire)) continue;
+                if (!write(*item.message)) return SessionEnd::PeerGone;
+            }
         }
         if (stopping.load(std::memory_order_seq_cst) ||
             session.state.load(std::memory_order_acquire) == EventSession::State::Closed) {

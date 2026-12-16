@@ -66,14 +66,27 @@ message StreamOptions {
 }
 
 message ServerMessage {
-  // Field number fixed for the message a later plan adds: gap = 5. Never reuse
-  // a number.
   oneof payload {
     Hello hello = 1;
     SnapshotBegin snapshot_begin = 2;
     Event event = 3;
     SnapshotEnd snapshot_end = 4;
+    Gap gap = 5;
   }
+}
+
+// A client that fell behind the server's byte bound (a server-side option the
+// client cannot raise) and does not get snapshots (it did not select
+// MapTransaction, or it omitted the snapshot) loses its queued messages and is
+// told so: this message replaces them in the stream. The messages that follow
+// are live again, from stream_position + 1 onward.
+// A client that selected MapTransaction is not sent a Gap: it is brought back
+// with a new SnapshotBegin instead (see SnapshotBegin).
+message Gap {
+  // Messages discarded, the one that overflowed the bound included.
+  uint64 dropped_messages = 1;
+  // The stream position of the last event the gap covers.
+  uint64 stream_position = 2;
 }
 
 // A client that connects mid-run (or falls behind) first gets the whole map as

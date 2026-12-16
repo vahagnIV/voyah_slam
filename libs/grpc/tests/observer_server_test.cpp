@@ -1105,3 +1105,134 @@ TEST(ObserverServerTest, ClientsWithDifferentOptionsAtOnce) {
         }
     }
 }
+
+namespace {
+
+// A client whose handler can be held: while the gate is closed, on_event waits
+// after the mirror applied the event, so the reader thread stops reading and
+// gRPC flow control slows the server's writer for this client only. The
+// destructor opens the gate, so a failed assertion leaves no thread stuck.
+class StallingClient {
+public:
+    StallingClient(remote::ObserverClientOptions options, remote::AtlasMirror& mirror,
+                   remote::StreamOptions stream_options = remote::StreamOptions::Everything())
+        : client_(std::move(options)) {
+        remote::EventHandlers handlers;
+        handlers.on_snapshot_begin = [this](uint64_t) { begins_.fetch_add(1); };
+        handlers.on_snapshot_end = [this](uint64_t) { ends_.fetch_add(1); };
+        handlers.on_hello = [this](const remote::ServerHello&) { hello_.store(true); };
+        handlers.on_gap = [this](uint64_t dropped, uint64_t position) {
+            gaps_.fetch_add(1);
+            gap_dropped_.fetch_add(dropped);
+            gap_position_.store(position);
+        };
+        handlers.on_event = [this](events::EventPtr) {
+            events_.fetch_add(1);
+            if (!open_.load()) {
+                blocked_.store(true);
+                open_.wait(false);
+                blocked_.store(false);
+            }
+        };
+        handlers.on_closed = [this](const remote::StreamStatus&) { closed_.store(true); };
+        client_.Subscribe(mirror.MakeHandlers(std::move(handlers)), std::move(stream_options));
+    }
+    ~StallingClient() {
+        Open();
+        client_.Stop();
+    }
+
+    void Close() { open_.store(false); }
+    void Open() {
+        open_.store(true);
+        open_.notify_all();
+    }
+    bool WaitForHello() { return WaitUntil([this] { return hello_.load(); }); }
+    bool WaitUntilBlocked() { return WaitUntil([this] { return blocked_.load(); }); }
+    bool WaitForClosed() { return WaitUntil([this] { return closed_.load(); }); }
+    [[nodiscard]] int begins() const { return begins_.load(); }
+    [[nodiscard]] int ends() const { return ends_.load(); }
+    [[nodiscard]] int gaps() const { return gaps_.load(); }
+    [[nodiscard]] uint64_t gap_dropped() const { return gap_dropped_.load(); }
+    [[nodiscard]] uint64_t gap_position() const { return gap_position_.load(); }
+    [[nodiscard]] size_t events() const { return events_.load(); }
+
+private:
+    std::atomic<bool> open_{true};
+    std::atomic<bool> blocked_{false};
+    std::atomic<bool> hello_{false};
+    std::atomic<bool> closed_{false};
+    std::atomic<int> begins_{0};
+    std::atomic<int> ends_{0};
+    std::atomic<int> gaps_{0};
+    std::atomic<uint64_t> gap_dropped_{0};
+    std::atomic<uint64_t> gap_position_{0};
+    std::atomic<size_t> events_{0};
+    remote::ObserverClient client_;
+};
+
+// A MapTransaction of about 20 KiB: new positions, normals, descriptors and
+// reference distances for 300 of the map's points, starting at `first`.
+remote_test::TransactionScript::TxPtr BigUpdate(remote_test::TransactionScript& script,
+                                                uint32_t first) {
+    std::vector<uint32_t> points;
+    for (uint32_t i = 0; i < 300; ++i) points.push_back(first + i);
+    return script.UpdatePoints(1, points);
+}
+
+}  // namespace
+
+// A client that stops reading overflows its byte bound. It is not dropped: its
+// queue is discarded and, once its handler is free again, it gets a new
+// snapshot (a second SnapshotBegin), continues live, and ends with an Atlas
+// equal to the source's (D-05, GRPC-03). The server never waited for it.
+TEST(ObserverServerTest, SlowClientResyncsOverGrpc) {
+    remote::ObserverServerOptions server_options;
+    server_options.max_pending_bytes = 256 << 10;
+    remote::ObserverServer server(server_options);
+    server.Start();
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    remote_test::TransactionScript script(/*seed=*/3, /*features_per_keyframe=*/2000);
+    size_t published = 0;
+    const auto publish = [&](remote_test::TransactionScript::TxPtr transaction) {
+        source.Notify(std::move(transaction));
+        ++published;
+    };
+
+    remote::ObserverClientOptions target;
+    target.target = TargetOf(server);
+    remote::AtlasMirror mirror;
+    StallingClient client(target, mirror);
+    ASSERT_TRUE(client.WaitForHello());
+    ASSERT_TRUE(WaitUntil([&] { return client.ends() == 1; }));
+
+    // The first live event stops the client's reader.
+    client.Close();
+    publish(script.NewMap(1, /*num_keyframes=*/2, /*num_points=*/1000));
+    ASSERT_TRUE(client.WaitUntilBlocked());
+
+    // Transactions pile up behind it. gRPC flow control and the kernel buffers
+    // absorb some megabytes before the server's writer blocks, so keep
+    // publishing (bounded) until the server counts the overflow.
+    for (size_t i = 0; i < 200; ++i) publish(BigUpdate(script, static_cast<uint32_t>(i % 600)));
+    while (server.stats().dropped_messages == 0 && published < 4000) {
+        for (size_t i = 0; i < 100; ++i) publish(BigUpdate(script, static_cast<uint32_t>(i % 600)));
+        ASSERT_TRUE(WaitUntil([&] { return server.stats().stream_position == published; }));
+    }
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().stream_position == published; }));
+    ASSERT_GT(server.stats().dropped_messages, 0u) << "no overflow after " << published;
+
+    // The client reads again, and 5 more events follow.
+    client.Open();
+    for (size_t i = 0; i < 5; ++i) publish(BigUpdate(script, static_cast<uint32_t>(i * 7)));
+    ASSERT_TRUE(WaitUntil([&] {
+        return mirror.in_sync() && mirror.stream_position() == published;
+    })) << "mirror position " << mirror.stream_position() << " of " << published;
+
+    EXPECT_GE(client.begins(), 2);
+    EXPECT_EQ(client.begins(), client.ends());
+    EXPECT_EQ(client.gaps(), 0);
+    EXPECT_GE(server.stats().resyncs, 1u);
+    remote_test::ExpectAtlasEqual(mirror.atlas(), script.reference());
+}

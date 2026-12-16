@@ -47,9 +47,17 @@ struct EventHandlers {
     // was after the server's first k events, then on_snapshot_end(k); the live
     // events that follow are the server's events k + 1, k + 2, ... (an
     // AtlasMirror consumes exactly this). A stream may carry another snapshot
-    // later: on_snapshot_begin means "forget what you hold of the map".
+    // later (after the client fell behind the server's byte bound):
+    // on_snapshot_begin means "forget what you hold of the map".
     std::function<void(uint64_t stream_position)> on_snapshot_begin;
     std::function<void(uint64_t stream_position)> on_snapshot_end;
+    // The client fell behind the server's byte bound and gets no snapshots (it
+    // did not select MapTransaction, or omitted the snapshot): the server
+    // discarded `dropped_messages` queued messages, the last event they covered
+    // is `stream_position`, and the events that follow are live again. A client
+    // that gets snapshots is never sent a Gap: it sees a new on_snapshot_begin
+    // instead, and a second begin means "forget what you hold of the map".
+    std::function<void(uint64_t dropped_messages, uint64_t stream_position)> on_gap;
     // Called once when the stream has ended, for any reason (also after Stop()).
     std::function<void(const StreamStatus&)> on_closed;
 };

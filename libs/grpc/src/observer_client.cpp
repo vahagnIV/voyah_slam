@@ -103,6 +103,13 @@ void ObserverClient::Impl::ReadLoop() {
                     }
                     break;
                 }
+                case v1::ServerMessage::kGap: {
+                    if (handlers.on_gap) {
+                        handlers.on_gap(message.gap().dropped_messages(),
+                                        message.gap().stream_position());
+                    }
+                    break;
+                }
                 case v1::ServerMessage::kEvent: {
                     // Decode even without a handler: bad wire data ends the stream.
                     events::EventPtr event = detail::DecodeEvent(message.event(), models);

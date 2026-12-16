@@ -90,6 +90,7 @@ EventHandlers AtlasMirror::MakeHandlers(EventHandlers next) {
     EventHandlers handlers;
     handlers.on_hello = std::move(next.on_hello);
     handlers.on_closed = std::move(next.on_closed);
+    handlers.on_gap = std::move(next.on_gap);
     handlers.on_snapshot_begin = [this, after = std::move(next.on_snapshot_begin)](uint64_t position) {
         OnSnapshotBegin(position);
         if (after) after(position);

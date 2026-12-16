@@ -35,6 +35,10 @@ void ValidateOptions(const ObserverServerOptions& options) {
         throw std::invalid_argument(
             "voyahslam::remote::ObserverServer: keepalive times must be positive");
     }
+    if (options.max_pending_bytes == 0) {
+        throw std::invalid_argument(
+            "voyahslam::remote::ObserverServer: max_pending_bytes must be positive");
+    }
 }
 
 // True for an address that only this machine can reach: IPv4 loopback
@@ -88,7 +92,8 @@ private:
 
 ObserverServer::Impl::Impl(ObserverServerOptions server_options)
     : options(std::move(server_options)),
-      hub(detail::EventHubOptions{}, inbox.wake_signal()),
+      hub(detail::EventHubOptions{.max_pending_bytes = options.max_pending_bytes},
+          inbox.wake_signal()),
       observer_thread(inbox.wake_signal()) {}
 
 ObserverServer::Impl::~Impl() { Stop(); }
@@ -244,5 +249,15 @@ void ObserverServer::Start() { impl_->Start(); }
 void ObserverServer::Stop() { impl_->Stop(); }
 
 int ObserverServer::port() const { return impl_->port; }
+
+ObserverStats ObserverServer::stats() const {
+    ObserverStats stats;
+    stats.clients = impl_->active_clients.load(std::memory_order_acquire);
+    stats.stream_position = impl_->hub.stream_position();
+    stats.resyncs = impl_->hub.resyncs();
+    stats.gaps = impl_->hub.gaps();
+    stats.dropped_messages = impl_->hub.dropped_messages();
+    return stats;
+}
 
 }  // namespace voyahslam::remote

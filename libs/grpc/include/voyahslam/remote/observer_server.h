@@ -31,6 +31,28 @@ struct ObserverServerOptions {
     // dropped, so a dead client cannot hold a handler thread for hours.
     int keepalive_time_ms = 30000;
     int keepalive_timeout_ms = 10000;
+    // Bytes of encoded messages one client's queue may hold while the client
+    // does not keep up (a slow network or a stalled consumer). Server-side only:
+    // nothing a client sends can raise it. The bound is inclusive (a queue of
+    // exactly this many bytes is accepted, one more byte overflows), and a
+    // single message larger than the bound is still accepted into an empty
+    // queue, so a huge loop-correction transaction always flows; the queue
+    // therefore never holds more than the bound plus the largest message.
+    // On overflow the queue is discarded: a client that selected MapTransaction
+    // is brought back with a fresh snapshot (a new SnapshotBegin; its
+    // AtlasMirror resets and rebuilds), a client without snapshots gets a Gap
+    // message and continues live. A slow client never slows SLAM, the observer
+    // or other clients (D-05). Must be positive.
+    uint64_t max_pending_bytes = uint64_t{128} << 20;
+};
+
+// Counters of an ObserverServer (see ObserverServer::stats()).
+struct ObserverStats {
+    uint32_t clients = 0;           // streams open now
+    uint64_t stream_position = 0;   // events the observer has processed
+    uint64_t resyncs = 0;           // overflows answered with a fresh snapshot
+    uint64_t gaps = 0;              // overflows answered with a Gap message
+    uint64_t dropped_messages = 0;  // queued messages discarded by those overflows
 };
 
 // Streams the library's events to remote clients over gRPC (voyah_grpc,
@@ -56,8 +78,9 @@ struct ObserverServerOptions {
 // Start(), Stop() and the destructor belong to one controlling thread.
 class ObserverServer {
 public:
-    // Throws std::invalid_argument for an empty address, max_clients 0 or a
-    // non-positive keepalive value. Nothing listens until Start().
+    // Throws std::invalid_argument for an empty address, max_clients 0, a
+    // non-positive keepalive value or max_pending_bytes 0. Nothing listens
+    // until Start().
     explicit ObserverServer(ObserverServerOptions options = {});
     // Calls Stop().
     ~ObserverServer();
@@ -89,6 +112,9 @@ public:
 
     // The port the server listens on (after Start()); 0 before.
     [[nodiscard]] int port() const;
+
+    // The counters, readable from any thread at any time.
+    [[nodiscard]] ObserverStats stats() const;
 
 private:
     friend class ObserverClient;
