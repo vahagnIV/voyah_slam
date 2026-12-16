@@ -26,17 +26,26 @@ bool Fits(uint64_t queued, uint64_t bytes, uint64_t bound) {
     return queued == 0 || queued + bytes <= bound;
 }
 
+struct Purged {
+    uint64_t messages = 0;  // queued events and markers discarded
+    uint64_t gapped = 0;    // messages that Gap items among them already stood for
+};
+
 // Pops and frees every queued item (observer thread; the handler may pop at the
-// same time, each item goes to exactly one of them). Returns how many messages
-// the discarded items stood for.
-uint64_t Purge(EventSession& session) {
-    uint64_t discarded = 0;
+// same time, each item goes to exactly one of them). A queued Gap is not a lost
+// message but a record of earlier losses: its count is carried into the next Gap.
+Purged Purge(EventSession& session) {
+    Purged purged;
     QueuedItem item;
     while (session.queue.try_dequeue(item)) {
         session.queued_bytes.fetch_sub(item.bytes, std::memory_order_acq_rel);
-        ++discarded;
+        if (item.message->has_gap()) {
+            purged.gapped += item.message->gap().dropped_messages();
+        } else {
+            ++purged.messages;
+        }
     }
-    return discarded;
+    return purged;
 }
 
 }  // namespace
@@ -183,7 +192,7 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             if (!wants(session)) continue;
             const auto found = std::ranges::find(encoded, session->KeyOf(type), &Encoded::key);
             if (found == encoded.end() || !found->message) continue;
-            Deliver(*session, found->message, found->bytes);
+            Deliver(*session, found->message, found->bytes, position);
         }
     }
 
@@ -193,13 +202,12 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
     return did_work;
 }
 
-void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t bytes) {
+void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t bytes,
+                       uint64_t position) {
     // Only this thread adds to queued_bytes, so a stale (too high) reading can
     // only overflow a little early, never accept too much.
     const uint64_t queued = session.queued_bytes.load(std::memory_order_acquire);
-    // A session that gets no snapshot has no overflow path yet: its queue is not
-    // bounded (the Gap path replaces this).
-    if (Fits(queued, bytes, options_.max_pending_bytes) || !session.wants_snapshot) {
+    if (Fits(queued, bytes, options_.max_pending_bytes)) {
         // Added before the enqueue: the handler subtracts after its dequeue, so
         // the count can never go below zero.
         session.queued_bytes.fetch_add(bytes, std::memory_order_acq_rel);
@@ -210,16 +218,31 @@ void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t 
 
     // Overflow (D-05): the client does not keep up. Everything queued is stale
     // from here on; the new generation tells the handler so, also for an item it
-    // popped before the purge. A Mapping client gets a fresh snapshot, but only
-    // once its handler is ready: the replica is copied then, not now.
-    session.generation.fetch_add(1, std::memory_order_acq_rel);
-    const uint64_t discarded = Purge(session) + 1;  // the new message is dropped too
-    dropped_messages_.fetch_add(discarded, std::memory_order_acq_rel);
-    EventSession::State state = session.state.load(std::memory_order_acquire);
-    while (state != EventSession::State::Closed &&
-           !session.state.compare_exchange_weak(state, EventSession::State::NeedsSnapshot,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
+    // popped before the purge.
+    const uint32_t generation = session.generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const Purged purged = Purge(session);
+    const uint64_t lost = purged.messages + 1;  // the new message is dropped too
+    dropped_messages_.fetch_add(lost, std::memory_order_acq_rel);
+    if (session.wants_snapshot) {
+        // A client with snapshots is brought back by a fresh one, but only once
+        // its handler is ready: the replica is copied then, not now.
+        EventSession::State state = session.state.load(std::memory_order_acquire);
+        while (state != EventSession::State::Closed &&
+               !session.state.compare_exchange_weak(state, EventSession::State::NeedsSnapshot,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+        }
+    } else {
+        // A client without snapshots stays Live and is told what it lost: one Gap
+        // in place of the discarded messages, counting those of an earlier Gap
+        // that was still queued.
+        auto gap = std::make_shared<v1::ServerMessage>();
+        gap->mutable_gap()->set_dropped_messages(lost + purged.gapped);
+        gap->mutable_gap()->set_stream_position(position);
+        const size_t gap_bytes = gap->ByteSizeLong();
+        session.queued_bytes.fetch_add(gap_bytes, std::memory_order_acq_rel);
+        session.queue.enqueue(QueuedItem{std::move(gap), gap_bytes, generation});
+        gaps_.fetch_add(1, std::memory_order_acq_rel);
     }
     session.wake.Notify();
 }
@@ -307,6 +330,13 @@ SessionEnd RunEventSession(EventSession& session, const v1::ServerMessage& hello
 
     if (!write(hello)) return SessionEnd::PeerGone;
 
+    // The generation of the newest SnapshotBegin or Gap written so far. An item
+    // queued under an older one belongs before it, so it is never written after
+    // it. Judged against what this thread itself wrote, not against the
+    // observer's counter: an item taken just before an overflow is still a real,
+    // in-order message and goes out ahead of the Gap that counts what followed.
+    uint32_t floor_generation = session.generation.load(std::memory_order_acquire);
+
     while (true) {
         const uint32_t seen = session.wake.Snapshot();
         const EventSession::State state = session.state.load(std::memory_order_acquire);
@@ -318,6 +348,10 @@ SessionEnd RunEventSession(EventSession& session, const v1::ServerMessage& hello
             std::shared_ptr<const SnapshotAtlas> atlas =
                 session.snapshot.exchange(nullptr, std::memory_order_acq_rel);
             const uint64_t position = session.join_position.load(std::memory_order_acquire);
+            // The observer pushes nothing between the overflow that bumped the
+            // generation and this admission, so this is the generation of every
+            // item that follows the snapshot.
+            floor_generation = session.generation.load(std::memory_order_acquire);
             if (atlas) {
                 const std::optional<SessionEnd> ended = WriteSnapshot(
                     *atlas, position, session.KeyOf(events::EventType::MapTransaction),
@@ -348,9 +382,8 @@ SessionEnd RunEventSession(EventSession& session, const v1::ServerMessage& hello
             QueuedItem item;
             while (session.queue.try_dequeue(item)) {
                 session.queued_bytes.fetch_sub(item.bytes, std::memory_order_acq_rel);
-                // Queued under an older generation than the session's current one:
-                // an overflow discarded it, never write it after what replaced it.
-                if (item.generation != session.generation.load(std::memory_order_acquire)) continue;
+                if (item.generation < floor_generation) continue;  // stale
+                if (item.message->has_gap()) floor_generation = item.generation;
                 if (!write(*item.message)) return SessionEnd::PeerGone;
             }
         }

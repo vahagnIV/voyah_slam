@@ -102,8 +102,9 @@ public:
     // adds before it enqueues; whoever pops an item subtracts after the pop.
     std::atomic<uint64_t> queued_bytes{0};
     // Bumped by the observer thread on every overflow (before the purge). An item
-    // queued under an older generation than the current one is stale: the
-    // handler drops it instead of writing it after the newer SnapshotBegin or Gap.
+    // queued under an older generation than the newest SnapshotBegin or Gap the
+    // handler wrote is stale: the handler drops it instead of writing it after
+    // that.
     std::atomic<uint32_t> generation{0};
     // Set by the handler when it is in NeedsSnapshot, has dropped the stale
     // items and is about to write: the observer then takes a replica copy for
@@ -205,9 +206,11 @@ public:
     }
 
 private:
-    // Observer thread: queues `message` for `session`, or overflows the session
-    // when it would take the queue over the byte bound.
-    void Deliver(EventSession& session, const MessagePtr& message, size_t bytes);
+    // Observer thread: queues `message` (the event at stream position `position`)
+    // for `session`, or overflows the session when it would take the queue over
+    // the byte bound.
+    void Deliver(EventSession& session, const MessagePtr& message, size_t bytes,
+                 uint64_t position);
 
     EventHubOptions options_;
     events::WakeSignal& observer_wake_;
