@@ -69,6 +69,11 @@ struct ObserverClientOptions {
     // stream with INTERNAL (the event stream is unaffected). The default, 64 MiB,
     // holds a 4096 x 4096 RGB image. Must be positive.
     uint64_t max_image_bytes = uint64_t{64} << 20;
+    // false (the default): a stream whose server is not reachable ends at once
+    // with UNAVAILABLE (on_closed). true: Subscribe() and SubscribeImages() wait
+    // for the server to come up (gRPC "wait for ready"), so a client may be
+    // started before its server; Stop() ends the wait. Applies to both streams.
+    bool wait_for_ready = false;
 };
 
 // A read-only subscriber: connects to an ObserverServer, subscribes to its event

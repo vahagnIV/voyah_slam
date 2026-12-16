@@ -488,6 +488,33 @@ TEST(ObserverServerTest, LoopbackClientReceivesEvents) {
     ExpectEquals(client.Events().at(0), kSpecs[0]);
 }
 
+// A client started before its server waits for it with wait_for_ready (the
+// example monitor's --wait), and does not fail with UNAVAILABLE.
+TEST(ObserverServerTest, WaitForReadyClientConnectsWhenServerStarts) {
+    int port = 0;
+    {
+        // A free loopback port: bind one, read it back, release it.
+        remote::ObserverServer probe;
+        probe.Start();
+        port = probe.port();
+        ASSERT_GT(port, 0);
+    }
+    remote::ObserverClientOptions options;
+    options.target = "127.0.0.1:" + std::to_string(port);
+    options.wait_for_ready = true;
+    CollectingClient client(options);
+    std::this_thread::sleep_for(milliseconds(300));  // the server is not up yet
+    EXPECT_FALSE(client.closed());
+    EXPECT_EQ(client.hello_count(), 0);
+
+    remote::ObserverServerOptions server_options;
+    server_options.address = "127.0.0.1:" + std::to_string(port);
+    remote::ObserverServer server(server_options);
+    server.Start();
+    ASSERT_TRUE(client.WaitForHello());
+    EXPECT_FALSE(client.closed());
+}
+
 // Captures the warnings of the "ObserverServer" logger while it lives.
 class LogCapture {
 public:

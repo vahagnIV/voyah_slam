@@ -180,6 +180,7 @@ struct ObserverClient::Impl {
     ImageHandlers image_handlers;
     ImageStreamOptions image_options;
     uint64_t max_image_bytes = 0;
+    bool wait_for_ready = false;
     std::unique_ptr<grpc::ClientContext> image_context;
     std::thread image_reader;
     std::atomic<std::thread::id> image_reader_id{};
@@ -341,6 +342,7 @@ ObserverClient::ObserverClient(ObserverClientOptions options) : impl_(std::make_
     }
     ValidateOptions(options);
     impl_->max_image_bytes = options.max_image_bytes;
+    impl_->wait_for_ready = options.wait_for_ready;
     impl_->channel = grpc::CreateCustomChannel(options.target, grpc::InsecureChannelCredentials(),
                                                ChannelArgs(options));
     impl_->stub = v1::SlamObserver::NewStub(impl_->channel);
@@ -353,6 +355,7 @@ ObserverClient::ObserverClient(ObserverServer& server, ObserverClientOptions opt
     : impl_(std::make_unique<Impl>()) {
     ValidateOptions(options);
     impl_->max_image_bytes = options.max_image_bytes;
+    impl_->wait_for_ready = options.wait_for_ready;
     ObserverServer::Impl& server_impl = *server.impl_;
     if (server_impl.lifecycle.load(std::memory_order_acquire) !=
             ObserverServer::Impl::Lifecycle::Started ||
@@ -382,6 +385,7 @@ void ObserverClient::Subscribe(EventHandlers handlers, StreamOptions options) {
     impl_->handlers = std::move(handlers);
     impl_->options = std::move(options);
     impl_->context = std::make_unique<grpc::ClientContext>();
+    if (impl_->wait_for_ready) impl_->context->set_wait_for_ready(true);
     impl_->reader = std::thread([impl = impl_.get()] { impl->ReadLoop(); });
 }
 
@@ -393,6 +397,7 @@ void ObserverClient::SubscribeImages(ImageHandlers handlers, ImageStreamOptions 
     impl_->image_handlers = std::move(handlers);
     impl_->image_options = std::move(options);
     impl_->image_context = std::make_unique<grpc::ClientContext>();
+    if (impl_->wait_for_ready) impl_->image_context->set_wait_for_ready(true);
     impl_->image_reader = std::thread([impl = impl_.get()] { impl->ImageReadLoop(); });
 }
 
