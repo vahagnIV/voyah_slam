@@ -1,0 +1,47 @@
+# voyah_grpc: the gRPC event observer (server) and its C++ client. Optional:
+# added by libs/CMakeLists.txt only with VOYAHSLAM_WITH_GRPC (Conan option
+# with_grpc). Namespace voyahslam::remote, proto package voyahslam.remote.v1.
+# gRPC, protobuf, libpng and libjpeg-turbo are PRIVATE: no public header of
+# this library includes them.
+add_library(voyah_grpc
+    proto/voyahslam/remote/v1/slam_observer.proto
+)
+
+voyah_optimize_target(voyah_grpc)
+
+set(VOYAHSLAM_GRPC_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen)
+file(MAKE_DIRECTORY ${VOYAHSLAM_GRPC_GEN_DIR})
+
+# protoc output (messages, then the service stubs) goes to a private gen
+# directory; protobuf_generate adds the generated sources to the target.
+protobuf_generate(
+    TARGET voyah_grpc
+    LANGUAGE cpp
+    PROTOC_OUT_DIR ${VOYAHSLAM_GRPC_GEN_DIR}
+    IMPORT_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/proto
+)
+protobuf_generate(
+    TARGET voyah_grpc
+    LANGUAGE grpc
+    GENERATE_EXTENSIONS .grpc.pb.h .grpc.pb.cc
+    PLUGIN "protoc-gen-grpc=${VOYAHSLAM_GRPC_CPP_PLUGIN}"
+    PROTOC_OUT_DIR ${VOYAHSLAM_GRPC_GEN_DIR}
+    IMPORT_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/proto
+)
+
+target_include_directories(voyah_grpc
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+    PRIVATE ${VOYAHSLAM_GRPC_GEN_DIR}
+)
+
+target_compile_definitions(voyah_grpc
+    PRIVATE VOYAHSLAM_VERSION_STRING="${PROJECT_VERSION}"
+)
+
+target_link_libraries(voyah_grpc
+    PUBLIC voyah_slam
+    PRIVATE gRPC::grpc++
+    PRIVATE protobuf::libprotobuf
+)

@@ -1,0 +1,58 @@
+// Wire format of the voyahslam gRPC event observer (voyah_grpc, Phase 3.2).
+//
+// One-way: SLAM is the server, clients subscribe to a server-streaming RPC and
+// receive what SLAM publishes. Nothing a client sends changes SLAM state: the
+// only request is the schema version (later: stream options).
+syntax = "proto3";
+
+package voyahslam.remote.v1;
+
+service SlamObserver {
+  // The event stream. The first message of every stream is Hello.
+  rpc Subscribe(SubscribeRequest) returns (stream ServerMessage);
+}
+
+message SubscribeRequest {
+  // Must equal the server's schema version (Hello.schema_version), otherwise
+  // the call ends with INVALID_ARGUMENT.
+  uint32 schema_version = 1;
+}
+
+message ServerMessage {
+  // Field numbers fixed for the messages later plans add: snapshot_begin = 2,
+  // snapshot_end = 4, gap = 5. Never reuse a number.
+  oneof payload {
+    Hello hello = 1;
+    Event event = 3;
+  }
+}
+
+message Hello {
+  uint32 schema_version = 1;
+  string library_version = 2;
+  // ORB descriptor length in bytes (32 today); a later extractor may differ.
+  uint32 descriptor_size = 3;
+}
+
+message Event {
+  // Counts the events the server's observer popped from its inbox, starting at
+  // 1. For a client that receives every event type it increases by exactly 1
+  // per event.
+  uint64 stream_position = 1;
+  uint32 map_id = 2;
+  bool priority = 3;
+  // The numbers below never mirror events::EventType values (those moved
+  // twice). Numbers for the other types, fixed here for the later plans:
+  // map_transaction = 10, frame_tracked = 11, initialization_measurement = 13,
+  // relocalized_in_map = 14, loop_detected = 15, loop_candidates = 16,
+  // loop_rejected = 17, global_ba_finished = 18.
+  oneof body {
+    TrackingLost tracking_lost = 12;
+  }
+}
+
+message TrackingLost {
+  double timestamp = 1;
+  // "final" is a C++ keyword with special meaning, so the field is is_final.
+  bool is_final = 2;
+}

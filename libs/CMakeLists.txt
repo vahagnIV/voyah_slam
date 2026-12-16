@@ -3,6 +3,12 @@ add_subdirectory(events)
 add_subdirectory(algs)
 add_subdirectory(slam)
 
+# Optional: the gRPC event observer and its client (not part of the umbrella
+# target or of the install list below).
+if(VOYAHSLAM_WITH_GRPC)
+    add_subdirectory(grpc)
+endif()
+
 # Shared test helpers (voyah_test_support), used by the libraries' tests.
 if(VOYAHSLAM_BUILD_TESTS)
     add_subdirectory(test_support)
