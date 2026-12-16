@@ -34,6 +34,21 @@ must be kept.
 | stb | MIT or public domain |
 | g2o (BSD parts) | BSD-2-Clause |
 
+With the Conan option `with_grpc=True` (the optional `voyah_grpc` library only; the default and
+the Android packages do not contain them), the package also links:
+
+| Library | Licence |
+|---|---|
+| gRPC | Apache-2.0 |
+| Protocol Buffers | BSD-3-Clause |
+| Abseil | Apache-2.0 |
+| RE2 | BSD-3-Clause |
+| c-ares | MIT |
+| OpenSSL 3 | Apache-2.0 |
+| zlib | Zlib |
+| libpng | PNG Reference Library License version 2 |
+| libjpeg-turbo | IJG License, BSD-3-Clause and Zlib |
+
 Tests, examples and tools also use GoogleTest (BSD-3-Clause), OpenCV
 (Apache-2.0), Pangolin (MIT) and yaml-cpp (MIT); none of them is part of the
 package.

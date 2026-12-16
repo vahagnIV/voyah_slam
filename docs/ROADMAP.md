@@ -276,6 +276,22 @@ normal and when a reference moves, and sends it in `MapTransaction` (`new_distan
 `MapTransaction` layout changed, so this is a minor version with soname 0.12. See DESIGN
 "Package version 0.12.0".
 
+## gRPC event observer (Phase 3.2)
+
+**Done** in 0.12.1 on branch `feat/phase3.2-grpc-observer`; the merge waits for the user's "merge and
+push". Goal (REMOTE-01 first step, LATE-01 for this observer): watch a running SLAM from another
+process or machine, with the map, the events and the camera images, without ever slowing SLAM. What
+shipped: the optional library `voyah_grpc` behind the Conan option `with_grpc` (off by default; the
+default and Android packages never depend on gRPC); an `ObserverServer` that streams every event type;
+a snapshot of the map on connect and a resync of clients that do not keep up; per-client stream
+options (event types, light presets); camera images on a second stream (raw, PNG or JPEG,
+downscaled); a C++ client (`ObserverClient`, `AtlasMirror`, `ImageStore`); the example apps' `--grpc`
+and a console `grpc_observer_monitor`. Loopback by default, no TLS or authentication. Deferred (see
+`docs/TODO.md`, "gRPC observer"): TLS and authentication, a client-only library, the callback API,
+clients in other languages, a viewer app feeding `SceneState`, sending shared measurements once, the
+image sequence-number fallback, sanitizer runs of the fan-out tests. See DESIGN "gRPC Event Observer
+(voyah_grpc, Phase 3.2)".
+
 ## 6. TUM-VI tuning
 
 At the very end. First item: **done** (Phase 2, 0.10.0, branch

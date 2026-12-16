@@ -1397,6 +1397,28 @@ Quality" (smoke table there).
       slow client logs one warning from the observer thread, so a client that
       never keeps up and gets Gaps logs about once per bound's worth of
       messages. Fine at the 128 MiB default; a small bound floods the log.
+- [ ] **Image sequence-number fallback** (D-17, plan 03.2-10): clients find
+      the image of an event by `(timestamp, camera)`. Only if real use shows
+      duplicate or jittery timestamps from a camera driver, add an explicit
+      image sequence number through the measurement and the events (the server
+      already warns once per distinct repeated timestamp).
+- [ ] **Send a shared measurement once and reference it** (D-09, RESEARCH
+      Pitfall 9): measurements cross by value wherever they appear, so a
+      keyframe's measurement crosses twice today (`FrameTracked`, then the
+      keyframe in `MapTransaction`). Reference an earlier copy instead if the
+      stream's bandwidth ever matters.
+- [ ] **Run `SessionFanOutTest` and `SessionOverflowTest` under TSan** (RESEARCH
+      Pitfall 7): they are transport-agnostic (no sockets, no gRPC), so a TSan
+      build could compile just the hub and its tests without enabling `with_grpc`
+      there (the Conan gRPC stack is not instrumented).
+- [ ] **A viewer app feeding `SceneState` from `ObserverClient`** (D-10: no
+      viewer in Phase 3.2): the events and the `AtlasMirror` are there; an app
+      that draws them (the remote counterpart of `MapViewer`) is not built.
+- [ ] **`ObserverServer::Stop()` takes about 1 s whenever a stalled client is
+      attached** (2026-12-16, plan 03.2-08 measurement, inside the 3 s bar of
+      `StalledStreamsDelayNothing`): the cause was not investigated; possibly the
+      one second shutdown deadline of the gRPC server waiting for the blocked
+      `Write`, to be checked before tightening it.
 
 ## Visualization
 

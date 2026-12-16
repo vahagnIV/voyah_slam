@@ -78,8 +78,8 @@ conan install . --output-folder=cmake-build-debug --build=missing -pr profiles/l
       -s build_type=Debug -o with_tests=True -o with_examples=True
 cmake --preset conan-debug
 cmake --build cmake-build-debug/build/Debug -j"$(nproc)"
-cmake --build cmake-build-debug/build/Debug --target check       # unit tests (792, ~10 s)
-cmake --build cmake-build-debug/build/Debug --target check_all   # every test (832, ~30 s)
+cmake --build cmake-build-debug/build/Debug --target check       # unit tests (~10 s)
+cmake --build cmake-build-debug/build/Debug --target check_all   # every test (a few minutes)
 ```
 
 `check` runs `ctest -L unit`, `check_all` runs every label (`unit`, `integration`, `vocabulary`); both build the
@@ -103,6 +103,20 @@ The library, tests, examples and the visualization library build in one CMake tr
 The presets come from the Conan-generated `CMakePresets.json`, which `CMakeUserPresets.json`
 includes (so the `conan install` must run first).
 
+**With the gRPC observer** (`with_grpc`, off by default; see "gRPC observer"), the Debug tree is
+installed with the gRPC profile as host and the plain profile as build profile:
+
+```
+conan install . --output-folder=cmake-build-debug --build=missing \
+      -pr:h profiles/linux-gcc13-grpc -pr:b profiles/linux-gcc13 -s build_type=Debug \
+      -o with_tests=True -o with_examples=True -o with_grpc=True
+```
+
+The first such install builds gRPC 1.84.0 from source once (prebuilt binaries exist only for
+`gnu17`; about 9 minutes on a 22-core machine). `-pr:b` matters: the `protoc` and `grpc_cpp_plugin`
+tools are built for the build profile, which must be the same Release `gnu20` one. The sanitizer
+(TSan, ASan) trees stay without `with_grpc`: the Conan gRPC stack is not instrumented.
+
 **Build options.** `conanfile.py` (the package recipe, also used for these dev installs) has
 the options `with_tests` and `with_examples` (both False by default). They set the CMake
 options `VOYAHSLAM_BUILD_TESTS` and `VOYAHSLAM_BUILD_EXAMPLES` (cache variables in the
@@ -123,7 +137,7 @@ equivalent. Dependencies built for `gnu17` are reused (Conan's cppstd compatibil
 
 ## Install locally (Conan package)
 
-The package is `voyahslam/0.12.0` (options `shared`, default False, and `fPIC`). g2o first
+The package is `voyahslam/0.12.1` (options `shared`, default False, and `fPIC`). g2o first
 (once per profile and build type; see "One-time: package g2o with Conan"):
 
 ```
@@ -139,7 +153,7 @@ consumer). `shared=True` is rejected on Windows (no export macros) and together 
 `compiler.libcxx=c++_static` (see "Android"); shared libraries get versioned sonames
 (`libvoyah_slam.so.0.12`) and an `$ORIGIN` runpath.
 
-A consumer (`conanfile.txt` with `[requires] voyahslam/0.12.0`, generators `CMakeDeps` and
+A consumer (`conanfile.txt` with `[requires] voyahslam/0.12.1`, generators `CMakeDeps` and
 `CMakeToolchain`) must also build with C++20: install its dependencies with
 `-pr profiles/linux-gcc13` (or `-s compiler.cppstd=gnu20`, or a profile of its own that sets
 `compiler.cppstd` to 20 / gnu20), otherwise `validate()` rejects the package:
@@ -200,7 +214,7 @@ concurrentqueue, stb; our g2o) build unpatched. `test_package` is cross-built bu
    after `conan create` of a new voyahslam version). From this repository:
 
    ```
-   conan install --requires=voyahslam/0.12.0 -g CMakeDeps \
+   conan install --requires=voyahslam/0.12.1 -g CMakeDeps \
          -pr:h profiles/android-arm64 -pr:b default \
          --output-folder=<app>/app/src/main/cpp/voyahslam-deps
    ```
@@ -385,6 +399,55 @@ auto wider = extractor.DetectAndExtract(image, number_of_features, workspace, ma
 - A mask of another size than the image throws `std::invalid_argument` (in every build).
 - The example apps take no mask yet (planned in `docs/TODO.md`); they call the overloads without
   one, which are unchanged.
+
+## gRPC observer
+
+Since 0.12.1 an optional library, `voyah_grpc`, lets another process (on the same machine or
+another one) watch a running SLAM: the library's events (poses, tracking state, map changes,
+loop closures), the map itself and the camera images. It is one-way and read-only: a client
+subscribes and receives, nothing a client sends changes SLAM, and a slow or stalled client never
+slows SLAM, the server or the other clients. A client that connects late gets a snapshot of the
+map first and then the live events, so its copy of the map ends up equal to the SLAM's.
+
+Enable it with the Conan option `with_grpc` (`conan create . --build=missing -pr:h
+profiles/linux-gcc13 -pr:b profiles/linux-gcc13 -o with_grpc=True`; static and shared both work).
+The package then has the extra component `voyahslam::voyah_grpc`, which a consumer links next to
+`voyahslam::voyahslam`; gRPC, protobuf, libpng and libjpeg-turbo are used only inside it, and the
+default package and the Android package never depend on them. The first build compiles gRPC from
+source (see "Build and test").
+
+Server side (headers `voyahslam/remote/`): create a `remote::ObserverServer`, keep the
+subscriptions returned by `Attach(slam)` in a vector declared before the `Slam` (Attach before
+`slam.Start()`), call `Start()` (the port bound is `port()`), call `PublishImage(timestamp,
+camera, image)` right after `Track()` for every camera whose image clients should see, and `Stop()`
+after `Slam::Stop()`. Client side: a `remote::ObserverClient` with the server's address,
+`Subscribe(handlers, options)` for the events and `SubscribeImages(handlers, options)` for the
+images. The handlers run on the client's reader threads. `StreamOptions` chooses what comes
+(`Everything()` is the default; `MapAndPoses()` is the light stream a viewer needs; event types,
+omitted measurements or descriptors), `ImageStreamOptions` the cameras, every Nth image, a
+downscale factor (default 2) and raw, PNG or JPEG. A `remote::AtlasMirror` rebuilds the map from
+the stream (its `MakeHandlers` plugs into the client), and a `remote::ImageStore` finds the image
+of an event by timestamp and camera.
+
+**Security.** The stream has no TLS and no authentication. The server listens on loopback
+(`127.0.0.1`, a port the operating system chooses) unless the app passes another address, and
+then logs a warning, because anyone who can reach the port sees the map and the camera images.
+To watch from another machine, keep the default and tunnel it:
+
+```
+ssh -N -L 50051:127.0.0.1:50051 user@slam-machine      # the app serves on 127.0.0.1:50051
+grpc_observer_monitor 127.0.0.1:50051 --wait
+```
+
+TLS, authentication and clients in other languages are not part of this release (`docs/TODO.md`).
+
+**Example apps.** In a `with_grpc` build both full-SLAM apps take `--grpc=ADDRESS` (for example
+`--grpc=127.0.0.1:50051`) and `--grpc_linger=S` (keep serving S seconds after the run), publish
+their camera images and print the address they listen on. `examples/grpc_observer/grpc_observer_monitor`
+is a small console client: it prints the server's hello, counts the events, mirrors the map with
+an `AtlasMirror` and prints the images it receives (`--stream=everything|map-and-poses|tracking`,
+`--images=off|raw|png|jpeg`, `--downscale`, `--every`, `--wait`, `--seconds`). Without `with_grpc`
+the apps are unchanged and refuse `--grpc` with a message.
 
 ## License
 

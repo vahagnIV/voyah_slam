@@ -1041,14 +1041,15 @@ Specs: `docs/superpowers/specs/2026-10-04-pangolin-viewer-design.md`
 
 ## gRPC Event Observer (voyah_grpc, Phase 3.2)
 
-*Status (plan 03.2-08): every event type crosses the wire (plan 03.2-02), a
-client that connects mid-run gets the map as a snapshot, then the live events
-(plan 03.2-03), each client chooses what it receives ("Per-client options"), a
-client that does not keep up is resynced or told of its gap ("Slow clients"), and
+*Status (Phase 3.2, package 0.12.1): done. Every event type crosses the wire, a
+client that connects mid-run gets the map as a snapshot and then the live events
+("Late joining"), each client chooses what it receives ("Per-client options"), a
+client that does not keep up is resynced or told of its gap ("Slow clients"),
 camera images travel on a second stream, raw, PNG or JPEG, and the client library
 finds the image of an event by its timestamp ("Camera images"); a real SLAM run
-watched over loopback TCP proves it end to end ("Testing"). The later plans of
-Phase 3.2 extend this section.*
+watched over loopback TCP proves it end to end ("Testing"), and the example apps
+serve it ("Example Applications"). Deferred items are in `docs/TODO.md`; the real
+two-machine watch is a manual release-gate step.*
 
 **Purpose.** REMOTE-01's first step: a remote process watches a running SLAM
 (a viewer, a recorder, app monitoring). **One-way (D-01):** SLAM to listeners.
@@ -1136,6 +1137,24 @@ tools of the build context must be Release gnu20 too, or Conan rebuilds the
 stack without a build type and fails). Never enable `with_grpc` in the TSan or
 ASan trees: the Conan gRPC stack is not instrumented.
 
+**Installed package (0.12.1, GRPC-01).** With `with_grpc` the recipe adds the
+component `voyahslam::voyah_grpc` (requires `voyah_slam`, `grpc::grpc++`,
+`protobuf::libprotobuf`, `libpng::libpng`, `libjpeg-turbo::turbojpeg`; protobuf is a
+direct requirement as well, pinned equal to grpc's) and `libs/CMakeLists.txt`
+installs `libvoyah_grpc` and the `voyahslam/remote/` headers (the generated protobuf
+headers stay private); the umbrella `voyahslam` target stays the four core
+libraries, so a consumer opts in by linking `voyahslam::voyah_grpc`. Through Conan
+the package-level target `voyahslam::voyahslam` aggregates every component, so a
+`with_grpc` package's package-level target also links it. The CMake config finds
+gRPC, protobuf, PNG and libjpeg-turbo only for a static package built with
+`with_grpc`. `test_package` passes the tested package's `with_grpc` value as
+`VOYAHSLAM_TEST_GRPC` and then starts and stops an `ObserverServer` through
+`voyahslam::voyah_grpc`. Static and shared `with_grpc` packages both build and run it
+(`conan create . -pr:h profiles/linux-gcc13 -pr:b profiles/linux-gcc13 -o
+with_grpc=True`, also `-o shared=True`; `-pr:b` as for the dev trees). The default
+and the android-arm64 packages and graphs are unchanged: no grpc, protobuf, abseil,
+libpng or libjpeg-turbo node.
+
 **Namespace and headers.** `voyahslam::remote`, include root
 `voyahslam/remote/`, proto package `voyahslam.remote.v1`: not `voyahslam::grpc`,
 because inside `namespace voyahslam` the name `grpc::Server` would resolve to
@@ -1173,8 +1192,8 @@ and any number it does not know.
   (`NewFrame`, `FrameTracked`, `InitializationMeasurement`). The client interns
   distortion models by (type, coefficient bit patterns) per stream, so
   measurements of one stream share one model pointer as they do in the producer.
-  Sending a measurement once and referencing it later is a TODO item (plan
-  03.2-10). `Measurement` also has a `stub` case, reserved for streams without
+  Sending a measurement once and referencing it later is a TODO item
+  (`docs/TODO.md`). `Measurement` also has a `stub` case, reserved for streams without
   images; this client rejects it until it is enabled.
 - **Frame timestamp** (D-17): every `NewFrame` carries its timestamp (the left
   camera's for binocular) next to the measurement; the decoder rejects a value
@@ -1664,7 +1683,7 @@ without a dataset: synthetic sequences and images only.
 - **Sanitizers.** `with_grpc` stays out of the TSan and ASan trees (the Conan gRPC
   stack is not instrumented, "Packaging (D-11)"); the transport-agnostic fan-out and
   overflow tests above are the ones a sanitizer tree could run later, recorded in
-  `docs/TODO.md` by plan 03.2-10.
+  `docs/TODO.md`.
 
 ## ORB Extractor Workspace (ownership audit #7, 0.7.0)
 
@@ -5955,6 +5974,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-13 | **Image encodings and client lookups: raw, PNG and JPEG encoded once per key; `ImageStore` by timestamp (D-16, D-17; GRPC-05).** [USER DECISION 2026-12-13: D-16 the client chooses raw, PNG or JPEG; D-17 the image is found by its timestamp, with no image id in the core. The defaults (PNG level 1, JPEG quality 85, decode cap 64 MiB, store capacity 64 per camera), the encode-once key, the decode hardening and the FrameId index are Claude's discretion from the research measurements.] The image worker encodes each image once per distinct (format, PNG level or JPEG quality, effective downscale, `every_nth`) and shares the message; the client decodes under `max_image_bytes` after checking the header against the message; `ImageStore` keeps the newest images per camera by the timestamp's bit pattern and offers `ImageFor` / `ImagesFor` for the frame-bearing events, with a FrameId to timestamp index filled from `NewFrame`s. Rejected: PNG level 6 as the default (about ten times the cost of level 1 for 14 % fewer bytes, it cannot keep up at camera rate), asserting JPEG equality (it is lossy, a tolerance is the honest test), a decoder that trusts the message's size, and an image id in the core (D-17). See "Camera images". | The cost lever is the PNG level, so the default is the cheap one; a hostile or broken server must not be able to make a client allocate gigabytes or crash it through libpng's `longjmp`, so sizes are capped and checked before allocating and every libpng call is contained in plain frames. Timestamps are exact doubles end to end, so a bit-pattern key finds the image without any change to the core types. |
 | 2026-12-16 | **Observer integration tests: a real run over loopback TCP against the Tracker's replica; ballast for the slow-client stall (D-05, D-06, D-15, D-17, D-23).** [Claude's discretion within the plan: the reference is `TrackerTestAccess::Atlas` after a Tracker drain, the clients are real `ObserverClient`s over TCP, the data is synthetic.] `GrpcObserverTest.*` (label integration) compares a remote `AtlasMirror` with the Tracker's replica exactly, for a client from the start, a client that joins mid-run, and a slow client that is resynced; checks the late client's no-gap, no-duplicate adjacency from its snapshot position; times the events of a client whose image stream is stalled against `Track()` (1 s bar, measured under 30 ms); and finds images by timestamp in a real run. The slow-client test publishes ballast events (large `FrameTracked`s that the replica and the mirror ignore) during the stall, because the run's whole 4.5 MB stream is absorbed by gRPC flow control and the kernel's socket buffers whatever bound the server holds. Rejected: lowering the bound until it overflows by chance (512 bytes overflowed in one run of five), loosening the resync assertion, a server or client option that shrinks the transport buffers only for the test, and looping the sequence for more data (the SLAM would see a loop). See "Testing". | The observable promised to the user is that a remote viewer ends with the map SLAM has; comparing with the Tracker's own replica tests that, not a mock. A stall test that passes only by a race would say nothing about D-05, and the only honest way to reach the bound without a product change is traffic of realistic size. |
 | 2026-12-16 | **Example apps serve the observer with `--grpc`; console monitor example (REMOTE-01, D-10, D-11, D-13).** [Claude's discretion within the plan: option names, the monitor's output lines.] `monocular_full_slam` and `binocular_full_slam` take `--grpc=ADDRESS` and `--grpc_linger=S`; the observer is wired like the `MapViewer` and the app publishes the camera images next to `Track()` under the measurement's timestamp. The gRPC code is behind `VOYAHSLAM_WITH_GRPC`, defined only when the `voyah_grpc` target exists; without it `--grpc` exits 1 naming `with_grpc` before the dataset loads. `examples/grpc_observer/grpc_observer_monitor` is the client example (event counts, an `AtlasMirror` summary, images) and `ObserverClientOptions::wait_for_ready` lets it start before its server. Rejected: silently ignoring `--grpc` in a build without gRPC, a runtime flag that links gRPC into every app, a listening address default other than off, and a dataset-driven test of the monitor (the 40-frame smokes are the release-gate shape; a real two-machine watch stays a manual step). | The user wants to watch a running app from another process; an option that does nothing without saying so would send them hunting, and an unauthenticated stream must be an explicit opt-in on the address the user chooses. |
+| 2026-12-16 | **Package version 0.12.1: Phase 3.2, the gRPC event observer (D-21).** (`conanfile.py`, `project()`; SOVERSION stays 0.12, so `libvoyah_slam.so.0.12.1` carries the soname `libvoyah_slam.so.0.12` and a binding built against 0.12.0 (voyah_jni) keeps loading it.) Patch version (D-21, the planning decision of 2026-12-16 after 0.12.0 shipped first; the user may override; precedent 0.11.1): additive only. New for consumers, only with the Conan option `with_grpc` (off by default): the component `voyahslam::voyah_grpc` (`ObserverServer`, `ObserverClient`, `AtlasMirror`, `ImageStore`, `StreamOptions`, headers `voyahslam/remote/`); the default and android-arm64 packages are unchanged and their graphs hold no grpc, protobuf, abseil, libpng or libjpeg-turbo node. The example apps take `--grpc` and `--grpc_linger` in `with_grpc` builds. Deferred (`docs/TODO.md`): TLS and authentication, a client-only library, the callback API, clients in other languages, a viewer app feeding `SceneState`, sending a shared measurement once, the image sequence-number fallback, sanitizer runs of the fan-out tests. Built on branch `feat/phase3.2-grpc-observer` and gated by plan 03.2-10 (`check_all`, the app smokes, the conan packages linux-gcc13 static and shared and android-arm64, `with_grpc` static and shared; results in `03.2-10-SUMMARY.md`); not merged: the merge waits for the user's "merge and push". | Phase 3.2 adds API only behind an opt-in option, so no ABI or soname change; the consumers who do not enable `with_grpc` see no difference. |
 
 ## 9. Open Questions
 
@@ -6235,6 +6255,15 @@ branch → review → merge to `master`. Update this document at the end.
   `Stop()` in every state, private `ProcessPending()`, example followers drained
   every frame, ORB extractor and `Image` argument validation (review CR-01, CR-02,
   WR-01, WR-06, IN-07).
+- Phase 3.2 (gRPC event observer, REMOTE-01 part, LATE-01 for this observer, GRPC-01..05), package version 0.12.1
+  (branch `feat/phase3.2-grpc-observer`, gated by plan 03.2-10; merge waits for the user's "merge and push"): the
+  optional library `voyah_grpc` behind `with_grpc` serves every event type of the library, the map as a snapshot on
+  connect with resync of slow clients, per-client stream options, and camera images (raw, PNG, JPEG, downscaled) to
+  C++ clients (`ObserverClient`, `AtlasMirror`, `ImageStore`); the example apps take `--grpc` and a console monitor
+  watches them. Loopback by default, no TLS or authentication. Deferred (`docs/TODO.md`): TLS and authentication, a
+  client-only library, the callback API, other languages, a viewer app, send-once measurements, the image sequence
+  fallback, sanitizer runs of the fan-out tests. Manual release-gate steps: the real two-machine remote watch with
+  the SLAM frame rate unaffected ("Example Applications", "Remote watch").
 - Reference distance refresh (D-18), package version 0.12.0 (branch `fix/reference-distance`, before Phase 3.2; merge
   waits for the user's "merge and push"): the Mapper refreshes `PointReference::distance` with the normal and
   sends it in `MapTransaction` (`new_distances`, `updated_distances`); replicas take the sent value. Minor version:
