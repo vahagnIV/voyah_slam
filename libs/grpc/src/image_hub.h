@@ -128,6 +128,9 @@ public:
     [[nodiscard]] uint64_t intake_pushed() const {
         return intake_pushed_.load(std::memory_order_acquire);
     }
+    // Images that replaced a message the client's handler had not taken yet
+    // (D-15: what a slow client never sees).
+    [[nodiscard]] uint64_t replaced() const { return replaced_.load(std::memory_order_acquire); }
     // Messages encoded for the fan-out. A test hook: with the same options an
     // image is encoded once, however many sessions share it.
     [[nodiscard]] uint64_t encodes_for_testing() const {
@@ -155,6 +158,7 @@ private:
     std::atomic<uint32_t> image_sessions_{0};
     std::atomic<uint64_t> intake_pushed_{0};
     std::atomic<uint64_t> encodes_{0};
+    std::atomic<uint64_t> replaced_{0};
     std::atomic<uint64_t> ticks_{0};
     std::atomic<uint32_t> next_session_id_{1};
     moodycamel::ConcurrentQueue<Intake> intake_;

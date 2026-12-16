@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <utility>
+
+#include "image_downscale.h"
 
 namespace voyahslam::remote::detail {
 
@@ -28,10 +31,12 @@ struct EncodeKey {
     bool operator==(const EncodeKey&) const = default;
 };
 
-// A raw message of the whole image. `pixels` is compact (a copy made by Publish).
+// A raw message of `pixels` (compact), the image at the effective factor
+// key.downscale of a source_width x source_height image.
 template <int C>
 ImageMessagePtr EncodeRaw(const images::Image<uint8_t, C>& pixels, const EncodeKey& key,
-                          double timestamp, Camera camera, uint64_t sequence) {
+                          unsigned source_width, unsigned source_height, double timestamp,
+                          Camera camera, uint64_t sequence) {
     auto message = std::make_shared<v1::ImageMessage>();
     message->set_timestamp(timestamp);
     message->set_camera(ToWire(camera));
@@ -39,14 +44,38 @@ ImageMessagePtr EncodeRaw(const images::Image<uint8_t, C>& pixels, const EncodeK
     message->set_width(pixels.Width());
     message->set_height(pixels.Height());
     message->set_channels(C);
-    message->set_source_width(pixels.Width());
-    message->set_source_height(pixels.Height());
+    message->set_source_width(source_width);
+    message->set_source_height(source_height);
     message->set_sequence(sequence);
-    message->set_downscale(1);
+    message->set_downscale(key.downscale);
     message->set_every_nth(key.every_nth);
     message->set_data(reinterpret_cast<const char*>(pixels.GetData()),
                       static_cast<size_t>(pixels.Width()) * pixels.Height() * C);
     return message;
+}
+
+// The box factor the image gets: the client's, but never beyond a side of the
+// image (D-24), so an image smaller than k is still sent, with the factor that
+// was applied.
+uint32_t EffectiveDownscale(uint32_t requested, unsigned width, unsigned height) {
+    return std::max<uint32_t>(1, std::min({requested, width, height}));
+}
+
+// The message of one image for one key (raw): the downscale runs here, on the
+// image worker, never on the app's thread.
+ImageMessagePtr Encode(const PixelBuffer& pixels, const EncodeKey& key, double timestamp,
+                       Camera camera, uint64_t sequence) {
+    return std::visit(
+        [&](const auto& image) {
+            if (key.downscale == 1) {
+                return EncodeRaw(image, key, image.Width(), image.Height(), timestamp, camera,
+                                 sequence);
+            }
+            const auto reduced = BoxDownscale(image, key.downscale);
+            return EncodeRaw(reduced, key, image.Width(), image.Height(), timestamp, camera,
+                             sequence);
+        },
+        pixels);
 }
 
 }  // namespace
@@ -176,23 +205,23 @@ void ImageHub::FanOut(const Intake& image) {
         const ImageSessionOptions& options = session->options;
         if ((options.camera_mask >> camera_index & 1U) == 0) continue;
         if (image.sequence % options.every_nth != 0) continue;
-        // This task sends every image whole (downscale 1); the box downscale and
-        // its effective factor come with the options task.
-        const EncodeKey key{options.format, 1, options.every_nth, options.png_level,
-                            options.jpeg_quality};
+        const auto [width, height] = std::visit(
+            [](const auto& pixels) { return std::pair<unsigned, unsigned>(pixels.Width(), pixels.Height()); },
+            image.pixels);
+        const EncodeKey key{options.format, EffectiveDownscale(options.downscale, width, height),
+                            options.every_nth, options.png_level, options.jpeg_quality};
         auto known = std::ranges::find(encoded, key, &Encoded::key);
         if (known == encoded.end()) {
-            ImageMessagePtr message = std::visit(
-                [&](const auto& pixels) {
-                    return EncodeRaw(pixels, key, image.timestamp, image.camera, image.sequence);
-                },
-                image.pixels);
+            ImageMessagePtr message =
+                Encode(image.pixels, key, image.timestamp, image.camera, image.sequence);
             encodes_.fetch_add(1, std::memory_order_acq_rel);
             encoded.push_back({key, std::move(message)});
             known = std::prev(encoded.end());
         }
         // Latest-only: whatever the handler has not taken yet is replaced.
-        session->slots[camera_index].exchange(known->message, std::memory_order_acq_rel);
+        if (session->slots[camera_index].exchange(known->message, std::memory_order_acq_rel)) {
+            replaced_.fetch_add(1, std::memory_order_acq_rel);
+        }
         session->wake.Notify();
     }
 }

@@ -63,6 +63,9 @@ struct ObserverStats {
     uint64_t gaps = 0;              // overflows answered with a Gap message
     uint64_t dropped_messages = 0;  // queued messages discarded by those overflows
     uint32_t image_clients = 0;     // image streams open now
+    // Images a client's handler never saw because a newer one of the same camera
+    // replaced them first (D-15), summed over the clients.
+    uint64_t image_replaced = 0;
 };
 
 // Streams the library's events to remote clients over gRPC (voyah_grpc,

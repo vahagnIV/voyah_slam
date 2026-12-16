@@ -5,11 +5,13 @@
 #include <gtest/gtest.h>
 
 #include <concurrentqueue.h>
+#include <grpcpp/grpcpp.h>
 
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -20,10 +22,13 @@
 #include <voyahslam/remote/image_types.h>
 #include <voyahslam/remote/observer_client.h>
 #include <voyahslam/remote/observer_server.h>
+#include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 
+#include "image_downscale.h"
 #include "image_hub.h"
 
 using namespace voyahslam;
+namespace v1 = voyahslam::remote::v1;
 
 namespace {
 
@@ -70,8 +75,16 @@ bool SamePixels(const images::Image<uint8_t, C>& a, const images::Image<uint8_t,
 // last member, so its reader thread ends before the collected state is destroyed.
 class CollectingImageClient {
 public:
-    CollectingImageClient(remote::ObserverServer& server, remote::ImageStreamOptions options)
-        : client_(server) {
+    CollectingImageClient(remote::ObserverServer& server, remote::ImageStreamOptions options,
+                          std::function<void()> before_first_image = {})
+        : before_first_image_(std::move(before_first_image)), client_(server) {
+        Start(std::move(options));
+    }
+    // Over loopback TCP: a real connection with real flow control.
+    CollectingImageClient(int port, remote::ImageStreamOptions options,
+                          std::function<void()> before_first_image = {})
+        : before_first_image_(std::move(before_first_image)),
+          client_(remote::ObserverClientOptions{.target = "127.0.0.1:" + std::to_string(port)}) {
         Start(std::move(options));
     }
 
@@ -82,6 +95,9 @@ public:
         return WaitUntil([this] { return closed_.load(); });
     }
     [[nodiscard]] size_t image_count() const { return image_count_.load(); }
+    [[nodiscard]] bool closed() const { return closed_.load(); }
+    // Valid once WaitForClosed() returned true.
+    [[nodiscard]] const remote::StreamStatus& status() const { return status_; }
 
     // The images received so far, in order (test thread only).
     std::vector<remote::ReceivedImage>& Images() {
@@ -96,6 +112,7 @@ private:
     void Start(remote::ImageStreamOptions options) {
         remote::ImageHandlers handlers;
         handlers.on_image = [this](remote::ReceivedImage&& image) {
+            if (before_first_image_ && image_count_.load() == 0) before_first_image_();
             queue_.enqueue(std::move(image));
             image_count_.fetch_add(1);
         };
@@ -106,6 +123,7 @@ private:
         client_.SubscribeImages(std::move(handlers), std::move(options));
     }
 
+    std::function<void()> before_first_image_;  // runs on the reader thread
     moodycamel::ConcurrentQueue<remote::ReceivedImage> queue_;
     std::vector<remote::ReceivedImage> collected_;
     remote::StreamStatus status_;
@@ -167,5 +185,330 @@ TEST(ImageStreamTest, PublishWithoutClientsDoesNotCopy) {
     server.PublishImage(1.0, remote::Camera::Right, image);
     EXPECT_EQ(server.stats().image_clients, 0u);
 }
+
+// A gray image whose pixel (y, x) is x + 5 * y (mod 256).
+images::Image<uint8_t, 1> Ramp(unsigned width, unsigned height) {
+    images::Image<uint8_t, 1> image(width, height);
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            image.Set(y, x, 0, static_cast<uint8_t>((x + 5 * y) & 0xFF));
+        }
+    }
+    return image;
+}
+
+images::Image<uint8_t, 3> RgbRamp(unsigned width, unsigned height) {
+    images::Image<uint8_t, 3> image(width, height);
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            image.Set(y, x, 0, static_cast<uint8_t>((x * 3 + y) & 0xFF));
+            image.Set(y, x, 1, static_cast<uint8_t>((x + y * 5 + 40) & 0xFF));
+            image.Set(y, x, 2, static_cast<uint8_t>((x * 7 + y * 2 + 90) & 0xFF));
+        }
+    }
+    return image;
+}
+
+const images::Image<uint8_t, 1>& Gray(const remote::ReceivedImage& received) {
+    return std::get<images::Image<uint8_t, 1>>(received.image);
+}
+
+const images::Image<uint8_t, 3>& Rgb(const remote::ReceivedImage& received) {
+    return std::get<images::Image<uint8_t, 3>>(received.image);
+}
+
+// The latest-only slot at its smallest, without a socket: 25 images per camera
+// are published while nobody reads, then the handler loop takes what the slots
+// hold, which is the newest image of each camera, the older timestamp first.
+TEST(ImageStreamTest, SlotKeepsOnlyNewestPerCamera) {
+    remote::detail::ImageHub hub;
+    hub.Start();
+    remote::detail::ImageSessionOptions options;
+    options.downscale = 1;
+    const auto session = hub.Register(options);
+    const auto image = Ramp(16, 12);
+    for (int i = 0; i < 25; ++i) {
+        hub.Publish(1000.0 + 2 * i, remote::Camera::Left, image);
+        hub.Publish(1001.0 + 2 * i, remote::Camera::Right, image);
+    }
+    // Two slots hold one message each; every other image replaced an older one.
+    ASSERT_TRUE(WaitUntil([&] { return hub.replaced() == 48; }));
+
+    std::vector<std::pair<double, uint64_t>> written;
+    std::atomic<bool> stopping{false};
+    const remote::detail::SessionEnd end = remote::detail::RunImageSession(
+        *session, stopping,
+        [&](const v1::ImageMessage& message) {
+            written.emplace_back(message.timestamp(), message.sequence());
+            return true;
+        },
+        [] { return true; });
+    EXPECT_EQ(end, remote::detail::SessionEnd::Cancelled);
+    ASSERT_EQ(written.size(), 2u);
+    EXPECT_EQ(written[0], std::make_pair(1048.0, uint64_t{24}));  // Left, older
+    EXPECT_EQ(written[1], std::make_pair(1049.0, uint64_t{24}));  // Right
+    hub.Close(*session);
+    hub.Stop();
+}
+
+// A client that stops reading (its handler is held) is not waited for: the
+// server replaces what it has not taken, and when the client reads again it gets
+// the newest image of each camera. What it missed is counted by skipped_before.
+TEST(ImageStreamTest, SlowImageClientGetsNewestOnly) {
+    remote::ObserverServer server;
+    server.Start();
+    std::atomic<bool> release{false};
+    struct ReleaseOnExit {
+        std::atomic<bool>& flag;
+        ~ReleaseOnExit() { flag.store(true); }
+    };
+    // Declared before the client so its destructor frees a held handler first.
+    ReleaseOnExit guard{release};
+    CollectingImageClient client(server.port(), FullResolution(), [&release] {
+        while (!release.load()) std::this_thread::sleep_for(milliseconds(1));
+    });
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
+
+    // Large images, so that gRPC flow control and the kernel buffers fill up and
+    // the server's writer blocks; then newer images replace the pending ones.
+    const auto image = Ramp(640, 480);
+    double timestamp = 1000.0;
+    for (int i = 0; i < 4000 && server.stats().image_replaced < 20; ++i) {
+        server.PublishImage(timestamp, i % 2 == 0 ? remote::Camera::Left : remote::Camera::Right,
+                            image);
+        timestamp += 1.0;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    ASSERT_GE(server.stats().image_replaced, 20u) << "the transport never pushed back";
+
+    release.store(true);
+    server.PublishImage(5000.0, remote::Camera::Left, image);
+    server.PublishImage(5001.0, remote::Camera::Right, image);
+    const auto both_final_seen = [&] {
+        bool left = false;
+        bool right = false;
+        for (const auto& received : client.Images()) {
+            left = left || received.timestamp == 5000.0;
+            right = right || received.timestamp == 5001.0;
+        }
+        return left && right;
+    };
+    ASSERT_TRUE(WaitUntil(both_final_seen, milliseconds(15000)));
+
+    // Per camera: what arrived plus what skipped_before counted is every image
+    // published before the last one that arrived, and the last is the newest.
+    uint64_t received_count[2] = {0, 0};
+    uint64_t skipped[2] = {0, 0};
+    uint64_t last_sequence[2] = {0, 0};
+    for (const auto& received : client.Images()) {
+        const size_t camera = received.camera == remote::Camera::Left ? 0 : 1;
+        ++received_count[camera];
+        skipped[camera] += received.skipped_before;
+        last_sequence[camera] = received.sequence;
+    }
+    for (const size_t camera : {size_t{0}, size_t{1}}) {
+        EXPECT_EQ(received_count[camera] + skipped[camera], last_sequence[camera] + 1) << camera;
+    }
+    EXPECT_GT(skipped[0] + skipped[1], 0u);
+    const double last = client.Images().back().timestamp;
+    EXPECT_TRUE(last == 5000.0 || last == 5001.0) << last;
+}
+
+// every_nth keeps a stable phase: the images whose per-camera sequence is a
+// multiple of N, whenever the client joined.
+TEST(ImageStreamTest, EveryNthKeepsStablePhase) {
+    remote::ObserverServer server;
+    server.Start();
+    remote::ImageStreamOptions options = FullResolution();
+    options.every_nth = 3;
+    CollectingImageClient first(server, options);
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
+
+    const auto image = Ramp(16, 12);
+    // One image at a time: wait for each selected one, so the slot never replaces it.
+    for (uint64_t sequence = 0; sequence < 10; ++sequence) {
+        server.PublishImage(100.0 + static_cast<double>(sequence), remote::Camera::Left, image);
+        if (sequence % 3 == 0) ASSERT_TRUE(first.WaitForImages(sequence / 3 + 1));
+    }
+
+    CollectingImageClient second(server, options);
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 2; }));
+    for (uint64_t sequence = 10; sequence < 16; ++sequence) {
+        server.PublishImage(100.0 + static_cast<double>(sequence), remote::Camera::Left, image);
+        if (sequence % 3 == 0) {
+            ASSERT_TRUE(first.WaitForImages(sequence / 3 + 1));
+            ASSERT_TRUE(second.WaitForImages(sequence / 3 - 3));
+        }
+    }
+
+    std::vector<uint64_t> first_sequences;
+    for (const auto& received : first.Images()) {
+        first_sequences.push_back(received.sequence);
+        EXPECT_EQ(received.skipped_before, 0u);
+    }
+    EXPECT_EQ(first_sequences, (std::vector<uint64_t>{0, 3, 6, 9, 12, 15}));
+    std::vector<uint64_t> second_sequences;
+    for (const auto& received : second.Images()) {
+        second_sequences.push_back(received.sequence);
+        EXPECT_EQ(received.skipped_before, 0u);
+    }
+    EXPECT_EQ(second_sequences, (std::vector<uint64_t>{12, 15}));
+}
+
+TEST(ImageStreamTest, CameraFilterSelectsCameras) {
+    remote::ObserverServer server;
+    server.Start();
+    remote::ImageStreamOptions options = FullResolution();
+    options.cameras = {remote::Camera::Right};
+    CollectingImageClient client(server, options);
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
+
+    const auto image = Ramp(16, 12);
+    for (int i = 0; i < 3; ++i) {
+        server.PublishImage(10.0 + i, remote::Camera::Left, image);
+        server.PublishImage(20.0 + i, remote::Camera::Right, image);
+        ASSERT_TRUE(client.WaitForImages(static_cast<size_t>(i) + 1));
+    }
+    const auto& received = client.Images();
+    ASSERT_EQ(received.size(), 3u);
+    for (size_t i = 0; i < received.size(); ++i) {
+        EXPECT_EQ(received[i].camera, remote::Camera::Right);
+        EXPECT_EQ(received[i].timestamp, 20.0 + static_cast<double>(i));
+    }
+}
+
+// The default options downscale by 2 (D-24).
+TEST(ImageStreamTest, DefaultDownscaleIsTwo) {
+    remote::ObserverServer server;
+    server.Start();
+    CollectingImageClient client(server, remote::ImageStreamOptions{});
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
+
+    const auto image = Ramp(64, 48);
+    server.PublishImage(1.0, remote::Camera::Left, image);
+    ASSERT_TRUE(client.WaitForImages(1));
+    const auto& received = client.Images();
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(received[0].downscale, 2u);
+    EXPECT_EQ(received[0].source_width, 64u);
+    EXPECT_EQ(received[0].source_height, 48u);
+    ASSERT_EQ(Gray(received[0]).Width(), 32u);
+    ASSERT_EQ(Gray(received[0]).Height(), 24u);
+    EXPECT_TRUE(SamePixels(Gray(received[0]), remote::detail::BoxDownscale(image, 2)));
+}
+
+TEST(ImageStreamTest, RgbImageReachesClient) {
+    remote::ObserverServer server;
+    server.Start();
+    remote::ImageStreamOptions half;
+    half.downscale = 2;
+    CollectingImageClient full_client(server, FullResolution());
+    CollectingImageClient half_client(server, half);
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 2; }));
+
+    const auto image = RgbRamp(64, 48);
+    server.PublishImage(7.5, remote::Camera::Right, image);
+    ASSERT_TRUE(full_client.WaitForImages(1));
+    ASSERT_TRUE(half_client.WaitForImages(1));
+    const auto& full = full_client.Images();
+    ASSERT_EQ(full.size(), 1u);
+    EXPECT_EQ(full[0].camera, remote::Camera::Right);
+    EXPECT_EQ(full[0].downscale, 1u);
+    EXPECT_TRUE(SamePixels(Rgb(full[0]), image));
+    const auto& reduced = half_client.Images();
+    ASSERT_EQ(reduced.size(), 1u);
+    EXPECT_EQ(reduced[0].downscale, 2u);
+    EXPECT_EQ(reduced[0].source_width, 64u);
+    EXPECT_TRUE(SamePixels(Rgb(reduced[0]), remote::detail::BoxDownscale(image, 2)));
+}
+
+// The factor must be 1..16; a client outside it is refused before anything is
+// registered and names the field.
+TEST(ImageStreamTest, DownscaleBoundsAreChecked) {
+    remote::ObserverServer server;
+    server.Start();
+    remote::ImageStreamOptions smallest;
+    smallest.downscale = 1;
+    remote::ImageStreamOptions largest;
+    largest.downscale = 16;
+    CollectingImageClient accepted_one(server, smallest);
+    CollectingImageClient accepted_sixteen(server, largest);
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 2; }));
+
+    for (const uint32_t bad : {0u, 17u}) {
+        remote::ImageStreamOptions options;
+        options.downscale = bad;
+        CollectingImageClient refused(server, options);
+        ASSERT_TRUE(refused.WaitForClosed()) << bad;
+        EXPECT_EQ(refused.status().code, static_cast<int>(grpc::StatusCode::INVALID_ARGUMENT)) << bad;
+        EXPECT_NE(refused.status().message.find("downscale"), std::string::npos) << bad;
+    }
+    EXPECT_EQ(server.stats().image_clients, 2u);
+    EXPECT_FALSE(accepted_one.closed());
+    EXPECT_FALSE(accepted_sixteen.closed());
+}
+
+// Hand-made wire requests: a bad camera, format or schema version is refused too.
+TEST(ImageStreamTest, InvalidWireOptionsAreRefused) {
+    remote::ObserverServer server;
+    server.Start();
+    const auto stub = v1::SlamObserver::NewStub(grpc::CreateChannel(
+        "127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+    const auto status_of = [&](const v1::ImageSubscribeRequest& request) {
+        grpc::ClientContext context;
+        auto reader = stub->SubscribeImages(&context, request);
+        v1::ImageMessage message;
+        while (reader->Read(&message)) {
+        }
+        return reader->Finish();
+    };
+    v1::ImageSubscribeRequest request;
+    request.set_schema_version(1);
+    request.mutable_options()->add_cameras(v1::CAMERA_UNSPECIFIED);
+    EXPECT_EQ(status_of(request).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+
+    request.mutable_options()->clear_cameras();
+    request.mutable_options()->add_cameras(static_cast<v1::Camera>(99));
+    EXPECT_EQ(status_of(request).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+
+    request.mutable_options()->clear_cameras();
+    request.mutable_options()->set_format(static_cast<v1::ImageFormat>(77));
+    EXPECT_EQ(status_of(request).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+
+    request.mutable_options()->set_format(v1::IMAGE_FORMAT_UNSPECIFIED);
+    request.set_schema_version(2);
+    EXPECT_EQ(status_of(request).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+}
+
+// An image smaller than the factor in either side is sent with min(k, W, H),
+// reported in the message so the client maps coordinates correctly.
+TEST(ImageStreamTest, SmallImageUsesEffectiveFactor) {
+    remote::ObserverServer server;
+    server.Start();
+    remote::ImageStreamOptions options;
+    options.downscale = 8;
+    CollectingImageClient client(server, options);
+    ASSERT_TRUE(WaitUntil([&] { return server.stats().image_clients == 1; }));
+
+    const auto wide = Ramp(5, 3);  // min(8, 5, 3) = 3: one 3 x 3 block, 1 x 1 out
+    server.PublishImage(1.0, remote::Camera::Left, wide);
+    const auto single = Ramp(1, 1);  // min(8, 1, 1) = 1: sent as it is
+    server.PublishImage(2.0, remote::Camera::Right, single);
+    ASSERT_TRUE(client.WaitForImages(2));
+    const auto& received = client.Images();
+    ASSERT_EQ(received.size(), 2u);
+
+    EXPECT_EQ(received[0].downscale, 3u);
+    EXPECT_EQ(received[0].source_width, 5u);
+    EXPECT_EQ(received[0].source_height, 3u);
+    ASSERT_EQ(Gray(received[0]).Width(), 1u);
+    ASSERT_EQ(Gray(received[0]).Height(), 1u);
+    EXPECT_EQ(Gray(received[0]).At(0, 0, 0), remote::detail::BoxDownscale(wide, 3).At(0, 0, 0));
+
+    EXPECT_EQ(received[1].downscale, 1u);
+    ASSERT_EQ(Gray(received[1]).Width(), 1u);
+    EXPECT_EQ(Gray(received[1]).At(0, 0, 0), single.At(0, 0, 0));
+}
+
 
 }  // namespace

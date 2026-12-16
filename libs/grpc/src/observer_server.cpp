@@ -89,8 +89,10 @@ private:
     detail::EventSession& session_;
 };
 
-// Wire to library: the camera mask and the fields as they are. The values are
-// not checked yet (the options task does that before registering).
+// Image options from the network: refused before anything is registered
+// (T-03.2-28). Throws std::invalid_argument naming the field. every_nth 0 means
+// every image; cameras empty means every camera; an unset downscale is the
+// default 2 (D-24).
 detail::ImageSessionOptions ImageOptionsFromWire(const v1::ImageStreamOptions& wire) {
     detail::ImageSessionOptions options;
     if (wire.cameras_size() > 0) {
@@ -100,11 +102,35 @@ detail::ImageSessionOptions ImageOptionsFromWire(const v1::ImageStreamOptions& w
                 options.camera_mask |= uint32_t{1} << detail::CameraIndex(Camera::Left);
             } else if (camera == v1::CAMERA_RIGHT) {
                 options.camera_mask |= uint32_t{1} << detail::CameraIndex(Camera::Right);
+            } else {
+                throw std::invalid_argument("cameras: unknown camera " + std::to_string(camera));
             }
         }
     }
     options.every_nth = std::max<uint32_t>(wire.every_nth(), 1);
     options.downscale = wire.has_downscale() ? wire.downscale() : 2;
+    if (options.downscale < 1 || options.downscale > 16) {
+        throw std::invalid_argument("downscale: " + std::to_string(options.downscale) +
+                                    " is not in 1..16");
+    }
+    // PNG and JPEG are accepted here; their encoders come with plan 03.2-07, and
+    // until then the server answers every format with raw messages (each message
+    // names the format it carries).
+    switch (wire.format()) {
+        case v1::IMAGE_FORMAT_UNSPECIFIED:
+        case v1::IMAGE_FORMAT_RAW:
+            options.format = ImageFormat::Raw;
+            break;
+        case v1::IMAGE_FORMAT_PNG:
+            options.format = ImageFormat::Png;
+            break;
+        case v1::IMAGE_FORMAT_JPEG:
+            options.format = ImageFormat::Jpeg;
+            break;
+        default:
+            throw std::invalid_argument("format: unknown format " +
+                                        std::to_string(static_cast<int>(wire.format())));
+    }
     return options;
 }
 
@@ -276,8 +302,14 @@ grpc::Status ObserverServer::Impl::SubscribeService::SubscribeImages(
                                 std::to_string(detail::kSchemaVersion));
     }
 
-    std::shared_ptr<detail::ImageSession> session =
-        impl_.images.Register(ImageOptionsFromWire(request->options()));
+    detail::ImageSessionOptions options;
+    try {
+        options = ImageOptionsFromWire(request->options());
+    } catch (const std::invalid_argument& error) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            std::string("ObserverServer: invalid image options: ") + error.what());
+    }
+    std::shared_ptr<detail::ImageSession> session = impl_.images.Register(options);
     ImageSessionCloser closer(impl_.images, *session);
 
     const detail::SessionEnd end = detail::RunImageSession(
@@ -332,6 +364,7 @@ ObserverStats ObserverServer::stats() const {
     stats.gaps = impl_->hub.gaps();
     stats.dropped_messages = impl_->hub.dropped_messages();
     stats.image_clients = impl_->images.image_sessions();
+    stats.image_replaced = impl_->images.replaced();
     return stats;
 }
 
