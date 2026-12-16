@@ -305,3 +305,178 @@ TEST(CodecTest, EmptyEventsRoundTrip) {
     events::GlobalBAFinished no_poses;
     ExpectEventEqual(*RoundTrip(no_poses), no_poses);
 }
+
+namespace {
+
+detail::PayloadKey Without(bool measurements, bool descriptors, bool bow, bool observations) {
+    detail::PayloadKey key;
+    key.measurements = !measurements;
+    key.descriptors = !descriptors;
+    key.bow = !bow;
+    key.observations = !observations;
+    return key;
+}
+
+events::EventPtr RoundTripWith(const events::Event& event, const detail::PayloadKey& key) {
+    detail::DistortionModelCache cache;
+    v1::Event wire;
+    detail::EncodeEvent(event, 1, key, wire);
+    return detail::DecodeEvent(ThroughBytes(wire), cache);
+}
+
+// The same keypoints with every descriptor byte zero.
+TestMono ZeroDescriptors(const TestMono& mono) {
+    geometry::TPoints2DF points = mono.distorted_points();
+    geometry::TRowVectorF strengths = mono.strengths();
+    geometry::TRowVectorF angles = mono.angles();
+    features::TLevels levels = mono.levels();
+    test::TestImageFeatures features(
+        std::move(points), std::move(strengths), std::move(angles),
+        test::TestImageFeatures::TDescriptors::Zero(TestExtractor::DescriptorSize,
+                                                    mono.distorted_points().cols()),
+        std::move(levels));
+    return TestMono(std::move(features), mono.K(), mono.camera().distortion, mono.timestamp());
+}
+
+void ExpectNoFeatures(const TestMono& mono, double timestamp) {
+    EXPECT_EQ(mono.points().cols(), 0);
+    EXPECT_EQ(mono.descriptors().cols(), 0);
+    ExpectBitEqual(mono.timestamp(), timestamp, "stub timestamp");
+}
+
+}  // namespace
+
+// D-08: a stripped measurement is a timestamp-only stub of the original kind,
+// never a null measurement; NewFrame keeps its explicit timestamp (D-17).
+TEST(CodecTest, StrippedMeasurementIsTimestampStub) {
+    const detail::PayloadKey key = Without(true, false, false, false);
+
+    // FrameTracked: binocular.
+    const auto tracked = MakeTestFrameTracked();
+    {
+        v1::Event wire;
+        detail::EncodeEvent(*tracked, 4, key, wire);
+        ASSERT_TRUE(wire.frame_tracked().measurement().has_stub());
+        EXPECT_TRUE(wire.frame_tracked().measurement().stub().binocular());
+        detail::DistortionModelCache cache;
+        const events::EventPtr decoded = detail::DecodeEvent(ThroughBytes(wire), cache);
+        const auto& result = static_cast<const TestFrameTracked&>(*decoded);
+        ASSERT_TRUE(result.measurement);
+        const auto* bino = std::get_if<TestBino>(result.measurement.get());
+        ASSERT_NE(bino, nullptr);
+        ExpectNoFeatures(bino->left(), tracked->timestamp);
+        ExpectNoFeatures(bino->right(), tracked->timestamp);
+        EXPECT_FALSE(bino->stereo_matched());
+        // Everything else is untouched.
+        ExpectBitEqual(result.timestamp, tracked->timestamp, "timestamp");
+        ExpectRigidEqual(result.pose, tracked->pose);
+        EXPECT_EQ(result.observed_points, tracked->observed_points);
+        EXPECT_EQ(result.visible_points, tracked->visible_points);
+        EXPECT_EQ(result.num_inliers, tracked->num_inliers);
+    }
+
+    // MapTransaction: monocular NewFrames.
+    const auto transaction = MakeTestMapTransaction();
+    {
+        v1::Event wire;
+        detail::EncodeEvent(*transaction, 4, key, wire);
+        ASSERT_EQ(wire.map_transaction().added_frames_size(), 2);
+        ExpectBitEqual(wire.map_transaction().added_frames(0).timestamp(), 12.5, "NewFrame.timestamp");
+        ExpectBitEqual(wire.map_transaction().added_frames(1).timestamp(), 13.5, "NewFrame.timestamp");
+        detail::DistortionModelCache cache;
+        const events::EventPtr decoded = detail::DecodeEvent(ThroughBytes(wire), cache);
+        const auto& result = static_cast<const TestTransaction&>(*decoded);
+        ASSERT_EQ(result.added_frames.size(), 2u);
+        const double timestamps[] = {12.5, 13.5};
+        for (size_t i = 0; i < 2; ++i) {
+            ASSERT_TRUE(result.added_frames[i].measurement) << i;
+            const auto* mono = std::get_if<TestMono>(result.added_frames[i].measurement.get());
+            ASSERT_NE(mono, nullptr) << i;
+            ExpectNoFeatures(*mono, timestamps[i]);
+        }
+        // The observation lists are not part of this key: kept.
+        EXPECT_EQ(result.added_frames[0].observed_features, (std::vector<uint32_t>{4, 2, 9, 7}));
+    }
+
+    // InitializationMeasurement: both kinds.
+    for (const bool binocular : {false, true}) {
+        const auto init = MakeTestInitialization(binocular);
+        const events::EventPtr decoded = RoundTripWith(*init, key);
+        const auto& result = static_cast<const TestInitialization&>(*decoded);
+        ASSERT_EQ(result.measurement.index(), binocular ? 1u : 0u);
+        const double timestamp = std::visit([](const auto& m) { return m.timestamp(); }, init->measurement);
+        if (binocular) {
+            ExpectNoFeatures(std::get<TestBino>(result.measurement).left(), timestamp);
+        } else {
+            ExpectNoFeatures(std::get<TestMono>(result.measurement), timestamp);
+        }
+    }
+}
+
+TEST(CodecTest, OmitDescriptorsZeroesDescriptors) {
+    const detail::PayloadKey key = Without(false, true, false, false);
+    auto original = MakeTestMapTransaction();
+    v1::Event wire;
+    detail::EncodeEvent(*original, 1, key, wire);
+    EXPECT_TRUE(wire.map_transaction().descriptors_omitted());
+    EXPECT_TRUE(wire.map_transaction().new_descriptors().empty());
+    EXPECT_TRUE(wire.map_transaction().updated_descriptors().empty());
+    EXPECT_TRUE(wire.map_transaction().added_frames(0).measurement().monocular().features().descriptors_omitted());
+
+    detail::DistortionModelCache cache;
+    const events::EventPtr decoded = detail::DecodeEvent(ThroughBytes(wire), cache);
+    // The expected event: the original with its descriptors zero, all else equal.
+    original->new_descriptors.matrix().setZero();
+    original->updated_descriptors.matrix().setZero();
+    for (auto& frame : original->added_frames) {
+        frame.measurement = std::make_shared<const TestMeasurement>(
+            ZeroDescriptors(std::get<TestMono>(*frame.measurement)));
+    }
+    ExpectEventEqual(*decoded, *original);
+
+    // FrameTracked: the binocular keypoint descriptors are zero, the rest equal.
+    const auto tracked = MakeTestFrameTracked();
+    const events::EventPtr tracked_decoded = RoundTripWith(*tracked, key);
+    const auto& result = static_cast<const TestFrameTracked&>(*tracked_decoded);
+    const auto& bino = std::get<TestBino>(*result.measurement);
+    const auto& source = std::get<TestBino>(*tracked->measurement);
+    EXPECT_TRUE(bino.left().descriptors().isZero());
+    EXPECT_TRUE(bino.right().descriptors().isZero());
+    ExpectMatrixBitEqual(bino.left().distorted_points(), source.left().distorted_points(), "left points");
+    ExpectMatrixBitEqual(bino.depths(), source.depths(), "depths");
+    EXPECT_EQ(result.observed_points, tracked->observed_points);
+}
+
+TEST(CodecTest, OmitBowEmptiesBow) {
+    const detail::PayloadKey key = Without(false, false, true, false);
+    auto original = MakeTestMapTransaction();
+    const events::EventPtr decoded = RoundTripWith(*original, key);
+    for (auto& frame : original->added_frames) {
+        frame.bow.entries.clear();
+        frame.features = {};
+    }
+    ExpectEventEqual(*decoded, *original);
+    // An event without BoW data is unaffected by the flag.
+    const auto tracked = MakeTestFrameTracked();
+    ExpectEventEqual(*RoundTripWith(*tracked, key), *tracked);
+}
+
+TEST(CodecTest, OmitObservationsEmptiesLists) {
+    const detail::PayloadKey key = Without(false, false, false, true);
+    auto original = MakeTestMapTransaction();
+    const events::EventPtr decoded = RoundTripWith(*original, key);
+    for (auto& frame : original->added_frames) {
+        frame.observed_features.clear();
+        frame.observed_points.clear();
+    }
+    original->added_observations.clear();
+    original->removed_observations.clear();
+    ExpectEventEqual(*decoded, *original);
+
+    auto tracked = MakeTestFrameTracked();
+    const events::EventPtr tracked_decoded = RoundTripWith(*tracked, key);
+    tracked->observed_features.clear();
+    tracked->observed_points.clear();
+    tracked->visible_points.clear();
+    ExpectEventEqual(*tracked_decoded, *tracked);
+}

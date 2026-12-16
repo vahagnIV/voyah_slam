@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <voyahslam/events/event_types.h>
+#include <voyahslam/remote/stream_options.h>
 #include <voyahslam/remote/v1/slam_observer.pb.h>
 
 namespace voyahslam::remote::detail {
@@ -33,13 +34,36 @@ public:
 
 class DistortionModelCache;
 
+// Which parts of an event's payload are sent. A client's StreamOptions reduce to
+// one key per event type (KeyFor), so two clients whose options differ only in
+// something an event does not carry share one encoding of it. true = sent.
+struct PayloadKey {
+    bool measurements = true;  // the images (else a timestamp-only stub)
+    bool descriptors = true;   // map-point and keypoint descriptors
+    bool bow = true;           // BoW and feature vector of a NewFrame
+    bool observations = true;  // observation lists
+
+    friend auto operator<=>(const PayloadKey&, const PayloadKey&) = default;
+};
+
+// The key of `type` under `options`, normalized per event type: a flag the type
+// does not carry is left at true (omit_bow does not split a FrameTracked
+// encoding), and the keypoint descriptors of an event whose measurement is a
+// stub are not distinguished.
+[[nodiscard]] PayloadKey KeyFor(events::EventType type, const StreamOptions& options);
+
 // True for the event types the codec can encode. The observer skips (and
 // counts) the others.
 [[nodiscard]] bool CanEncode(events::EventType type);
 
-// Fills `out` from `event`, which must be of an encodable type (CanEncode).
-// Throws EncodeError for an event whose data has no wire form.
-void EncodeEvent(const events::Event& event, uint64_t stream_position, v1::Event& out);
+// Fills `out` from `event`, which must be of an encodable type (CanEncode), with
+// the payload `key` sends (the full event for the default key). Throws
+// EncodeError for an event whose data has no wire form.
+void EncodeEvent(const events::Event& event, uint64_t stream_position, const PayloadKey& key,
+                 v1::Event& out);
+inline void EncodeEvent(const events::Event& event, uint64_t stream_position, v1::Event& out) {
+    EncodeEvent(event, stream_position, PayloadKey{}, out);
+}
 
 // Rebuilds the event; `cache` shares the distortion models of the stream's
 // measurements. Throws DecodeError for malformed data (a size that does not fit

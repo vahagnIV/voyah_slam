@@ -22,11 +22,13 @@
 #include <voyahslam/events/tracking_lost.h>
 #include <voyahslam/events/worker_thread.h>
 #include <voyahslam/remote/atlas_mirror.h>
+#include <voyahslam/remote/stream_options.h>
 
 #include "event_codec.h"
 #include "event_hub.h"
 #include "measurement_codec.h"
 #include "support/atlas_equality.h"
+#include "support/test_events.h"
 #include "support/transaction_script.h"
 
 using namespace voyahslam;
@@ -162,6 +164,7 @@ struct ClientRun {
     uint32_t end_count = 0;
     std::vector<uint64_t> snapshot_positions;
     std::vector<uint64_t> live_positions;
+    std::vector<remote::v1::Event> snapshot_events;  // the wire messages of the snapshot
     std::unique_ptr<TestAtlas> snapshot_atlas;  // the mirror at SnapshotEnd
     bool ordered = true;                        // Hello, Begin, events, End, events
     std::atomic<uint64_t> last_position{0};
@@ -190,6 +193,7 @@ struct ClientRun {
                 const events::EventPtr event = remote::detail::DecodeEvent(message.event(), cache);
                 if (begins > ends) {
                     snapshot_positions.push_back(position);
+                    snapshot_events.push_back(message.event());
                 } else {
                     ordered = ordered && ends == 1;
                     live_positions.push_back(position);
@@ -233,9 +237,10 @@ public:
     void Publish(events::EventPtr event) { source_.Notify(std::move(event)); }
 
     // Registers a session and starts its handler thread (any thread).
-    std::unique_ptr<ClientRun> Join() {
+    std::unique_ptr<ClientRun> Join(
+        const remote::StreamOptions& options = remote::StreamOptions::Everything()) {
         auto run = std::make_unique<ClientRun>();
-        run->session = hub_.Register();
+        run->session = hub_.Register(options);
         ClientRun* raw = run.get();
         run->thread = std::thread([this, raw] {
             raw->end = remote::detail::RunEventSession(
@@ -424,4 +429,140 @@ TEST(SessionFanOutTest, JoinBeforeAnyMapGetsEverythingLive) {
     harness.Shutdown();
     run->thread.join();
     ExpectClientCorrect(*run, 0, stream);
+}
+
+namespace {
+
+// The Event messages a session has queued, in order.
+std::vector<remote::detail::MessagePtr> Drain(remote::detail::EventSession& session) {
+    std::vector<remote::detail::MessagePtr> messages;
+    remote::detail::MessagePtr message;
+    while (session.queue.try_dequeue(message)) messages.push_back(std::move(message));
+    return messages;
+}
+
+}  // namespace
+
+// Pattern 4: an event is encoded once per distinct normalized payload key among
+// the sessions that selected its type, and sessions with the same key share the
+// one message. Two clients that differ only in a flag the event does not carry
+// share too.
+TEST(SessionFanOutTest, EqualOptionsShareOneEncoding) {
+    events::AsyncObserver inbox("EqualOptionsShareOneEncoding");
+    remote::detail::EventHub hub(remote::detail::EventHubOptions{1000}, inbox.wake_signal());
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(inbox);
+
+    remote::StreamOptions omit_bow;
+    omit_bow.omit_bow = true;
+    const auto first = hub.Register();
+    const auto second = hub.Register();
+    const auto light = hub.Register(remote::StreamOptions::MapAndPoses());
+    const auto no_bow = hub.Register(omit_bow);
+    EXPECT_TRUE(hub.ProcessPending(inbox));  // admits the four
+
+    TransactionScript script(/*seed=*/3, /*features_per_keyframe=*/50);
+    constexpr size_t kEach = 10;
+    for (size_t i = 0; i < kEach; ++i) {
+        source.Notify(i == 0 ? script.NewMap(1, 2, 12) : script.AddKeyframe(1));
+        source.Notify(remote_test::MakeTestFrameTracked());
+        source.Notify(remote_test::MakeTestTrackingLost());
+    }
+    while (hub.ProcessPending(inbox)) {}
+    ASSERT_EQ(hub.stream_position(), 3 * kEach);
+
+    // MapTransaction: three keys (default, light, no BoW); FrameTracked: two
+    // (omit_bow does not split it); TrackingLost: one.
+    EXPECT_EQ(hub.encodes_for_testing(), 3 * kEach + 2 * kEach + 1 * kEach);
+
+    const auto a = Drain(*first);
+    const auto b = Drain(*second);
+    const auto l = Drain(*light);
+    const auto n = Drain(*no_bow);
+    ASSERT_EQ(a.size(), 3 * kEach);
+    ASSERT_EQ(b.size(), 3 * kEach);
+    ASSERT_EQ(l.size(), 3 * kEach);  // Tracking and Mapping groups: all three types
+    ASSERT_EQ(n.size(), 3 * kEach);
+    for (size_t i = 0; i < a.size(); ++i) {
+        SCOPED_TRACE("message " + std::to_string(i));
+        EXPECT_EQ(a[i].get(), b[i].get());
+        const auto body = a[i]->event().body_case();
+        if (body == remote::v1::Event::kMapTransaction) {
+            EXPECT_NE(a[i].get(), l[i].get());
+            EXPECT_NE(a[i].get(), n[i].get());
+            EXPECT_NE(l[i].get(), n[i].get());
+        } else if (body == remote::v1::Event::kFrameTracked) {
+            EXPECT_NE(a[i].get(), l[i].get());
+            EXPECT_EQ(a[i].get(), n[i].get());  // omit_bow is irrelevant to it
+        } else {
+            EXPECT_EQ(a[i].get(), l[i].get());
+            EXPECT_EQ(a[i].get(), n[i].get());
+        }
+    }
+}
+
+// A session that selects nothing of an event costs no encoding of it.
+TEST(SessionFanOutTest, UnselectedEventsAreNotEncoded) {
+    events::AsyncObserver inbox("UnselectedEventsAreNotEncoded");
+    remote::detail::EventHub hub(remote::detail::EventHubOptions{1000}, inbox.wake_signal());
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(inbox);
+    remote::StreamOptions only_loops;
+    only_loops.groups = {remote::SourceGroup::LoopClosing};
+    const auto session = hub.Register(only_loops);
+    (void)hub.ProcessPending(inbox);
+    // No snapshot wanted: the session went straight to Live.
+    EXPECT_EQ(session->state.load(), remote::detail::EventSession::State::Live);
+
+    source.Notify(remote_test::MakeTestTrackingLost());
+    source.Notify(remote_test::MakeTestFrameTracked());
+    while (hub.ProcessPending(inbox)) {}
+    EXPECT_EQ(hub.stream_position(), 2u);
+    EXPECT_EQ(hub.encodes_for_testing(), 0u);
+    EXPECT_TRUE(Drain(*session).empty());
+}
+
+// A light client's snapshot carries stub measurements, no descriptors and no
+// BoW, and it still rebuilds a usable Atlas (stubs are never null).
+TEST(SessionFanOutTest, SnapshotRespectsPayloadOptions) {
+    TransactionScript script(/*seed=*/9, /*features_per_keyframe=*/60);
+    FanOutHarness harness(/*max_events_per_pass=*/64);
+    harness.StartObserver();
+    harness.Publish(script.NewMap(1, 3, 20));
+    harness.Publish(script.AddKeyframe(1));
+    ASSERT_TRUE(WaitUntil([&] { return harness.hub().stream_position() == 2; }));
+
+    const auto light = harness.Join(remote::StreamOptions::MapAndPoses());
+    const auto full = harness.Join();
+    ASSERT_TRUE(WaitUntil([&] { return light->snapshot_done.load() && full->snapshot_done.load(); }));
+    harness.Shutdown();
+
+    ASSERT_FALSE(light->snapshot_events.empty());
+    size_t frames = 0;
+    size_t observations = 0;
+    for (const remote::v1::Event& event : light->snapshot_events) {
+        const remote::v1::MapTransaction& tx = event.map_transaction();
+        EXPECT_TRUE(tx.descriptors_omitted());
+        EXPECT_TRUE(tx.new_descriptors().empty());
+        EXPECT_TRUE(tx.updated_descriptors().empty());
+        for (const remote::v1::NewFrame& frame : tx.added_frames()) {
+            ++frames;
+            EXPECT_TRUE(frame.measurement().has_stub());
+            EXPECT_EQ(frame.bow().words_size(), 0);
+            EXPECT_EQ(frame.features().nodes_size(), 0);
+            observations += static_cast<size_t>(frame.observed_features_size());
+        }
+        observations += static_cast<size_t>(tx.added_observations_size());
+    }
+    EXPECT_EQ(frames, 3u + 1u);
+    EXPECT_GT(observations, 0u);  // MapAndPoses keeps the observations
+    // The full client's snapshot has the images.
+    bool full_has_images = false;
+    for (const remote::v1::Event& event : full->snapshot_events) {
+        for (const remote::v1::NewFrame& frame : event.map_transaction().added_frames()) {
+            full_has_images = full_has_images || frame.measurement().has_monocular();
+        }
+    }
+    EXPECT_TRUE(full_has_images);
+    EXPECT_EQ(light->snapshot_atlas->map_ids().size(), 1u);
 }

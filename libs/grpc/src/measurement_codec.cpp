@@ -48,7 +48,7 @@ void EncodeDistortion(const dm::DistortionModel* model, v1::DistortionModel& out
     throw EncodeError("a distortion model class without a wire type");
 }
 
-void EncodeImageFeatures(const TMono& measurement, v1::ImageFeatures& out) {
+void EncodeImageFeatures(const TMono& measurement, bool descriptors, v1::ImageFeatures& out) {
     // The raw keypoints (distorted pixels), not the undistorted ones: the decoder
     // rebuilds the rest through the measurement constructor, as the producer did.
     const geometry::TPoints2DF& points = measurement.distorted_points();
@@ -61,23 +61,27 @@ void EncodeImageFeatures(const TMono& measurement, v1::ImageFeatures& out) {
     AssignDoubles(out.mutable_distorted_points(), points.data(), static_cast<size_t>(2 * count));
     AssignDoubles(out.mutable_strengths(), measurement.strengths().data(), static_cast<size_t>(count));
     AssignDoubles(out.mutable_angles(), measurement.angles().data(), static_cast<size_t>(count));
-    const auto& descriptors = measurement.descriptors();
-    out.mutable_descriptors()->assign(reinterpret_cast<const char*>(descriptors.data()),
-                                      static_cast<size_t>(descriptors.size()));
+    if (descriptors) {
+        const auto& matrix = measurement.descriptors();
+        out.mutable_descriptors()->assign(reinterpret_cast<const char*>(matrix.data()),
+                                          static_cast<size_t>(matrix.size()));
+    } else {
+        out.set_descriptors_omitted(true);
+    }
     out.mutable_levels()->assign(reinterpret_cast<const char*>(measurement.levels().data()),
                                  static_cast<size_t>(count));
 }
 
-void EncodeMonocular(const TMono& measurement, v1::MonocularMeasurement& out) {
-    EncodeImageFeatures(measurement, *out.mutable_features());
+void EncodeMonocular(const TMono& measurement, bool descriptors, v1::MonocularMeasurement& out) {
+    EncodeImageFeatures(measurement, descriptors, *out.mutable_features());
     EncodeMatrix33(measurement.K(), *out.mutable_k());
     EncodeDistortion(measurement.camera().distortion.get(), *out.mutable_distortion());
     out.set_timestamp(measurement.timestamp());
 }
 
-void EncodeBinocular(const TBino& measurement, v1::BinocularMeasurement& out) {
-    EncodeMonocular(measurement.left(), *out.mutable_left());
-    EncodeMonocular(measurement.right(), *out.mutable_right());
+void EncodeBinocular(const TBino& measurement, bool descriptors, v1::BinocularMeasurement& out) {
+    EncodeMonocular(measurement.left(), descriptors, *out.mutable_left());
+    EncodeMonocular(measurement.right(), descriptors, *out.mutable_right());
     const features::StereoRig& rig = measurement.rig();
     v1::StereoRig* wire_rig = out.mutable_rig();
     EncodeMatrix33(rig.K_left, *wire_rig->mutable_k_left());
@@ -108,8 +112,9 @@ TFeatures DecodeImageFeatures(const v1::ImageFeatures& in, const char* what_pref
                 "values");
     ExpectCount(static_cast<uint64_t>(in.angles_size()), count, (prefix + ".angles").c_str(),
                 "values");
-    ExpectCount(in.descriptors().size(), kDescriptorBytes * count, (prefix + ".descriptors").c_str(),
-                "bytes");
+    // Omitted descriptors are empty and flagged; without the flag they must fit.
+    ExpectCount(in.descriptors().size(), in.descriptors_omitted() ? 0 : kDescriptorBytes * count,
+                (prefix + ".descriptors").c_str(), "bytes");
     ExpectCount(in.levels().size(), count, (prefix + ".levels").c_str(), "bytes");
 
     const Eigen::Index n = static_cast<Eigen::Index>(count);
@@ -119,8 +124,10 @@ TFeatures DecodeImageFeatures(const v1::ImageFeatures& in, const char* what_pref
     if (n > 0) std::memcpy(strengths.data(), in.strengths().data(), sizeof(double) * count);
     geometry::TRowVectorF angles(n);
     if (n > 0) std::memcpy(angles.data(), in.angles().data(), sizeof(double) * count);
-    TFeatures::TDescriptors descriptors(TExtractor::DescriptorSize, n);
-    if (n > 0) std::memcpy(descriptors.data(), in.descriptors().data(), kDescriptorBytes * count);
+    TFeatures::TDescriptors descriptors = TFeatures::TDescriptors::Zero(TExtractor::DescriptorSize, n);
+    if (n > 0 && !in.descriptors_omitted()) {
+        std::memcpy(descriptors.data(), in.descriptors().data(), kDescriptorBytes * count);
+    }
     features::TLevels levels(n);
     if (n > 0) std::memcpy(levels.data(), in.levels().data(), count);
     return TFeatures(std::move(points), std::move(strengths), std::move(angles), std::move(descriptors),
@@ -186,6 +193,25 @@ TBino DecodeBinocular(const v1::BinocularMeasurement& in, DistortionModelCache& 
     return measurement;
 }
 
+// A measurement of the stub's kind without features: what a replica needs of a
+// Frame whose images were left out. Identity intrinsics and rig, no distortion.
+TMeasurement DecodeStub(const v1::MeasurementStub& in) {
+    const auto no_features = [] {
+        return TFeatures(geometry::TPoints2DF::Zero(2, 0), geometry::TRowVectorF::Zero(0),
+                         geometry::TRowVectorF::Zero(0),
+                         TFeatures::TDescriptors::Zero(TExtractor::DescriptorSize, 0),
+                         features::TLevels(0));
+    };
+    if (!in.binocular()) {
+        return TMono(no_features(), geometry::TMatrix33F::Identity(), nullptr, in.timestamp());
+    }
+    features::StereoRig rig;
+    rig.K_left = geometry::TMatrix33F::Identity();
+    rig.K_right = geometry::TMatrix33F::Identity();
+    rig.baseline = 0.0;
+    return TBino(no_features(), no_features(), rig, in.timestamp());
+}
+
 }  // namespace
 
 void Fail(const char* what, const std::string& detail) {
@@ -239,11 +265,18 @@ double TimestampOf(const TMeasurement& measurement) {
     return std::visit([](const auto& variant) { return variant.timestamp(); }, measurement);
 }
 
-void EncodeMeasurement(const TMeasurement& measurement, v1::Measurement& out) {
+void EncodeMeasurement(const TMeasurement& measurement, const PayloadKey& key,
+                       v1::Measurement& out) {
+    if (!key.measurements) {
+        v1::MeasurementStub* stub = out.mutable_stub();
+        stub->set_timestamp(TimestampOf(measurement));
+        stub->set_binocular(std::holds_alternative<TBino>(measurement));
+        return;
+    }
     if (const auto* monocular = std::get_if<TMono>(&measurement)) {
-        EncodeMonocular(*monocular, *out.mutable_monocular());
+        EncodeMonocular(*monocular, key.descriptors, *out.mutable_monocular());
     } else {
-        EncodeBinocular(std::get<TBino>(measurement), *out.mutable_binocular());
+        EncodeBinocular(std::get<TBino>(measurement), key.descriptors, *out.mutable_binocular());
     }
 }
 
@@ -304,7 +337,7 @@ TMeasurement DecodeMeasurement(const v1::Measurement& in, DistortionModelCache& 
         case v1::Measurement::kBinocular:
             return DecodeBinocular(in.binocular(), cache);
         case v1::Measurement::kStub:
-            Fail("Measurement.stub", "stub measurements are not enabled");
+            return DecodeStub(in.stub());
         case v1::Measurement::VARIANT_NOT_SET:
             Fail("Measurement.variant", "not set");
     }

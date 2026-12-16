@@ -83,11 +83,14 @@ struct ColumnNames {
 // Checks that every column of one point set (new or updated) describes `count`
 // points, before anything is allocated or a core setter is called.
 void CheckColumns(uint64_t count, const v1::PointColumns& positions, const v1::PointColumns& normals,
-                  int distances, const std::string& descriptors, const ColumnNames& names) {
+                  int distances, const std::string& descriptors, bool descriptors_omitted,
+                  const ColumnNames& names) {
     ExpectCount(PointsIn(positions, names.positions), count, names.positions, "points");
     ExpectCount(PointsIn(normals, names.normals), count, names.normals, "points");
     ExpectCount(static_cast<uint64_t>(distances), count, names.distances, "values");
-    if (descriptors.size() != kDescriptorBytes * count) {
+    // An omitted column is empty and flagged; without the flag it must fit.
+    const uint64_t expected_bytes = descriptors_omitted ? 0 : kDescriptorBytes * count;
+    if (descriptors.size() != expected_bytes) {
         Fail(names.descriptors,
              std::to_string(descriptors.size()) + " bytes for " + std::to_string(count) + " points");
     }
@@ -179,18 +182,24 @@ bow::FeatureVector DecodeFeatureVector(const v1::FeatureVector& in) {
 // MapTransaction
 // ---------------------------------------------------------------------------
 
-void EncodeNewFrame(const events::NewFrame<TExtractor>& frame, v1::NewFrame& out) {
+void EncodeNewFrame(const events::NewFrame<TExtractor>& frame, const PayloadKey& key,
+                    v1::NewFrame& out) {
     out.set_id(frame.id.value);
     EncodeRigid(frame.T_cw, *out.mutable_t_cw());
     if (!frame.measurement) throw EncodeError("a NewFrame without a measurement");
-    EncodeMeasurement(*frame.measurement, *out.mutable_measurement());
-    // The Frame's own timestamp, explicitly (the left camera's for binocular).
+    EncodeMeasurement(*frame.measurement, key, *out.mutable_measurement());
+    // The Frame's own timestamp, explicitly (the left camera's for binocular),
+    // so it survives a measurement stripped to a stub.
     out.set_timestamp(TimestampOf(*frame.measurement));
-    out.mutable_observed_features()->Assign(frame.observed_features.begin(),
-                                            frame.observed_features.end());
-    AssignIds(frame.observed_points, out.mutable_observed_points());
-    EncodeBow(frame.bow, *out.mutable_bow());
-    EncodeFeatureVector(frame.features, *out.mutable_features());
+    if (key.observations) {
+        out.mutable_observed_features()->Assign(frame.observed_features.begin(),
+                                                frame.observed_features.end());
+        AssignIds(frame.observed_points, out.mutable_observed_points());
+    }
+    if (key.bow) {
+        EncodeBow(frame.bow, *out.mutable_bow());
+        EncodeFeatureVector(frame.features, *out.mutable_features());
+    }
     if (frame.parent) out.set_parent(frame.parent->value);
 }
 
@@ -217,38 +226,45 @@ events::NewFrame<TExtractor> DecodeNewFrame(const v1::NewFrame& in, DistortionMo
     return frame;
 }
 
-void EncodeMapTransaction(const TTransaction& t, v1::MapTransaction& out) {
+void EncodeMapTransaction(const TTransaction& t, const PayloadKey& key, v1::MapTransaction& out) {
     out.set_new_map(t.new_map);
     if (t.start_frame) out.set_start_frame(t.start_frame->value);
     out.mutable_added_frames()->Reserve(static_cast<int>(t.added_frames.size()));
-    for (const auto& frame : t.added_frames) EncodeNewFrame(frame, *out.add_added_frames());
+    for (const auto& frame : t.added_frames) EncodeNewFrame(frame, key, *out.add_added_frames());
+    out.set_descriptors_omitted(!key.descriptors);
 
     out.set_new_points_start_id(t.new_points_start_id.value);
     EncodeColumns3(t.new_positions, *out.mutable_new_positions());
     EncodeColumns3(t.new_normals, *out.mutable_new_normals());
     EncodeColumns1(t.new_distances, out.mutable_new_distances());
-    EncodeDescriptorColumns(t.new_descriptors, out.mutable_new_descriptors());
+    if (key.descriptors) EncodeDescriptorColumns(t.new_descriptors, out.mutable_new_descriptors());
 
-    out.mutable_added_observations()->Reserve(static_cast<int>(t.added_observations.size()));
-    for (const auto& observation : t.added_observations) {
-        v1::TransactionObservation* wire = out.add_added_observations();
-        wire->set_frame(observation.frame.value);
-        wire->set_feature(observation.feature);
-        wire->set_point(observation.point.value);
-        wire->set_depth(observation.depth);
-        wire->set_right_index(observation.right_index);
+    if (key.observations) {
+        out.mutable_added_observations()->Reserve(static_cast<int>(t.added_observations.size()));
+        for (const auto& observation : t.added_observations) {
+            v1::TransactionObservation* wire = out.add_added_observations();
+            wire->set_frame(observation.frame.value);
+            wire->set_feature(observation.feature);
+            wire->set_point(observation.point.value);
+            wire->set_depth(observation.depth);
+            wire->set_right_index(observation.right_index);
+        }
     }
 
     AssignIds(t.updated_ids, out.mutable_updated_ids());
     EncodeColumns3(t.updated_positions, *out.mutable_updated_positions());
     EncodeColumns3(t.updated_normals, *out.mutable_updated_normals());
     EncodeColumns1(t.updated_distances, out.mutable_updated_distances());
-    EncodeDescriptorColumns(t.updated_descriptors, out.mutable_updated_descriptors());
+    if (key.descriptors) {
+        EncodeDescriptorColumns(t.updated_descriptors, out.mutable_updated_descriptors());
+    }
 
-    for (const auto& removed : t.removed_observations) {
-        v1::RemovedObservation* wire = out.add_removed_observations();
-        wire->set_frame(removed.frame.value);
-        wire->set_point(removed.point.value);
+    if (key.observations) {
+        for (const auto& removed : t.removed_observations) {
+            v1::RemovedObservation* wire = out.add_removed_observations();
+            wire->set_frame(removed.frame.value);
+            wire->set_point(removed.point.value);
+        }
     }
     for (const auto& replaced : t.replaced_points) {
         v1::ReplacedPoint* wire = out.add_replaced_points();
@@ -294,7 +310,7 @@ std::shared_ptr<TTransaction> DecodeMapTransaction(const v1::MapTransaction& in,
     // any of them is resized or copied.
     const uint64_t new_points = PointsIn(in.new_positions(), "MapTransaction.new_positions");
     CheckColumns(new_points, in.new_positions(), in.new_normals(), in.new_distances_size(),
-                 in.new_descriptors(),
+                 in.new_descriptors(), in.descriptors_omitted(),
                  {"MapTransaction.new_positions", "MapTransaction.new_normals",
                   "MapTransaction.new_distances", "MapTransaction.new_descriptors"});
     t->new_points_start_id = map::MapPointId{in.new_points_start_id()};
@@ -302,7 +318,12 @@ std::shared_ptr<TTransaction> DecodeMapTransaction(const v1::MapTransaction& in,
     CopyColumns3(in.new_positions(), t->new_positions);
     CopyColumns3(in.new_normals(), t->new_normals);
     CopyColumns1(in.new_distances(), t->new_distances);
-    CopyDescriptorColumns(in.new_descriptors(), t->new_descriptors);
+    // Omitted descriptors are zeros, never uninitialized memory.
+    if (in.descriptors_omitted()) {
+        t->new_descriptors.matrix().setZero();
+    } else {
+        CopyDescriptorColumns(in.new_descriptors(), t->new_descriptors);
+    }
 
     t->added_observations.reserve(static_cast<size_t>(in.added_observations_size()));
     for (const v1::TransactionObservation& wire : in.added_observations()) {
@@ -324,6 +345,7 @@ std::shared_ptr<TTransaction> DecodeMapTransaction(const v1::MapTransaction& in,
     const uint64_t updated_points = static_cast<uint64_t>(in.updated_ids_size());
     CheckColumns(updated_points, in.updated_positions(), in.updated_normals(),
                  in.updated_distances_size(), in.updated_descriptors(),
+                 in.descriptors_omitted(),
                  {"MapTransaction.updated_positions", "MapTransaction.updated_normals",
                   "MapTransaction.updated_distances", "MapTransaction.updated_descriptors"});
     t->ResizeUpdatedPoints(static_cast<uint32_t>(updated_points));
@@ -333,7 +355,11 @@ std::shared_ptr<TTransaction> DecodeMapTransaction(const v1::MapTransaction& in,
     CopyColumns3(in.updated_positions(), t->updated_positions);
     CopyColumns3(in.updated_normals(), t->updated_normals);
     CopyColumns1(in.updated_distances(), t->updated_distances);
-    CopyDescriptorColumns(in.updated_descriptors(), t->updated_descriptors);
+    if (in.descriptors_omitted()) {
+        t->updated_descriptors.matrix().setZero();
+    } else {
+        CopyDescriptorColumns(in.updated_descriptors(), t->updated_descriptors);
+    }
 
     for (const v1::RemovedObservation& wire : in.removed_observations()) {
         t->removed_observations.push_back(
@@ -487,14 +513,17 @@ events::LoopRejectionReason FromWire(v1::LoopRejectionReason reason, const char*
 // The other events
 // ---------------------------------------------------------------------------
 
-void EncodeFrameTracked(const TFrameTracked& t, v1::FrameTracked& out) {
+void EncodeFrameTracked(const TFrameTracked& t, const PayloadKey& key, v1::FrameTracked& out) {
     out.set_timestamp(t.timestamp);
     EncodeRigid(t.pose, *out.mutable_pose());
     if (!t.measurement) throw EncodeError("a FrameTracked without a measurement");
-    EncodeMeasurement(*t.measurement, *out.mutable_measurement());
-    out.mutable_observed_features()->Assign(t.observed_features.begin(), t.observed_features.end());
-    AssignIds(t.observed_points, out.mutable_observed_points());
-    AssignIds(t.visible_points, out.mutable_visible_points());
+    EncodeMeasurement(*t.measurement, key, *out.mutable_measurement());
+    if (key.observations) {
+        out.mutable_observed_features()->Assign(t.observed_features.begin(),
+                                                t.observed_features.end());
+        AssignIds(t.observed_points, out.mutable_observed_points());
+        AssignIds(t.visible_points, out.mutable_visible_points());
+    }
     if (t.reference_frame_id) out.set_reference_frame_id(t.reference_frame_id->value);
     AssignIds(t.local_frames, out.mutable_local_frames());
     out.set_stage(ToWire(t.stage));
@@ -725,13 +754,45 @@ bool CanEncode(events::EventType type) {
     return false;
 }
 
-void EncodeEvent(const events::Event& event, uint64_t stream_position, v1::Event& out) {
+PayloadKey KeyFor(events::EventType type, const StreamOptions& options) {
+    PayloadKey key;
+    switch (type) {
+        case events::EventType::MapTransaction:
+            key.measurements = !options.omit_measurements;
+            key.descriptors = !options.omit_descriptors;
+            key.bow = !options.omit_bow;
+            key.observations = !options.omit_observations;
+            break;
+        case events::EventType::FrameTracked:
+            key.measurements = !options.omit_measurements;
+            // The keypoint descriptors are in the measurement: with a stub there
+            // is nothing to leave out.
+            key.descriptors = key.measurements ? !options.omit_descriptors : true;
+            key.observations = !options.omit_observations;
+            break;
+        case events::EventType::InitializationMeasurement:
+            key.measurements = !options.omit_measurements;
+            key.descriptors = key.measurements ? !options.omit_descriptors : true;
+            break;
+        case events::EventType::LoopDetected:
+        case events::EventType::GlobalBAFinished:
+        case events::EventType::LoopRejected:
+        case events::EventType::LoopCandidates:
+        case events::EventType::RelocalizedInMap:
+        case events::EventType::TrackingLost:
+            break;
+    }
+    return key;
+}
+
+void EncodeEvent(const events::Event& event, uint64_t stream_position, const PayloadKey& key,
+                 v1::Event& out) {
     out.set_stream_position(stream_position);
     out.set_map_id(event.map_id.value);
     out.set_priority(event.priority);
     switch (event.type) {
         case events::EventType::MapTransaction:
-            EncodeMapTransaction(static_cast<const TTransaction&>(event),
+            EncodeMapTransaction(static_cast<const TTransaction&>(event), key,
                                  *out.mutable_map_transaction());
             return;
         case events::EventType::LoopDetected:
@@ -739,11 +800,12 @@ void EncodeEvent(const events::Event& event, uint64_t stream_position, v1::Event
                                *out.mutable_loop_detected());
             return;
         case events::EventType::FrameTracked:
-            EncodeFrameTracked(static_cast<const TFrameTracked&>(event), *out.mutable_frame_tracked());
+            EncodeFrameTracked(static_cast<const TFrameTracked&>(event), key,
+                               *out.mutable_frame_tracked());
             return;
         case events::EventType::InitializationMeasurement: {
             const auto& init = static_cast<const TInitialization&>(event);
-            EncodeMeasurement(init.measurement,
+            EncodeMeasurement(init.measurement, key,
                               *out.mutable_initialization_measurement()->mutable_measurement());
             return;
         }

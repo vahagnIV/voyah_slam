@@ -181,6 +181,10 @@ message ImageFeatures {
   repeated double angles = 4;
   bytes descriptors = 5;
   bytes levels = 6;
+  // The sender left the descriptors out (omit_descriptors): `descriptors` is
+  // empty and the receiver rebuilds zero descriptors for `count` features.
+  // Without this flag, empty descriptors for count > 0 are malformed.
+  bool descriptors_omitted = 7;
 }
 
 message MonocularMeasurement {
@@ -213,8 +217,10 @@ message BinocularMeasurement {
   repeated sint32 right_indices = 6;
 }
 
-// What a measurement without its features looks like (reserved for streams
-// that leave the images out); a decoder that does not support it rejects it.
+// What a measurement without its features looks like, for streams that leave the
+// images out (omit_measurements): the receiver rebuilds a measurement of the
+// same kind (monocular or binocular) with this timestamp and zero features. A
+// measurement is never absent: the replica asserts on a null one.
 message MeasurementStub {
   double timestamp = 1;
   bool binocular = 2;
@@ -323,6 +329,10 @@ message MapTransaction {
   optional uint32 active_map = 23;
   repeated uint32 removed_maps = 24;
   optional uint32 absorbed_map = 25;
+  // The sender left the map-point descriptors out (omit_descriptors):
+  // new_descriptors and updated_descriptors are empty and the receiver rebuilds
+  // zero descriptors for the new and updated points.
+  bool descriptors_omitted = 26;
 }
 
 // ---------------------------------------------------------------------------

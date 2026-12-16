@@ -239,12 +239,41 @@ TEST(CodecValidationTest, MissingOneofIsRejected) {
     }
 }
 
-TEST(CodecValidationTest, StubIsRejectedUntilEnabled) {
+// A stub decodes to a measurement of its kind (D-08); empty descriptors are
+// accepted only with the omitted flag.
+TEST(CodecValidationTest, StubIsAcceptedOnlyAsStub) {
+    for (const bool binocular : {false, true}) {
+        v1::Event wire = Encode(*MakeTestMapTransaction());
+        v1::MeasurementStub* stub =
+            Transaction(wire)->mutable_added_frames(0)->mutable_measurement()->mutable_stub();
+        stub->set_timestamp(12.5);
+        stub->set_binocular(binocular);
+        detail::DistortionModelCache cache;
+        const events::EventPtr decoded = detail::DecodeEvent(wire, cache);
+        const auto& frame = static_cast<const TestTransaction&>(*decoded).added_frames[0];
+        ASSERT_TRUE(frame.measurement);
+        EXPECT_EQ(frame.measurement->index(), binocular ? 1u : 0u);
+    }
+
+    // Empty keypoint descriptors for count > 0: malformed without the flag...
     v1::Event wire = Encode(*MakeTestMapTransaction());
-    v1::MeasurementStub* stub =
-        Transaction(wire)->mutable_added_frames(0)->mutable_measurement()->mutable_stub();
-    stub->set_timestamp(12.5);
-    ExpectRejected(wire, "stub");
+    FirstMono(wire)->mutable_features()->mutable_descriptors()->clear();
+    ExpectRejected(wire, "descriptors");
+    // ... fine with it (zeros).
+    FirstMono(wire)->mutable_features()->set_descriptors_omitted(true);
+    detail::DistortionModelCache cache;
+    ASSERT_NO_THROW((void)detail::DecodeEvent(wire, cache));
+    // The flag does not excuse descriptors that are present but of a wrong size.
+    FirstMono(wire)->mutable_features()->mutable_descriptors()->assign(5, 'x');
+    ExpectRejected(wire, "descriptors");
+
+    // The same for the map-point columns.
+    v1::Event points = Encode(*MakeTestMapTransaction());
+    Transaction(points)->mutable_new_descriptors()->clear();
+    ExpectRejected(points, "new_descriptors");
+    Transaction(points)->mutable_updated_descriptors()->clear();
+    Transaction(points)->set_descriptors_omitted(true);
+    ASSERT_NO_THROW((void)detail::DecodeEvent(points, cache));
 }
 
 TEST(CodecValidationTest, NewFrameTimestampMismatchIsRejected) {

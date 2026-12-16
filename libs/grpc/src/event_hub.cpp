@@ -69,6 +69,12 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
     }
     batch_snapshot.reset();
 
+    // The messages of the event being fanned out, one per payload key.
+    struct Encoded {
+        PayloadKey key;
+        MessagePtr message;  // null: this key cannot be encoded
+    };
+    std::vector<Encoded> encoded;
     events::EventPtr event;
     for (uint32_t popped = 0; popped < options_.max_events_per_pass && inbox.TryPop(event);
          ++popped) {
@@ -92,26 +98,37 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             event.reset();
             continue;
         }
-        // Encoded once; every client's queue holds the same immutable message,
-        // not the live event (a slow client then pins bytes, not event memory).
-        auto message = std::make_shared<v1::ServerMessage>();
-        try {
-            EncodeEvent(*event, position, *message->mutable_event());
-        } catch (const EncodeError&) {
-            // Data without a wire form (a custom distortion model class): skipped
-            // and counted like a type without a codec; the position stays used.
-            unencodable_events_.fetch_add(1, std::memory_order_acq_rel);
-            event.reset();
-            continue;
-        }
-        event.reset();
-        const MessagePtr shared = std::move(message);
+        // Encoded once per distinct payload key among the sessions that select
+        // this type (a handful at most); every session with that key queues the
+        // same immutable message, not the live event (a slow client then pins
+        // bytes, not event memory).
+        encoded.clear();
+        bool failed = false;
         for (const auto& session : sessions_) {
-            if (!session->Selects(type) ||
-                session->state.load(std::memory_order_acquire) == EventSession::State::Closed) {
-                continue;
+            if (!wants(session)) continue;
+            const PayloadKey& key = session->KeyOf(type);
+            const auto known = std::ranges::find(encoded, key, &Encoded::key);
+            if (known != encoded.end()) continue;
+            auto message = std::make_shared<v1::ServerMessage>();
+            try {
+                EncodeEvent(*event, position, key, *message->mutable_event());
+                encoded.push_back({key, std::move(message)});
+                encodes_.fetch_add(1, std::memory_order_acq_rel);
+            } catch (const EncodeError&) {
+                // Data without a wire form (a custom distortion model class):
+                // that key's sessions skip the event, counted once like a type
+                // without a codec; the position stays used.
+                encoded.push_back({key, nullptr});
+                failed = true;
             }
-            session->queue.enqueue(shared);
+        }
+        if (failed) unencodable_events_.fetch_add(1, std::memory_order_acq_rel);
+        event.reset();
+        for (const auto& session : sessions_) {
+            if (!wants(session)) continue;
+            const auto found = std::ranges::find(encoded, session->KeyOf(type), &Encoded::key);
+            if (found == encoded.end() || !found->message) continue;
+            session->queue.enqueue(found->message);
             session->wake.Notify();
         }
     }
@@ -139,7 +156,7 @@ namespace {
 // Writes SnapshotBegin, the snapshot transactions as Events with the join
 // position, and SnapshotEnd. Returns nullopt when everything was written.
 std::optional<SessionEnd> WriteSnapshot(const SnapshotAtlas& atlas, uint64_t position,
-                                        const SnapshotOptions& options,
+                                        const PayloadKey& key, const SnapshotOptions& options,
                                         const std::atomic<bool>& stopping,
                                         const std::function<bool(const v1::ServerMessage&)>& write,
                                         const std::function<bool()>& cancelled) {
@@ -162,7 +179,7 @@ std::optional<SessionEnd> WriteSnapshot(const SnapshotAtlas& atlas, uint64_t pos
         }
         message.Clear();
         try {
-            EncodeEvent(*transaction, position, *message.mutable_event());
+            EncodeEvent(*transaction, position, key, *message.mutable_event());
         } catch (const EncodeError&) {
             ended = SessionEnd::SnapshotFailed;
             return false;
@@ -213,7 +230,8 @@ SessionEnd RunEventSession(EventSession& session, const v1::ServerMessage& hello
         const uint64_t position = session.join_position.load(std::memory_order_acquire);
         if (atlas) {
             const std::optional<SessionEnd> ended =
-                WriteSnapshot(*atlas, position, snapshot_options, stopping, write, cancelled);
+                WriteSnapshot(*atlas, position, session.KeyOf(events::EventType::MapTransaction),
+                              snapshot_options, stopping, write, cancelled);
             atlas.reset();
             if (ended) return *ended;
         }

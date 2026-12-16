@@ -9,6 +9,7 @@
 
 #include <concurrentqueue.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -21,6 +22,7 @@
 #include <voyahslam/remote/v1/slam_observer.pb.h>
 #include <voyahslam/tracking/atlas_replica.h>
 
+#include "event_codec.h"
 #include "snapshot_builder.h"
 
 namespace voyahslam::remote::detail {
@@ -50,9 +52,16 @@ public:
     // construction, before the session is shared.
     explicit EventSession(StreamOptions session_options = StreamOptions::Everything())
         : options(session_options.Normalized()), wants_snapshot(options.WantsSnapshot()) {
-        for (const events::EventType type : options.types) {
-            type_mask |= uint32_t{1} << static_cast<uint32_t>(type);
+        for (size_t i = 0; i < payload_keys_.size(); ++i) {
+            const auto type = static_cast<events::EventType>(i);
+            payload_keys_[i] = KeyFor(type, options);
+            if (options.Selects(type)) type_mask |= uint32_t{1} << i;
         }
+    }
+
+    // The payload this client gets of an event of `type` (KeyFor, computed once).
+    [[nodiscard]] const PayloadKey& KeyOf(events::EventType type) const {
+        return payload_keys_[static_cast<size_t>(type)];
     }
 
     // True if the client selected events of `type`.
@@ -79,6 +88,8 @@ public:
 
 private:
     uint32_t type_mask = 0;  // bit i: the client selected EventType i
+    std::array<PayloadKey, static_cast<size_t>(events::EventType::TrackingLost) + 1>
+        payload_keys_{};
 };
 
 // Owned by the observer: ProcessPending runs on the observer's WorkerThread and
@@ -102,8 +113,9 @@ public:
     // one copy of the Atlas replica for the whole batch, then notifies it), then
     // pops up to max_events_per_pass events from `inbox`, counts a stream
     // position per event, applies each MapTransaction to the replica, encodes
-    // each encodable event once into an immutable message and pushes it into
-    // every admitted session's queue (notifying it). A session therefore gets
+    // each encodable event once per distinct payload key among the sessions that
+    // select its type into an immutable message and pushes it into those
+    // sessions' queues (notifying them). A session therefore gets
     // exactly the events after its join position k, and its snapshot holds
     // exactly those up to k. Prunes Closed sessions. True if it did anything.
     bool ProcessPending(events::AsyncObserver& inbox);
@@ -120,6 +132,12 @@ public:
     // Number of events popped from the inbox so far (the last stream position).
     [[nodiscard]] uint64_t stream_position() const {
         return stream_position_.load(std::memory_order_acquire);
+    }
+    // How many times an event was encoded for the fan-out, snapshots excluded.
+    // A test hook: with the same payload key an event is encoded once, however
+    // many sessions share it (Pattern 4).
+    [[nodiscard]] uint64_t encodes_for_testing() const {
+        return encodes_.load(std::memory_order_acquire);
     }
     // Events popped that could not be encoded: a type without a codec, or data
     // without a wire form (EncodeError). Stays 0 for the library's own events.
@@ -138,6 +156,7 @@ private:
     uint64_t position_ = 0;                                // observer thread only
     std::atomic<uint64_t> stream_position_{0};
     std::atomic<uint64_t> unencodable_events_{0};
+    std::atomic<uint64_t> encodes_{0};
 };
 
 enum class SessionEnd {

@@ -61,7 +61,14 @@ void EncodeRigid(const geometry::RigidTransformation& transform, v1::RigidTransf
 [[nodiscard]] double TimestampOf(const TMeasurement& measurement);
 
 // Throws EncodeError for a distortion model class the wire has no type for.
-void EncodeMeasurement(const TMeasurement& measurement, v1::Measurement& out);
+// Without `key.measurements` it writes the timestamp-only stub of the same kind
+// (monocular or binocular); without `key.descriptors` the keypoint descriptors
+// are left out and flagged.
+void EncodeMeasurement(const TMeasurement& measurement, const PayloadKey& key,
+                       v1::Measurement& out);
+inline void EncodeMeasurement(const TMeasurement& measurement, v1::Measurement& out) {
+    EncodeMeasurement(measurement, PayloadKey{}, out);
+}
 
 // Rebuilds distortion models from the wire and shares one model between equal
 // ones: the key is the type and the bit patterns of the coefficients, so the
@@ -80,7 +87,8 @@ private:
         models_;
 };
 
-// Throws DecodeError for malformed data and for a stub (not supported yet).
+// Throws DecodeError for malformed data. A stub becomes a measurement of its
+// kind with zero features (never null).
 [[nodiscard]] TMeasurement DecodeMeasurement(const v1::Measurement& in, DistortionModelCache& cache);
 [[nodiscard]] TSharedMeasurement DecodeSharedMeasurement(const v1::Measurement& in,
                                                          DistortionModelCache& cache);
