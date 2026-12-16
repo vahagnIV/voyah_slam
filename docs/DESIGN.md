@@ -982,12 +982,13 @@ Specs: `docs/superpowers/specs/2026-10-04-pangolin-viewer-design.md`
 
 ## gRPC Event Observer (voyah_grpc, Phase 3.2)
 
-*Status (plan 03.2-06): every event type crosses the wire (plan 03.2-02), a
+*Status (plan 03.2-07): every event type crosses the wire (plan 03.2-02), a
 client that connects mid-run gets the map as a snapshot, then the live events
 (plan 03.2-03), each client chooses what it receives ("Per-client options"), a
 client that does not keep up is resynced or told of its gap ("Slow clients"), and
-camera images travel on a second stream ("Camera images", raw format; PNG and
-JPEG follow in plan 03.2-07). The later plans of Phase 3.2 extend this section.*
+camera images travel on a second stream, raw, PNG or JPEG, and the client library
+finds the image of an event by its timestamp ("Camera images"). The later plans of
+Phase 3.2 extend this section.*
 
 **Purpose.** REMOTE-01's first step: a remote process watches a running SLAM
 (a viewer, a recorder, app monitoring). **One-way (D-01):** SLAM to listeners.
@@ -1363,9 +1364,9 @@ client that stays in sync never silently loses a `MapTransaction`.
 
 ### Camera images
 
-GRPC-05, REMOTE-01 (D-13, D-14, D-15, D-17, D-22, D-23, D-24). The transport half
-is here (raw pixels); PNG and JPEG encoding, the decode caps and the lookups from
-an event to its image follow in plan 03.2-07.
+GRPC-05, REMOTE-01 (D-13, D-14, D-15, D-16, D-17, D-22, D-23, D-24). The
+transport, the three encodings with their decode safety, and the lookup from an
+event to its image.
 
 - **Images enter through the server, not through SLAM (D-13).** SLAM never sees
   pixels (`Tracker::Track()` takes extracted measurements), so the app calls
@@ -1395,15 +1396,16 @@ an event to its image follow in plan 03.2-07.
   downscale and the format.
 - **Skipped images are counted by the client, not sent.** `ImageMessage` has no
   per-client field, so one encoded message is shared by every client with the same
-  options (key: format, effective factor, `every_nth`, PNG level, JPEG quality).
+  options (key: format, effective factor, `every_nth`, and the PNG level of a PNG
+  client or the JPEG quality of a JPEG client; a raw client has neither).
   The client library derives `ReceivedImage::skipped_before` per camera from the
   gaps of `sequence`: `(sequence - previous) / every_nth - 1`, 0 for the first
   image. `sequence` is the server's per-camera count of `PublishImage` calls: it
   counts and phases the stream, it is not an identity to match events with.
 - **The image worker (D-22).** Images are processed on a dedicated
   `events::WorkerThread` inside the server (its own `WakeSignal`), never on a SLAM
-  thread and never on the event observer thread, so a slow downscale or, from plan
-  03.2-07, a PNG never delays event fan-out. Threads exchange data only through
+  thread and never on the event observer thread, so a slow downscale or a PNG
+  never delays event fan-out. Threads exchange data only through
   `moodycamel::ConcurrentQueue`s, wake signals and atomics, as everywhere in
   `voyah_grpc`. The worker pops the intake, and for each client whose camera
   filter and `every_nth` select the image it encodes once per distinct key into a
@@ -1459,12 +1461,78 @@ an event to its image follow in plan 03.2-07.
   stream is part of what the non-loopback warning names (camera images). `Stop()`
   ends the image streams with the event streams, frees the intake and makes
   `PublishImage` a logged no-op.
-- **Raw format.** The message carries `width * height * channels` bytes
-  row-major interleaved. The client checks the byte count in 64-bit arithmetic
-  against the data that arrived, and channels 1 or 3, before it allocates
-  (T-03.2-29). `format` in a request is accepted for PNG and JPEG, which the server
-  encodes from plan 03.2-07; until then every stream receives raw messages and the
-  message names the format it carries.
+- **Encodings (D-16).** The client chooses per stream: raw (the default, exact),
+  PNG (lossless, `png_level` 0..9, default 1) or JPEG (`jpeg_quality` 1..100,
+  default 85). Raw is `width * height * channels` bytes row-major interleaved. PNG
+  and JPEG are written straight from the (strided) source rows by the image worker
+  (`src/image_codec.cpp`, libpng and libjpeg-turbo `PRIVATE` to `voyah_grpc`, no
+  public header includes them): gray is a gray PNG or a gray JPEG, RGB an RGB PNG
+  or a 4:2:0 JPEG. Each image is encoded once per distinct (format, PNG level or
+  JPEG quality, effective downscale, `every_nth`) among the clients it reaches, and
+  that one message is shared (`ImageStreamTest.EncodeOncePerImageKey`: clients
+  PNG-1, PNG-1 and JPEG-85 cost two encodes per image; raw clients share one
+  message whatever PNG level they carry). A level or quality outside its range is
+  refused with `INVALID_ARGUMENT` before the session is registered, whatever the
+  format; unset values take the defaults (T-03.2-34). If an encoder fails the
+  worker logs it and the clients of that key miss that image; the worker lives on.
+  *Cost, indicative (one machine, one thread, a real 1024 x 1024 gray corridor
+  frame):* PNG level 1 about 15 ms (about a third of a core at 30 fps) and 442 KiB,
+  level 6 about 145 ms for 382 KiB, so the default is 1 and level 6 cannot keep up
+  at camera rate; JPEG about 1 ms, 94 KiB at quality 90 with a maximum error of 15
+  and a mean of 0.8 grey levels (maximum 50 at quality 50). PNG and raw round trip
+  bit-exactly (`ImageCodecTest.RawRoundTripsExact`, `.PngRoundTripsExact`); JPEG
+  within a tolerance, not equality (`.JpegWithinTolerance`: on a smooth image at
+  quality 90 the mean error is below 2 and the maximum below 40). The PNG level
+  changes the size, never the pixels (`.PngLevelChangesSizeNotPixels`).
+- **Decoding what a server sends (T-03.2-29, T-03.2-31, T-03.2-32).** The client
+  never allocates from an untrusted size. The decoded size `width * height *
+  channels` is capped (`ObserverClientOptions::max_image_bytes`, default 64 MiB,
+  0 is a usage error) and checked in 64-bit arithmetic first against the message's
+  own claim, then, for PNG and JPEG, against the data's header, which is read
+  before any pixel buffer exists (`png_read_info`, `tj3DecompressHeader`) and must
+  agree with the message in size, 8 bits per sample and channel count (gray or
+  RGB only; 16-bit, interlaced, palette and CMYK data are refused). Corrupt data
+  is an error, not a half-decoded image (TurboJPEG stops on warnings, a progressive
+  file is limited to 100 scans, libpng ancillary chunks are bounded). libpng
+  reports errors by `longjmp`: every function between a `setjmp` and a libpng call
+  has only plain locals, the libpng structs and the output buffer are owned by a
+  caller that contains no `setjmp`, and the error becomes a `DecodeError` (client)
+  or `std::runtime_error` (server) there, so a `longjmp` never crosses a C++ frame
+  with a live object (Pitfall 14). An image the client cannot decode ends only the
+  image stream, with `INTERNAL` in `ImageHandlers::on_closed`; the event stream of
+  the same client is unaffected (`ImageStreamTest.OversizeImageEndsOnlyTheImageStream`).
+  Tests: `ImageCodecValidationTest.*` (oversize headers, header against message,
+  PNG and JPEG data truncated and bit-flipped at 200 positions each, 16 bits,
+  channel mismatch, raw size).
+- **From an event to its image (D-17).** `ImageStore` (public `image_store.h`) holds
+  the newest `capacity_per_camera` (default 64) images of each camera by
+  `(std::bit_cast<uint64_t>(timestamp), camera)`: `0.0` and `-0.0` are two keys, a
+  timestamp one ulp away is another image, and the two cameras may share a
+  timestamp (`ImageLookupTest.FindByTimestampAndCamera`). Which event carries which
+  timestamp:
+
+  | Event | Timestamp | Lookup |
+  |---|---|---|
+  | `FrameTracked`, `TrackingLost`, `RelocalizedInMap` | its own `timestamp` | `ImageFor(event)` |
+  | `NewFrame` of a `MapTransaction` (live or snapshot) | the measurement's, kept by the stub in a stripped stream | `ImageFor(frame)` |
+  | `LoopRejected` | `query_timestamp`, `match_timestamp` | `ImagesFor(event)` (query, match) |
+  | `LoopDetected` (Frame ids only) | through the FrameId index | `ImagesFor(event)`, `ImageForFrame(id)` |
+
+  The FrameId index is filled by `Index(event)` from the `NewFrame`s of every
+  `MapTransaction` the client sees, live and snapshot ones; Frame ids are unique
+  within a run, so it is exact, and it grows by one entry per keyframe of the run.
+  `GlobalBAFinished` and `LoopCandidates` are not covered: the first has no
+  Frame ids to look up, the second can be done with `Find(timestamp, camera)`.
+  The image stream and the event stream are independent, so an image can arrive
+  before or after its event, and with `every_nth` and latest-only most frames have
+  no image at all: a lookup that finds none returns `nullptr`, which is normal,
+  not an error (`ImageLookupTest.MissingImageIsNotAnError`). `Add` belongs to the
+  image reader thread and hands each image over through a `moodycamel` queue the
+  consumer thread drains before every lookup; there is no lock
+  (`ImageLookupTest.AddFromAnotherThread`). A returned pointer stays valid until
+  the next consumer-thread call. If real use shows duplicate or jittery
+  timestamps, the fallback is the explicit image sequence number of D-17
+  (`docs/TODO.md`).
 
 ## ORB Extractor Workspace (ownership audit #7, 0.7.0)
 
@@ -5752,6 +5820,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-13 | **Per-client stream options: types plus source groups, negative-form omits, a light preset (D-07, D-08, D-08a, D-19).** [USER DECISION 2026-12-13: D-07 the default is everything, D-08 per-client choice of events and payload, D-08a groups, snapshot only with MapTransaction; D-19 LoopRejected in the loop group. The option set itself is under Claude's discretion.] A client selects event types and/or the groups Tracking, Mapping, LoopClosing, GlobalBA (a union; empty means all) and leaves payload out with `omit_measurements`, `omit_descriptors`, `omit_bow`, `omit_observations`, `omit_snapshot`, all negative so the proto3 zero value means everything. `StreamOptions::MapAndPoses()` is the light stream. A left-out measurement is a timestamp-only stub of the same kind, never null; each event is encoded once per distinct payload key and fanned out; only a session that selects MapTransaction gets a snapshot. A stripped stream does not rebuild an equal Atlas. Rejected: a second light event type in the core (two sources of truth), a null measurement (the replica asserts), dropping NewFrame timestamps (D-17 needs them), positive-form flags (the zero value would mean nothing). See "Per-client options". | What a viewer needs (poses and points) is a fraction of a full stream's bytes; deriving each view from the one published event at encode time keeps SLAM's events single-sourced, and the key normalization keeps the encode cost bounded by distinct views, not clients. |
 | 2026-12-13 | **Slow observer clients: byte-bounded queues, snapshot resync, Gap for live-only (D-05, D-08a, GRPC-03).** [USER DECISION 2026-12-13: D-05 a slow client never stalls SLAM or other clients and is resynced, not disconnected, MapTransactions never silently dropped for a client in sync. The bound and the mechanism are under Claude's discretion; the bound is documented as required.] Each session's queue is bounded in bytes (`max_pending_bytes`, default 128 MiB, server-side only, inclusive, one oversize message always fits an empty queue). On overflow the observer purges the queue and bumps the session generation; a client that gets snapshots becomes `NeedsSnapshot` and is resynced with a fresh snapshot only after its handler signals it is ready (one replica copy per drained backlog, not per event); a client without snapshots gets one `Gap{dropped_messages, stream_position}` and stays live. The handler drops items older than the newest SnapshotBegin or Gap it wrote. `ObserverServer::stats()` and one warning per overflow make it visible. Rejected: an event-count bound (event sizes differ by five orders of magnitude), disconnecting a slow client, a resync copy at overflow time (a client that never keeps up would cost a copy per event), blocking the observer on a full queue (stalls every client and SLAM's inbox grows). See "Slow clients". | The observer is the one thread that sees every event, so it must not wait on any client; flow control then stalls only that client's handler thread. Memory is what a stalled client costs, hence bytes. Generations judged by the handler make "nothing of the old stream after the new" hold without a lock and keep `written + counted == selected` exact. |
 | 2026-12-13 | **Camera images: `PublishImage`, a second RPC, latest-only slots, an image worker, an own channel, box downscale (D-13, D-14, D-15, D-17, D-22, D-23, D-24; GRPC-05).** [USER DECISION 2026-12-13: D-13 to D-15 and D-17 images enter through the server, two streams, lossy video; D-22 to D-24 an image worker thread, the client's own channel, integer downscale default 2. The per-client skip count derived on the client from sequence gaps, the intake bound and its drop-oldest policy, the duplicate warning, and the slot mechanics are Claude's discretion.] The app calls `ObserverServer::PublishImage(timestamp, camera, image)` next to `Track()`; it copies the pixels only while an image client is connected and pushes into a bounded intake (`image_intake_capacity`, oldest dropped), a dedicated worker downscales and encodes once per distinct option set into a shared message and stores it in each client's latest-only slot per camera; `SubscribeImages` writes the slots. The client opens the stream on a second channel with its own subchannel pool. The image identity is `(timestamp bit pattern, camera)`; a repeat warns once and is still delivered. Rejected: images on the event stream (they would hold up `MapTransaction`s), a queue per image client (memory, and lag instead of loss), a per-client skip counter on the wire (it would stop one encoded message from serving every client), arbitrary target sizes (an integer factor keeps the coordinate mapping exact), image ids in the core (D-17). See "Camera images". | Video wants the opposite of the event stream: freshness over completeness. One slot per camera bounds the memory a stalled client can pin to one image per camera, and replacing in the slot keeps the worker from ever waiting. The copy on the caller's thread is what makes the app's buffer reusable on return (Pitfall 12), and doing it only for connected clients keeps `PublishImage` free for a server nobody watches. |
+| 2026-12-13 | **Image encodings and client lookups: raw, PNG and JPEG encoded once per key; `ImageStore` by timestamp (D-16, D-17; GRPC-05).** [USER DECISION 2026-12-13: D-16 the client chooses raw, PNG or JPEG; D-17 the image is found by its timestamp, with no image id in the core. The defaults (PNG level 1, JPEG quality 85, decode cap 64 MiB, store capacity 64 per camera), the encode-once key, the decode hardening and the FrameId index are Claude's discretion from the research measurements.] The image worker encodes each image once per distinct (format, PNG level or JPEG quality, effective downscale, `every_nth`) and shares the message; the client decodes under `max_image_bytes` after checking the header against the message; `ImageStore` keeps the newest images per camera by the timestamp's bit pattern and offers `ImageFor` / `ImagesFor` for the frame-bearing events, with a FrameId to timestamp index filled from `NewFrame`s. Rejected: PNG level 6 as the default (about ten times the cost of level 1 for 14 % fewer bytes, it cannot keep up at camera rate), asserting JPEG equality (it is lossy, a tolerance is the honest test), a decoder that trusts the message's size, and an image id in the core (D-17). See "Camera images". | The cost lever is the PNG level, so the default is the cheap one; a hostile or broken server must not be able to make a client allocate gigabytes or crash it through libpng's `longjmp`, so sizes are capped and checked before allocating and every libpng call is contained in plain frames. Timestamps are exact doubles end to end, so a bit-pattern key finds the image without any change to the core types. |
 
 ## 9. Open Questions
 

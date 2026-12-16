@@ -11,6 +11,7 @@ add_library(voyah_grpc
     src/image_codec.cpp
     src/image_downscale.cpp
     src/image_hub.cpp
+    src/image_store.cpp
     src/measurement_codec.cpp
     src/observer_client.cpp
     src/observer_server.cpp

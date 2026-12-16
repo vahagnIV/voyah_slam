@@ -8,6 +8,7 @@ voyah_add_test_binary(voyah_grpc_tests
         image_codec_test.cpp
         image_codec_validation_test.cpp
         image_downscale_test.cpp
+        image_lookup_test.cpp
         image_stream_test.cpp
         observer_server_test.cpp
         session_fan_out_test.cpp

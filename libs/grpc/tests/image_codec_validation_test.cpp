@@ -2,7 +2,7 @@
 // client does not control (T-03.2-31, T-03.2-32). Whatever the data, they throw
 // DecodeError or return an image; they never crash and never allocate more than
 // the cap. The PNG headers here are written by hand, because only
-// image_codec.cpp may include a libpng header.
+// image_codec.cpp may include the libpng interface.
 
 #include <gtest/gtest.h>
 
