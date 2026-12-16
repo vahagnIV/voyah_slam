@@ -5,11 +5,13 @@
 # this library includes them.
 add_library(voyah_grpc
     proto/voyahslam/remote/v1/slam_observer.proto
+    src/atlas_mirror.cpp
     src/event_codec.cpp
     src/event_hub.cpp
     src/measurement_codec.cpp
     src/observer_client.cpp
     src/observer_server.cpp
+    src/snapshot_builder.cpp
 )
 
 voyah_optimize_target(voyah_grpc)

@@ -86,6 +86,18 @@ void ObserverClient::Impl::ReadLoop() {
                     }
                     break;
                 }
+                case v1::ServerMessage::kSnapshotBegin: {
+                    if (handlers.on_snapshot_begin) {
+                        handlers.on_snapshot_begin(message.snapshot_begin().stream_position());
+                    }
+                    break;
+                }
+                case v1::ServerMessage::kSnapshotEnd: {
+                    if (handlers.on_snapshot_end) {
+                        handlers.on_snapshot_end(message.snapshot_end().stream_position());
+                    }
+                    break;
+                }
                 case v1::ServerMessage::kEvent: {
                     // Decode even without a handler: bad wire data ends the stream.
                     events::EventPtr event = detail::DecodeEvent(message.event(), models);

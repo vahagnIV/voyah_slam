@@ -19,12 +19,32 @@ message SubscribeRequest {
 }
 
 message ServerMessage {
-  // Field numbers fixed for the messages later plans add: snapshot_begin = 2,
-  // snapshot_end = 4, gap = 5. Never reuse a number.
+  // Field number fixed for the message a later plan adds: gap = 5. Never reuse
+  // a number.
   oneof payload {
     Hello hello = 1;
+    SnapshotBegin snapshot_begin = 2;
     Event event = 3;
+    SnapshotEnd snapshot_end = 4;
   }
+}
+
+// A client that connects mid-run (or falls behind) first gets the whole map as
+// ordinary Event messages (MapTransaction bodies, every one carrying
+// stream_position = k), wrapped in SnapshotBegin and SnapshotEnd. The map it
+// rebuilds from them is the observer's Atlas after exactly the first k events;
+// the live events that follow carry positions k + 1 onward, none missing and
+// none twice. A client resets what it holds of the map at SnapshotBegin.
+message SnapshotBegin {
+  uint64 stream_position = 1;
+  // Live maps in the snapshot.
+  uint32 num_maps = 2;
+}
+
+message SnapshotEnd {
+  uint64 stream_position = 1;
+  // The Event messages between SnapshotBegin and this message.
+  uint32 num_transactions = 2;
 }
 
 message Hello {

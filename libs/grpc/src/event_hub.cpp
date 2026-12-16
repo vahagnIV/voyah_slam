@@ -1,9 +1,13 @@
 #include "event_hub.h"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
+#include <voyahslam/events/map_transaction.h>
+
 #include "event_codec.h"
+#include "snapshot_builder.h"
 
 namespace voyahslam::remote::detail {
 
@@ -32,16 +36,31 @@ std::shared_ptr<EventSession> EventHub::Register() {
 bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
     bool did_work = false;
 
+    // Admission happens here, between two whole events: the replica holds
+    // exactly the first position_ events, and the session's queue starts with
+    // event position_ + 1. One copy of the replica serves every session
+    // admitted in this batch.
+    std::shared_ptr<const SnapshotAtlas> batch_snapshot;
     std::shared_ptr<EventSession> registration;
     while (registrations_.try_dequeue(registration)) {
         did_work = true;
-        EventSession::State expected = EventSession::State::Registering;
-        if (registration->state.compare_exchange_strong(expected, EventSession::State::Live,
-                                                        std::memory_order_acq_rel)) {
-            sessions_.push_back(registration);
+        if (registration->state.load(std::memory_order_acquire) == EventSession::State::Registering) {
+            if (!batch_snapshot) batch_snapshot = std::make_shared<const SnapshotAtlas>(replica_);
+            registration->snapshot.store(batch_snapshot, std::memory_order_relaxed);
+            registration->join_position.store(position_, std::memory_order_relaxed);
+            // The handler is the only other writer of `state` here (it closes the
+            // session when its client leaves); the exchange publishes both fields.
+            EventSession::State expected = EventSession::State::Registering;
+            if (registration->state.compare_exchange_strong(
+                    expected, EventSession::State::Snapshotting, std::memory_order_acq_rel)) {
+                sessions_.push_back(registration);
+            } else {
+                registration->snapshot.store(nullptr, std::memory_order_relaxed);
+            }
         }
         registration->wake.Notify();
     }
+    batch_snapshot.reset();
 
     events::EventPtr event;
     for (uint32_t popped = 0; popped < options_.max_events_per_pass && inbox.TryPop(event);
@@ -49,6 +68,9 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         did_work = true;
         const uint64_t position = ++position_;
         stream_position_.store(position, std::memory_order_release);
+        if (event->type == events::EventType::MapTransaction) {
+            replica_.Apply(static_cast<const SnapshotTransaction&>(*event));
+        }
         if (!CanEncode(event->type)) {
             unencodable_events_.fetch_add(1, std::memory_order_acq_rel);
             event.reset();
@@ -73,7 +95,7 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         event.reset();
         const MessagePtr shared = std::move(message);
         for (const auto& session : sessions_) {
-            if (session->state.load(std::memory_order_acquire) != EventSession::State::Live) {
+            if (session->state.load(std::memory_order_acquire) == EventSession::State::Closed) {
                 continue;
             }
             session->queue.enqueue(shared);
@@ -99,22 +121,93 @@ void EventHub::CloseAll() {
     sessions_.clear();
 }
 
+namespace {
+
+// Writes SnapshotBegin, the snapshot transactions as Events with the join
+// position, and SnapshotEnd. Returns nullopt when everything was written.
+std::optional<SessionEnd> WriteSnapshot(const SnapshotAtlas& atlas, uint64_t position,
+                                        const SnapshotOptions& options,
+                                        const std::atomic<bool>& stopping,
+                                        const std::function<bool(const v1::ServerMessage&)>& write,
+                                        const std::function<bool()>& cancelled) {
+    v1::ServerMessage message;
+    v1::SnapshotBegin* begin = message.mutable_snapshot_begin();
+    begin->set_stream_position(position);
+    begin->set_num_maps(static_cast<uint32_t>(atlas.map_ids().size()));
+    if (!write(message)) return SessionEnd::PeerGone;
+
+    uint32_t count = 0;
+    std::optional<SessionEnd> ended;
+    EmitSnapshot(atlas, options, [&](SnapshotTransactionPtr transaction) {
+        if (stopping.load(std::memory_order_seq_cst)) {
+            ended = SessionEnd::Stopped;
+            return false;
+        }
+        if (cancelled()) {
+            ended = SessionEnd::Cancelled;
+            return false;
+        }
+        message.Clear();
+        try {
+            EncodeEvent(*transaction, position, *message.mutable_event());
+        } catch (const EncodeError&) {
+            ended = SessionEnd::SnapshotFailed;
+            return false;
+        }
+        transaction.reset();
+        if (!write(message)) {
+            ended = SessionEnd::PeerGone;
+            return false;
+        }
+        ++count;
+        return true;
+    });
+    if (ended) return ended;
+
+    message.Clear();
+    v1::SnapshotEnd* end = message.mutable_snapshot_end();
+    end->set_stream_position(position);
+    end->set_num_transactions(count);
+    if (!write(message)) return SessionEnd::PeerGone;
+    return std::nullopt;
+}
+
+}  // namespace
+
 SessionEnd RunEventSession(EventSession& session, const v1::ServerMessage& hello,
                            const std::atomic<bool>& stopping,
                            const std::function<bool(const v1::ServerMessage&)>& write,
-                           const std::function<bool()>& cancelled) {
+                           const std::function<bool()>& cancelled,
+                           const SnapshotOptions& snapshot_options) {
     // Wait for the observer thread to admit the session.
     while (true) {
         const uint32_t seen = session.wake.Snapshot();
         if (stopping.load(std::memory_order_seq_cst)) return SessionEnd::Stopped;
         const EventSession::State state = session.state.load(std::memory_order_acquire);
         if (state == EventSession::State::Closed) return SessionEnd::Stopped;
-        if (state == EventSession::State::Live) break;
+        if (state != EventSession::State::Registering) break;
         if (cancelled()) return SessionEnd::Cancelled;
         session.wake.Wait(seen);
     }
 
     if (!write(hello)) return SessionEnd::PeerGone;
+
+    if (session.state.load(std::memory_order_acquire) == EventSession::State::Snapshotting) {
+        // The session's reference is released at once: the copy lives only as
+        // long as this local, so it is freed when the snapshot is written.
+        std::shared_ptr<const SnapshotAtlas> atlas =
+            session.snapshot.exchange(nullptr, std::memory_order_acq_rel);
+        const uint64_t position = session.join_position.load(std::memory_order_acquire);
+        if (atlas) {
+            const std::optional<SessionEnd> ended =
+                WriteSnapshot(*atlas, position, snapshot_options, stopping, write, cancelled);
+            atlas.reset();
+            if (ended) return *ended;
+        }
+        EventSession::State expected = EventSession::State::Snapshotting;
+        session.state.compare_exchange_strong(expected, EventSession::State::Live,
+                                              std::memory_order_acq_rel);
+    }
 
     while (true) {
         const uint32_t seen = session.wake.Snapshot();

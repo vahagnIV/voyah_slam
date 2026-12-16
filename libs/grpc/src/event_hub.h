@@ -16,7 +16,11 @@
 #include <vector>
 #include <voyahslam/events/async_observer.h>
 #include <voyahslam/events/wake_signal.h>
+#include <voyahslam/features/orb_feature_extractor.h>
 #include <voyahslam/remote/v1/slam_observer.pb.h>
+#include <voyahslam/tracking/atlas_replica.h>
+
+#include "snapshot_builder.h"
 
 namespace voyahslam::remote::detail {
 
@@ -33,9 +37,12 @@ struct EventHubOptions {
 class EventSession {
 public:
     enum class State : uint8_t {
-        Registering,  // queued for the observer thread, not yet admitted
-        Live,         // the observer thread pushes every encoded event into queue
-        Closed,       // finished: nobody pushes any more
+        Registering,   // queued for the observer thread, not yet admitted
+        Snapshotting,  // admitted at stream position join_position: the handler
+                       // writes the snapshot, while the observer already queues
+                       // every event after it
+        Live,          // the snapshot is written: the handler drains the queue
+        Closed,        // finished: nobody pushes any more
     };
 
     moodycamel::ConcurrentQueue<MessagePtr> queue;
@@ -43,6 +50,12 @@ public:
     // server (Stop); the handler thread waits on it.
     events::WakeSignal wake;
     std::atomic<State> state{State::Registering};
+    // Written by the observer thread before it moves `state` from Registering
+    // to Snapshotting (release); read by the handler after it saw that state
+    // (acquire). The copy of the observer's Atlas after join_position events;
+    // the handler takes it (exchange) and drops it when the snapshot is written.
+    std::atomic<std::shared_ptr<const SnapshotAtlas>> snapshot;
+    std::atomic<uint64_t> join_position{0};
 };
 
 // Owned by the observer: ProcessPending runs on the observer's WorkerThread and
@@ -58,11 +71,15 @@ public:
     // admits it; events popped afterwards reach it.
     [[nodiscard]] std::shared_ptr<EventSession> Register();
 
-    // Observer thread. Admits every queued registration (Registering -> Live,
-    // then notifies it), then pops up to max_events_per_pass events from `inbox`,
-    // counts a stream position per event, encodes each encodable event once into
-    // an immutable message and pushes it into every Live session's queue
-    // (notifying it). Prunes Closed sessions. True if it did anything.
+    // Observer thread. Admits every queued registration between two whole
+    // events (Registering -> Snapshotting at the current stream position k, with
+    // one copy of the Atlas replica for the whole batch, then notifies it), then
+    // pops up to max_events_per_pass events from `inbox`, counts a stream
+    // position per event, applies each MapTransaction to the replica, encodes
+    // each encodable event once into an immutable message and pushes it into
+    // every admitted session's queue (notifying it). A session therefore gets
+    // exactly the events after its join position k, and its snapshot holds
+    // exactly those up to k. Prunes Closed sessions. True if it did anything.
     bool ProcessPending(events::AsyncObserver& inbox);
 
     // Observer thread. Notifies every admitted session, so a handler that waits
@@ -87,6 +104,9 @@ public:
 private:
     EventHubOptions options_;
     events::WakeSignal& observer_wake_;
+    // The observer's own Atlas (D-04): every MapTransaction it popped, applied
+    // by the replica rule. Observer thread only.
+    SnapshotAtlas replica_;
     moodycamel::ConcurrentQueue<std::shared_ptr<EventSession>> registrations_;
     std::vector<std::shared_ptr<EventSession>> sessions_;  // observer thread only
     uint64_t position_ = 0;                                // observer thread only
@@ -95,23 +115,28 @@ private:
 };
 
 enum class SessionEnd {
-    PeerGone,   // `write` failed: the client went away or the stream broke
-    Stopped,    // the server is stopping or closed the session
-    Cancelled,  // `cancelled()` became true
+    PeerGone,        // `write` failed: the client went away or the stream broke
+    Stopped,         // the server is stopping or closed the session
+    Cancelled,       // `cancelled()` became true
+    SnapshotFailed,  // the map holds data without a wire form (EncodeError)
 };
 
 // The body of a gRPC handler, transport-agnostic: waits until the observer
-// thread admits `session`, writes `hello`, then writes every queued message in
-// order, sleeping on the session's WakeSignal when the queue is empty. Returns
-// when `write` returns false, `cancelled()` is true, the session is Closed or
-// `stopping` is set; messages already queued are written first. The caller
-// registers the session first; this function checks `stopping` after that
-// registration and before every wait, so a registration made after the hub was
-// closed never blocks.
+// thread admits `session`, writes `hello`, then the snapshot of the session's
+// Atlas copy (SnapshotBegin, the transactions of BuildSnapshot as Events with
+// the join position, SnapshotEnd), built and encoded here on the handler
+// thread, never on the observer's. Then it writes every queued message in
+// order (the events after the join position), sleeping on the session's
+// WakeSignal when the queue is empty. Returns when `write` returns false,
+// `cancelled()` is true, the session is Closed or `stopping` is set; messages
+// already queued are written first. The caller registers the session first;
+// this function checks `stopping` after that registration and before every
+// wait, so a registration made after the hub was closed never blocks.
 SessionEnd RunEventSession(EventSession& session, const v1::ServerMessage& hello,
                            const std::atomic<bool>& stopping,
                            const std::function<bool(const v1::ServerMessage&)>& write,
-                           const std::function<bool()>& cancelled);
+                           const std::function<bool()>& cancelled,
+                           const SnapshotOptions& snapshot_options = {});
 
 }  // namespace voyahslam::remote::detail
 

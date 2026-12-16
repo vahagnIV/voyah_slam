@@ -196,6 +196,9 @@ grpc::Status ObserverServer::Impl::SubscribeService::Subscribe(
     switch (end) {
         case detail::SessionEnd::Stopped:
             return grpc::Status::OK;
+        case detail::SessionEnd::SnapshotFailed:
+            return grpc::Status(grpc::StatusCode::INTERNAL,
+                                "ObserverServer: the map holds data without a wire form");
         case detail::SessionEnd::PeerGone:
         case detail::SessionEnd::Cancelled:
             break;

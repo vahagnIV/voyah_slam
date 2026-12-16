@@ -33,8 +33,17 @@ struct StreamStatus {
 // for this client only. Any of them may be empty.
 struct EventHandlers {
     std::function<void(const ServerHello&)> on_hello;
-    // The library's own event type, rebuilt from the wire message.
+    // The library's own event type, rebuilt from the wire message. This includes
+    // the synthetic MapTransactions of a snapshot (below).
     std::function<void(events::EventPtr)> on_event;
+    // A client that connects mid-run first gets the map: on_snapshot_begin(k),
+    // then on_event with synthetic MapTransactions that rebuild the Atlas as it
+    // was after the server's first k events, then on_snapshot_end(k); the live
+    // events that follow are the server's events k + 1, k + 2, ... (an
+    // AtlasMirror consumes exactly this). A stream may carry another snapshot
+    // later: on_snapshot_begin means "forget what you hold of the map".
+    std::function<void(uint64_t stream_position)> on_snapshot_begin;
+    std::function<void(uint64_t stream_position)> on_snapshot_end;
     // Called once when the stream has ended, for any reason (also after Stop()).
     std::function<void(const StreamStatus&)> on_closed;
 };

@@ -24,14 +24,17 @@
 #include <voyahslam/events/tracking_lost.h>
 #include <voyahslam/features/orb_feature_extractor.h>
 #include <voyahslam/logging/logger.h>
+#include <voyahslam/remote/atlas_mirror.h>
 #include <voyahslam/remote/observer_client.h>
 #include <voyahslam/remote/observer_server.h>
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 #include <voyahslam/slam/slam.h>
 
 #include "event_codec.h"
+#include "support/atlas_equality.h"
 #include "support/event_equality.h"
 #include "support/test_events.h"
+#include "support/transaction_script.h"
 
 using namespace voyahslam;
 namespace v1 = voyahslam::remote::v1;
@@ -56,9 +59,14 @@ bool WaitUntil(Condition condition, milliseconds timeout = milliseconds(5000)) {
 // last member, so its reader thread ends before the collected state is destroyed.
 class CollectingClient {
 public:
-    explicit CollectingClient(remote::ObserverServer& server) : client_(server) { Start(); }
+    // With a mirror, the client feeds it from its reader thread; the mirror must
+    // outlive this object.
+    explicit CollectingClient(remote::ObserverServer& server, remote::AtlasMirror* mirror = nullptr)
+        : client_(server) {
+        Start(mirror);
+    }
     explicit CollectingClient(remote::ObserverClientOptions options) : client_(std::move(options)) {
-        Start();
+        Start(nullptr);
     }
 
     bool WaitForHello() { return WaitUntil([this] { return hello_count_.load() > 0; }); }
@@ -72,6 +80,13 @@ public:
     [[nodiscard]] bool closed() const { return closed_.load(); }
     [[nodiscard]] int hello_count() const { return hello_count_.load(); }
     [[nodiscard]] size_t event_count() const { return event_count_.load(); }
+    // Snapshot markers seen, with the positions they carried.
+    [[nodiscard]] int snapshot_begins() const { return snapshot_begins_.load(); }
+    [[nodiscard]] int snapshot_ends() const { return snapshot_ends_.load(); }
+    [[nodiscard]] uint64_t begin_position() const { return begin_position_.load(); }
+    [[nodiscard]] uint64_t end_position() const { return end_position_.load(); }
+    // Events received when the snapshot ended (the snapshot's transactions).
+    [[nodiscard]] size_t events_at_snapshot_end() const { return events_at_snapshot_end_.load(); }
     // Valid once WaitForHello()/WaitForClosed() returned true.
     [[nodiscard]] const remote::ServerHello& hello() const { return hello_; }
     [[nodiscard]] const remote::StreamStatus& status() const { return status_; }
@@ -86,8 +101,17 @@ public:
     void Stop() { client_.Stop(); }
 
 private:
-    void Start() {
+    void Start(remote::AtlasMirror* mirror) {
         remote::EventHandlers handlers;
+        handlers.on_snapshot_begin = [this](uint64_t position) {
+            begin_position_.store(position);
+            snapshot_begins_.fetch_add(1);
+        };
+        handlers.on_snapshot_end = [this](uint64_t position) {
+            end_position_.store(position);
+            events_at_snapshot_end_.store(event_count_.load());
+            snapshot_ends_.fetch_add(1);
+        };
         handlers.on_hello = [this](const remote::ServerHello& hello) {
             hello_ = hello;
             hello_count_.fetch_add(1);
@@ -100,6 +124,7 @@ private:
             status_ = status;
             closed_.store(true);
         };
+        if (mirror != nullptr) handlers = mirror->MakeHandlers(std::move(handlers));
         client_.Subscribe(std::move(handlers));
     }
 
@@ -109,6 +134,11 @@ private:
     remote::StreamStatus status_;
     std::atomic<int> hello_count_{0};
     std::atomic<size_t> event_count_{0};
+    std::atomic<int> snapshot_begins_{0};
+    std::atomic<int> snapshot_ends_{0};
+    std::atomic<uint64_t> begin_position_{0};
+    std::atomic<uint64_t> end_position_{0};
+    std::atomic<size_t> events_at_snapshot_end_{0};
     std::atomic<bool> closed_{false};
     remote::ObserverClient client_;
 };
@@ -134,6 +164,10 @@ public:
                     events_.enqueue(message.event());
                     event_count_.fetch_add(1);
                 }
+                // Every message, in order, for the tests that look at the
+                // snapshot markers.
+                messages_.enqueue(message);
+                message_count_.fetch_add(1);
             }
             status_ = stream->Finish();
             closed_.store(true);
@@ -151,6 +185,16 @@ public:
         return WaitUntil([this, count] { return event_count_.load() >= count; });
     }
     bool WaitForClosed() { return WaitUntil([this] { return closed_.load(); }); }
+    bool WaitForMessages(size_t count) {
+        return WaitUntil([this, count] { return message_count_.load() >= count; });
+    }
+
+    // Every message received so far (Hello, snapshot markers, events), in order.
+    std::vector<v1::ServerMessage> Messages() {
+        v1::ServerMessage message;
+        while (messages_.try_dequeue(message)) collected_messages_.push_back(message);
+        return collected_messages_;
+    }
 
     std::vector<v1::Event> Events() {
         v1::Event event;
@@ -165,6 +209,9 @@ private:
     grpc::ClientContext context_;
     moodycamel::ConcurrentQueue<v1::Event> events_;
     std::vector<v1::Event> collected_;
+    moodycamel::ConcurrentQueue<v1::ServerMessage> messages_;
+    std::vector<v1::ServerMessage> collected_messages_;
+    std::atomic<size_t> message_count_{0};
     v1::Hello hello_;
     grpc::Status status_;
     std::atomic<bool> hello_seen_{false};
@@ -588,4 +635,91 @@ TEST(ObserverServerTest, LifecycleMisuseThrows) {
         no_size.max_receive_message_bytes = 0;
         EXPECT_THROW(remote::ObserverClient client(no_size), std::invalid_argument);
     }
+}
+
+// A client that connects after the observer processed three transactions gets
+// the map as a snapshot (SnapshotBegin(3), synthetic MapTransactions,
+// SnapshotEnd(3)) and then exactly the events 4 and 5; the Atlas it rebuilds is
+// equal to the source's, reference distances included (D-03, D-04, D-06, D-18).
+TEST(ObserverServerTest, LateClientRebuildsEqualAtlas) {
+    remote::ObserverServer server;
+    server.Start();
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    remote_test::TransactionScript script;
+    const auto publish = [&](remote_test::TransactionScript::TxPtr transaction) {
+        source.Notify(std::move(transaction));
+    };
+
+    // An early client tells when the observer has processed the first events:
+    // it gets them only after the observer applied them to its own Atlas.
+    remote::AtlasMirror early_mirror;
+    CollectingClient early(server, &early_mirror);
+    ASSERT_TRUE(early.WaitForHello());
+
+    publish(script.NewMap(1, /*num_keyframes=*/2, /*num_points=*/20));
+    publish(script.UpdatePoints(1, {2, 5, 11}));
+    // Point 3's reference observation goes: its reference moves to Frame 1 and
+    // the transaction carries the distance to it.
+    publish(script.RemoveObservation(1, map::FrameId{0}, 3));
+    ASSERT_TRUE(early.WaitForEvents(3));
+
+    remote::AtlasMirror late_mirror;
+    CollectingClient late(server, &late_mirror);
+    RawStream raw(server.port());
+    ASSERT_TRUE(late.WaitForHello());
+    ASSERT_TRUE(raw.WaitForHello());
+    ASSERT_TRUE(WaitUntil([&] { return late.snapshot_ends() == 1; }));
+    const size_t snapshot_transactions = late.events_at_snapshot_end();
+    EXPECT_GT(snapshot_transactions, 0u);
+
+    publish(script.AddKeyframe(1));
+    publish(script.RemovePoints(1, {4, 7}));
+    ASSERT_TRUE(late.WaitForEvents(snapshot_transactions + 2));
+    ASSERT_TRUE(early.WaitForEvents(5));
+    ASSERT_TRUE(raw.WaitForMessages(snapshot_transactions + 5));
+    late.Stop();
+    early.Stop();
+
+    // The client's view: one snapshot at position 3, then the two live events.
+    EXPECT_EQ(late.snapshot_begins(), 1);
+    EXPECT_EQ(late.snapshot_ends(), 1);
+    EXPECT_EQ(late.begin_position(), 3u);
+    EXPECT_EQ(late.end_position(), 3u);
+    const std::vector<events::EventPtr> received = late.Events();
+    ASSERT_EQ(received.size(), snapshot_transactions + 2);
+    for (size_t i = 0; i < snapshot_transactions; ++i) {
+        EXPECT_EQ(received[i]->type, events::EventType::MapTransaction);
+    }
+    remote_test::ExpectEventEqual(*received[snapshot_transactions], *script.history()[3]);
+    remote_test::ExpectEventEqual(*received[snapshot_transactions + 1], *script.history()[4]);
+    EXPECT_TRUE(late_mirror.in_sync());
+    EXPECT_EQ(late_mirror.stream_position(), 5u);
+    remote_test::ExpectAtlasEqual(late_mirror.atlas(), script.reference());
+
+    // The client that was there from the start holds the same Atlas.
+    EXPECT_TRUE(early_mirror.in_sync());
+    EXPECT_EQ(early_mirror.stream_position(), 5u);
+    remote_test::ExpectAtlasEqual(early_mirror.atlas(), script.reference());
+
+    // The wire: Hello, SnapshotBegin(3), the transactions at position 3,
+    // SnapshotEnd(3), then the events at positions 4 and 5.
+    const std::vector<v1::ServerMessage> messages = raw.Messages();
+    ASSERT_EQ(messages.size(), snapshot_transactions + 5);
+    EXPECT_TRUE(messages[0].has_hello());
+    ASSERT_TRUE(messages[1].has_snapshot_begin());
+    EXPECT_EQ(messages[1].snapshot_begin().stream_position(), 3u);
+    EXPECT_EQ(messages[1].snapshot_begin().num_maps(), 1u);
+    for (size_t i = 0; i < snapshot_transactions; ++i) {
+        ASSERT_TRUE(messages[2 + i].has_event()) << i;
+        EXPECT_EQ(messages[2 + i].event().stream_position(), 3u) << i;
+    }
+    const v1::ServerMessage& end = messages[2 + snapshot_transactions];
+    ASSERT_TRUE(end.has_snapshot_end());
+    EXPECT_EQ(end.snapshot_end().stream_position(), 3u);
+    EXPECT_EQ(end.snapshot_end().num_transactions(), snapshot_transactions);
+    ASSERT_TRUE(messages[3 + snapshot_transactions].has_event());
+    EXPECT_EQ(messages[3 + snapshot_transactions].event().stream_position(), 4u);
+    ASSERT_TRUE(messages[4 + snapshot_transactions].has_event());
+    EXPECT_EQ(messages[4 + snapshot_transactions].event().stream_position(), 5u);
 }
