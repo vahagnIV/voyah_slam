@@ -2,11 +2,15 @@
 
 #include <grpc/impl/channel_arg_names.h>
 
+#include <cctype>
 #include <chrono>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <voyahslam/errors.h>
 #include <voyahslam/features/orb_feature_extractor.h>
+#include <voyahslam/slam/slam.h>
 
 #include "event_codec.h"
 #include "observer_server_impl.h"
@@ -30,6 +34,20 @@ void ValidateOptions(const ObserverServerOptions& options) {
         throw std::invalid_argument(
             "voyahslam::remote::ObserverServer: keepalive times must be positive");
     }
+}
+
+// True for an address that only this machine can reach: IPv4 loopback
+// (127.x.y.z), "localhost", the IPv6 loopback and a unix socket.
+bool IsLoopbackAddress(std::string_view address) {
+    if (address.starts_with("unix:")) return true;
+    const size_t colon = address.rfind(':');
+    const std::string_view host = address.substr(0, colon);
+    if (host == "localhost" || host == "[::1]") return true;
+    if (!host.starts_with("127.")) return false;
+    for (const char c : host) {
+        if (!std::isdigit(static_cast<unsigned char>(c)) && c != '.') return false;
+    }
+    return true;
 }
 
 // Counts one active stream and releases it on every exit path of the handler.
@@ -100,6 +118,12 @@ void ObserverServer::Impl::Start() {
     }
     server = std::move(built);
     port = chosen_port;
+    if (!IsLoopbackAddress(options.address)) {
+        log->warn(
+            "ObserverServer listens on {}: the stream has no TLS or authentication; anyone who "
+            "can reach this address can read the map and camera images (D-12)",
+            options.address);
+    }
 
     ticker_stop.store(false, std::memory_order_release);
     ticker = std::thread([this] {
@@ -187,6 +211,18 @@ ObserverServer::ObserverServer(ObserverServerOptions options) {
 ObserverServer::~ObserverServer() = default;
 
 events::AsyncObserver& ObserverServer::inbox() { return impl_->inbox; }
+
+std::vector<events::Subscription> ObserverServer::Attach(
+    slam::Slam<features::OrbFeatureExtractor>& slam) {
+    std::vector<events::Subscription> subscriptions;
+    subscriptions.push_back(slam.tracker().AddObserver(inbox()));
+    subscriptions.push_back(slam.mapper().AddObserver(inbox()));
+    subscriptions.push_back(slam.loop_closer().AddObserver(inbox()));
+    if (auto* global_ba = slam.global_ba()) {
+        subscriptions.push_back(global_ba->AddObserver(inbox()));
+    }
+    return subscriptions;
+}
 
 void ObserverServer::Start() { impl_->Start(); }
 

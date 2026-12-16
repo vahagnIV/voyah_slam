@@ -4,7 +4,17 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 #include <voyahslam/events/async_observer.h>
+#include <voyahslam/events/subscription.h>
+
+namespace voyahslam::features {
+class OrbFeatureExtractor;
+}
+namespace voyahslam::slam {
+template <typename TFeatureExtractor>
+class Slam;
+}
 
 namespace voyahslam::remote {
 
@@ -58,6 +68,16 @@ public:
     // log); connect producers with AddObserver(server.inbox()) or
     // Observable::ConnectAsync. Events queue here until Start().
     [[nodiscard]] events::AsyncObserver& inbox();
+
+    // Connects the inbox to the Tracker, the Mapper, the LoopCloser and, when
+    // there is one, GlobalBA of `slam`, and returns the Subscriptions (3 or 4).
+    // Call it before slam.Start() (AddObserver throws UsageError while a
+    // producer runs) and keep the result in a vector declared before the Slam,
+    // as the apps do. The server may Start() before or after the Slam. It sees
+    // every MapTransaction from the first, so a client that connects later gets
+    // a complete snapshot. The server keeps no pointer or reference to the Slam:
+    // nothing the observer does can reach a SLAM call (D-01).
+    [[nodiscard]] std::vector<events::Subscription> Attach(slam::Slam<features::OrbFeatureExtractor>& slam);
 
     // Starts listening and the worker thread. Throws std::runtime_error if the
     // address cannot be bound (GRPC_ARG_ALLOW_REUSEPORT is 0, so a taken port is

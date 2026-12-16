@@ -507,10 +507,11 @@ The example apps print the Atlas from a snapshot taken after `Stop()`.
   from them. It is not part of `Slam`; the apps attach it.
 - **Remote visualization (target):** SLAM and viewer run on different
   machines. On the SLAM machine an async observer serializes events and sends
-  them over HTTP or ROS; on the viewer machine a receiver rebuilds the events
-  and feeds the same `SceneState`/renderer code. Hence the viewer may use
-  nothing but event contents. Camera images are a separate flow (acquisition
-  and feature extraction are outside the SLAM logic).
+  them over gRPC (`voyah_grpc`, Phase 3.2: see "gRPC Event Observer"); on the
+  viewer machine a receiver rebuilds the events and feeds the same
+  `SceneState`/renderer code. Hence the viewer may use nothing but event
+  contents. Camera images are a separate flow (acquisition and feature
+  extraction are outside the SLAM logic).
 
 ## 5. Data Layer (implemented)
 
@@ -972,6 +973,107 @@ Specs: `docs/superpowers/specs/2026-10-04-pangolin-viewer-design.md`
   playback when the window is closed and, at the end of playback, waits for it
   to be closed).
 - Verified with ThreadSanitizer (`MapViewer*:SceneState*`, 2026-10-04: clean).
+
+## gRPC Event Observer (voyah_grpc, Phase 3.2)
+
+*Status (plan 03.2-01): the skeleton and one event type (`TrackingLost`) cross
+the wire. The later plans of Phase 3.2 extend this section: the codec for every
+event type, snapshots, per-client options, slow clients, camera images.*
+
+**Purpose.** REMOTE-01's first step: a remote process watches a running SLAM
+(a viewer, a recorder, app monitoring). **One-way (D-01):** SLAM to listeners.
+Nothing a client sends changes SLAM state: the service has server-streaming
+RPCs only, its request carries a schema version (later: stream options), and
+the server keeps no reference to the `Slam`. Remote components that publish
+back into SLAM, a remote viewer app, other languages' clients and TLS or
+authentication are later work.
+
+**Topology (D-02).** SLAM is the gRPC server; clients call the server-streaming
+`SlamObserver.Subscribe` and each gets its own stream, several at once. The
+first message of every stream is `Hello` (schema version, library version,
+descriptor size), then the events.
+
+**The server is app-owned, not a SLAM component.** `remote::ObserverServer` is
+attached like `voyahviz::MapViewer`: it has a named inbox ("SlamObserver"), the
+app connects the producers with `Attach(slam)` (Tracker, Mapper, LoopCloser and
+GlobalBA when there is one) before `Slam::Start()` and keeps the returned
+`Subscription`s in a vector declared before the `Slam`. It may `Start()` before
+or after the `Slam`. It is not a component of `Slam`, so DEC-2026-10-10-8
+(components exist from the start or not at all) is untouched. Because the
+observer sees every `MapTransaction` from the first, a client that connects
+later can get a complete snapshot (plan 03.2-03).
+
+**Threads (no locks).** The observer `WorkerThread` drains the inbox and owns
+the `EventHub`: it pops events, counts a stream position per popped event,
+encodes each encodable event once into an immutable message and pushes the same
+`shared_ptr<const ServerMessage>` into every live client's queue. gRPC runs one
+synchronous handler thread per stream (`Subscribe`), which waits on its
+session's `WakeSignal` and writes what is queued. The threads exchange sessions
+and messages only through `moodycamel::ConcurrentQueue`, `events::WakeSignal`
+and atomics; the hub knows nothing of gRPC, so the fan-out is testable without
+sockets. The sync API was chosen, not the callback API, because the load is a
+handful of long-lived streams and a blocking `Write` gives flow control per
+client for free; the callback API is a TODO item if clients number in the
+hundreds. The sync API has no callback for a client that went away while its
+stream is idle, so a small ticker thread wakes the observer thread every 100 ms
+and the observer thread wakes the sessions, which makes a handler look at
+`IsCancelled()`: a finished stream frees its `max_clients` place within about
+that period.
+
+**Wire.** Package `voyahslam.remote.v1` (`libs/grpc/proto`). `kSchemaVersion` 1
+is in `Hello` and in every request; a different request version ends with
+`INVALID_ARGUMENT`. The proto3 field numbers of the event bodies never mirror
+`events::EventType` (those moved twice); the numbers of the types not yet
+carried are fixed in the proto comments. Every `Event` carries the observer's
+`stream_position`, which counts the events the observer popped from its inbox
+(1, 2, ...). The codec (`event_codec`) is private; it never asserts on wire
+data: `DecodeEvent` throws `DecodeError` and the client ends the stream.
+
+**Client.** `remote::ObserverClient` connects (TCP "host:port", or in process
+to a started server for tests), subscribes and calls `EventHandlers`
+(`on_hello`, `on_event` with the library's own event type rebuilt from the
+message, `on_closed` with the gRPC status) on its reader thread, one at a time,
+in stream order. A handler that blocks stops the reading, which is how flow
+control slows the server's writer for this client only. The client raises
+gRPC's 4 MB receive limit to 1 GiB: live events are atomic units and can exceed
+it.
+
+**Security (D-12).** The default address is `127.0.0.1:0` (loopback, the port
+chosen by the operating system, read back with `port()`). The stream has no TLS
+and no authentication; the app decides exposure. An address that is not
+loopback logs one warning on the "ObserverServer" logger naming the missing TLS
+and authentication. `GRPC_ARG_ALLOW_REUSEPORT` is 0, so a second server on a
+taken port fails in `Start()` (`std::runtime_error`) instead of sharing it.
+`max_clients` (default 8) caps the active streams (`RESOURCE_EXHAUSTED`
+beyond it, released on every exit path); keepalive 30 s / 10 s drops a dead
+peer. `Stop()` closes every session, wakes the handlers and shuts the server
+down with a one second deadline; `Start()` twice or after `Stop()` throws
+`UsageError` (Stopped is terminal), `Stop()` is idempotent.
+
+**Packaging (D-11).** A separate optional library `voyah_grpc` (`libs/grpc`),
+built only with the Conan option `with_grpc` (CMake `VOYAHSLAM_WITH_GRPC`), off
+by default. The four core libraries and the umbrella target are unchanged, and
+nothing under `libs/common`, `libs/events`, `libs/algs` or `libs/slam` includes
+a `voyahslam/remote` header; the core package and the android-arm64 build never
+depend on gRPC, protobuf, libpng or libjpeg-turbo (checked with `conan graph
+info`). gRPC 1.84.0, libpng 1.6.59 and libjpeg-turbo 3.1.4.1 are `PRIVATE`
+(`transitive_headers=False`); `protoc` and `grpc_cpp_plugin` are `tool_requires`.
+Prebuilt gRPC binaries exist only for gnu17, so the first install builds it from
+source for the project's gnu20 profile (about 9 minutes). A Debug dev tree takes
+the nine gRPC-stack packages as Release through `profiles/linux-gcc13-grpc`
+(install with `-pr:h profiles/linux-gcc13-grpc -pr:b profiles/linux-gcc13`: the
+tools of the build context must be Release gnu20 too, or Conan rebuilds the
+stack without a build type and fails). Never enable `with_grpc` in the TSan or
+ASan trees: the Conan gRPC stack is not instrumented.
+
+**Namespace and headers.** `voyahslam::remote`, include root
+`voyahslam/remote/`, proto package `voyahslam.remote.v1`: not `voyahslam::grpc`,
+because inside `namespace voyahslam` the name `grpc::Server` would resolve to
+it. The public headers (`observer_server.h`, `observer_client.h`) include no
+gRPC, protobuf, libpng or turbojpeg header (pimpl). `ObserverServer` is a
+concrete class for `OrbFeatureExtractor`, not a template: gRPC stays behind the
+pimpl and the codecs are `.cpp` code; `Hello` carries the descriptor size for a
+later extractor.
 
 ## ORB Extractor Workspace (ownership audit #7, 0.7.0)
 
@@ -4727,13 +4829,14 @@ regression guard of the cap, the scale gate and the solver decision):
 | `voyah_events` | `events/*`: event types, `Observable` / `AsyncObserver` / `Listener` / `InboxCore` / `Subscription` / `EventNode`, `WakeSignal`, `WorkerThread` | common; concurrentqueue (PUBLIC) |
 | `voyah_algs` | estimators, two-view geometry, image filters, `io/read_image`, FAST (`features/fast.h`), the extractor *definitions*, feature grid and matchers, point statistics, keyframe decision, triangulation, `optimization/*`, bag of words (`bow/*`) | common; stb, g2o (PRIVATE); no OpenCV since 2026-10-11 |
 | `voyah_slam` | `tracking/*`, `mapping/{mapper, map_initializer}`, `loop_closing/*`, `slam/*`, `voyahslam.h` | common, events, algs |
+| `voyah_grpc` (optional) | the gRPC event observer: `remote::ObserverServer`, `remote::ObserverClient`, the event codec and fan-out (private), the proto; only with `with_grpc` (not in the umbrella or the install list) | common, events, slam (PUBLIC); gRPC, protobuf, libpng, libjpeg-turbo (PRIVATE) |
 | `voyahslam` (INTERFACE) | umbrella: links all four; the apps link it | all |
 | `voyahviz` | viewer, image windows (dev tool) | common, events; OpenCV, Pangolin (PRIVATE) |
 
 ```
 libs/
   CMakeLists.txt            the four libraries + the voyahslam umbrella
-  common/  events/  algs/  slam/
+  common/  events/  algs/  slam/  (grpc/: optional, with_grpc; proto/ too)
     include/voyahslam/...   public headers (same relative paths as before)
     src/...                 sources and private headers
     tests/...               the library's unit tests (voyah_<lib>_tests)
@@ -4745,8 +4848,9 @@ cmake/voyahslamConfig.cmake.in  installed CMake package config (find_dependency)
 vizualization/              voyahviz (+ voyahviz_tests)
 conanfile.py                package recipe voyahslam/0.9.2 (also the dev installs)
 test_package/               conan create's consumer test (links voyahslam::voyahslam)
-profiles/                   linux-gcc13 (default + gnu20), android-arm64,
-                            settings_user.yml (clang 21)
+profiles/                   linux-gcc13 (default + gnu20), linux-gcc13-grpc
+                            (+ Release gRPC stack for Debug dev trees),
+                            android-arm64, settings_user.yml (clang 21)
 ```
 
 **Build options and packaging (2026-10-11):**
@@ -4757,6 +4861,13 @@ profiles/                   linux-gcc13 (default + gnu20), android-arm64,
   spdlog/fmt, concurrentqueue, g2o and stb. The dev trees turn both ON through
   the recipe's `with_tests` / `with_examples` options (cache variables in the
   Conan preset; README "Build and test").
+- CMake option `VOYAHSLAM_WITH_GRPC` (Conan option `with_grpc`, OFF by
+  default; a cache variable in the Conan preset like the other two) adds
+  `libs/grpc` (`voyah_grpc`) and needs gRPC, protobuf, libpng and
+  libjpeg-turbo plus `grpc_cpp_plugin` on the `PATH` (the Conan preset injects
+  it). It stays in the package id (a gRPC build is a different package),
+  is never on by default, and is never used for the Android package (its graph
+  holds none of these packages).
 - The four libraries follow `BUILD_SHARED_LIBS` (Conan `shared`, default
   static). `install()` puts them, the umbrella and the merged
   `include/voyahslam/` tree in the prefix, exported as `voyahslam::<target>`
@@ -5240,6 +5351,11 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-14 | **The Mapper refreshes `PointReference::distance` with the normal and sends it; replicas take the sent value (D-18).** One private helper, `Mapper::UpdateNormalAndDistance(point)` (ORB-SLAM3 `UpdateNormalAndDepth`), is the only place a normal is assigned; it also sets the reference distance to ||X - C_ref|| at the point's current position and the reference keyframe's current pose (the expression `SetReference` uses). It runs at every normal recompute site: local BA and fusion through `UpdatePointStatistics` (`FinishTransaction`, `FinishRefinement`), loop correction and map merge through `FinishCorrection`, and the global-BA merge; a reference that moves (its observation removed) gets the distance to the new reference, written in the same transaction because the point is in the updated set. `MapTransaction` has two new columns next to the normals, `new_distances` and `updated_distances` (`ColumnBuffer<precision_t, 1>`, resized with the normals; a new id already dead carries 0). `MapReplica` keeps the last sent distance per point (`distances_`), sets `PointReference::distance` from `updated_distances`, and when it moves a reference (updated points apply before removals) copies it instead of computing a norm; applied distances are asserted finite and non-negative. Cost: one 3D norm per moved point. Supersedes the 2026-10-09 row "point reference distances are not rescaled". Tests: `MapReplicaTest.TakesSentReferenceDistance` and the reworked `ReferenceReassignedOnFrameRemoval`, `MapperQualityTest.RefinementRefreshesReferenceDistances`, `MapperLoopTest.CorrectionRefreshesReferenceDistances` (mono scale fold) and `StereoCorrectionSendsFreshReferenceDistances`, and `ExpectReplicaConsistent` (43 call sites) now checks exact equality with the Mapper's distance and its freshness against the replica's geometry; no missed refresh site was found. | ORB-SLAM3 parity in level prediction (Tracker, fuse matcher, LoopCloser) and in the scale gates: the stale distance after BA, loop correction, merge and global BA gave wrong predicted levels. Phase 3.2 (gRPC observer) needs the distance as transmitted data, so that a remote Atlas equals the Tracker's exactly, distance included (D-18). Alternative rejected: replicas recompute it from poses; the result then depends on the history and order of transactions, which a snapshot cannot reproduce. |
 | 2026-12-16 | **`SlamTest.MonoGlobalBaRefinesLoop` bar: trimmed RMS (the lowest 99% of the points by aligned error), per seed <= 1.2x and mean over seeds 1-3 <= 0.95x; end error bars unchanged. A test change, not a library change.** The refreshed distances change the Tracker's level prediction, hence the run, and seed 2's plain points RMS ratio (global BA over essential graph) went from 0.875 to 2.284. The distances are correct (the exact tests above); two gross outliers decide that seed: points that Frame culling left with 2 observations at under 1 degree of parallax, which global BA slides along their ray. This is a pre-existing gap: the Mapper drops a point only when fewer than 2 observations are left, ORB-SLAM3 at 2 or fewer (TODO "Drop points left with <= 2 observations (ORB-SLAM3 rule)"). The old per-seed 0.95 bar was set from three favourable seeds; without the refresh seeds 4, 6, 8 and 10 already fail it. Plain ratio over seeds 1-10, without / with the refresh: 1 0.888/0.888, 2 0.875/2.284, 3 0.922/0.922, 4 0.999/1.000, 5 0.751/0.765, 6 0.987/1.000, 7 0.750/0.750, 8 1.178/1.178, 9 0.734/0.734, 10 1.006/1.006 (mean 0.909/1.053). Trimmed 99%, 10 seeds: mean 0.855 without, 0.880 with the refresh, worst 1.105. Seeds 1-3 with the refresh (trimmed RMS m, essential graph / global BA): 0.0610 / 0.0547 (0.897x), 0.0629 / 0.0649 (1.031x), 0.0685 / 0.0596 (0.870x), mean 0.933. | A bar that a couple of outliers of a pre-existing culling gap decide says nothing about the refresh; the trimmed RMS measures the bulk of the map. No seed was added (run time unchanged). The ORB-SLAM3 culling rule was tried temporarily: it cut the low-parallax gross outliers from 63 to 4 but removed 15-20% of the points and left too few end frames on seeds 3 and 6, so it needs its own corridor1 evaluation (parked in TODO until real use shows a problem). |
 | 2026-12-14 | **Package version 0.12.0** (`conanfile.py`, `project()`; SOVERSION 0.12 follows from `project()`). Minor version by the user's decision of 2026-12-14: `MapTransaction`'s layout changes, which breaks the binary interface (the orchestrator had planned 0.11.2). Behaviour change for consumers: the reference distances are now refreshed, so the predicted pyramid level in the Tracker, the fuse matcher and the LoopCloser changes; no option, default or event type changed. ABI, stated plainly: `MapTransaction` gains two members (`new_distances`, `updated_distances`), so a binding compiled against 0.11.1 headers (voyah_jni) must be rebuilt against 0.12.0; the soname moves to `libvoyah_slam.so.0.12`, so an old build cannot load the new library by mistake; any code that fills a `MapTransaction` (a test, a replay or a codec) must fill both columns, because the storage is not zeroed (the replica asserts them finite and non-negative). corridor1, `--loop_closing`, three runs per side, revision e64c0a4 (0.11.1 code) against 1490f69 (the refresh), runs in `$HOME/data/voyahslam-runs/0.11.2`, ATE m / matched poses / maps / loops / global-BA runs / tracking losses (final losses 0 in every run, every run exit 0): mono before 0.1014, 0.0901, 0.1060 (918, 917, 918 poses; 1 map; 3, 3, 4 loops; 2, 2, 3 global BA; 2, 2, 2 losses), mono after 0.0923, 0.1013, 0.1172 (917, 917, 917; 1 map; 2, 3, 4 loops; 1, 2, 3 global BA; 2, 2, 2 losses); stereo before 0.1289, 0.1001, 0.1003 (1038 poses; 1 map; 3, 4, 4 loops; 3, 4, 4 global BA; 1, 2, 2 losses), stereo after 0.1075, 0.1001, 0.1103 (1038; 1 map; 3, 3, 5 loops; 3, 3, 5 global BA; 2, 2, 2 losses). Verdict by the stated rule (median after at most the worst before, every after at most the worst before plus the before spread, losses, final losses and maps not above the before values): no regression in mono (median 0.1013 against 0.1060; worst 0.1172 against 0.1219) or stereo (median 0.1075 against 0.1289; worst 0.1103 against 0.1577); the runs only show that tracking did not get worse, the refresh itself is proven by the exact tests. Stereo after run 3 made 5 loops and 5 global BAs against at most 4 before (not part of the rule). `SlamTest.MonoGlobalBaRefinesLoop` bar changed (row above). Built on branch `fix/reference-distance`; the merge waits for the user's "merge and push". | The reference distance has to be data the Mapper sends before Phase 3.2 (D-18); the changed layout is a breaking binary change, so the version and the soname say so. |
+| 2026-12-13 | **gRPC observer: one-way, SLAM is the server (D-01, D-02, D-10).** [USER DECISION 2026-12-13] The observer streams SLAM's events to listeners (viewer, recorder, app monitoring) and nothing a client sends changes SLAM state: the service has server-streaming RPCs only, the request carries a schema version only, and the server keeps no reference to the `Slam`. SLAM is the gRPC server; clients call the server-streaming `Subscribe`, several at once, each with its own stream. A C++ client library rebuilds the library's own event types from the messages (no viewer app in Phase 3.2). Rejected: two-way gRPC with remote components publishing back (deferred), SLAM as the client. See "gRPC Event Observer (voyah_grpc, Phase 3.2)". |
+| 2026-12-13 | **`voyah_grpc` is an optional library behind `with_grpc`; one library now (D-11, D-20).** [USER DECISION 2026-12-13] A separate library `libs/grpc` (`voyah_grpc`, namespace `voyahslam::remote`) built only with the Conan option `with_grpc` / CMake `VOYAHSLAM_WITH_GRPC`, off by default; the four core libraries, the umbrella target and the android-arm64 build never depend on gRPC, protobuf, libpng or libjpeg-turbo (graph-checked). Server and client are one library; a lighter client-only library without `voyah_slam` / g2o for viewer-only machines goes to `docs/TODO.md` (D-20), not built now. |
+| 2026-12-13 | **Loopback by default, no TLS or authentication in this phase (D-12).** (Default proposed in CONTEXT, confirmed by the research of 2026-12-13.) `ObserverServerOptions::address` defaults to `127.0.0.1:0` (the port chosen by the OS); an address that is not loopback logs one warning that the stream has no TLS or authentication and can be read by anyone who reaches it; `GRPC_ARG_ALLOW_REUSEPORT` is 0 so a second server on a taken port fails; `max_clients` 8 (`RESOURCE_EXHAUSTED`), keepalive 30 s / 10 s. TLS and authentication are deferred by the user. |
+| 2026-12-13 | **The observer is concrete for `OrbFeatureExtractor`, gRPC and protobuf stay behind a pimpl, the namespace is `voyahslam::remote` (D-10, D-11).** (Planning decision under Claude's discretion; the user may override.) No gRPC, protobuf, libpng or turbojpeg header in a public header of `voyah_grpc`; `ObserverServer` is not a template (every codec is `.cpp` code; `Hello` carries the descriptor size for a later extractor). The namespace is not `voyahslam::grpc`: inside `namespace voyahslam` the name `grpc::Server` would resolve to it. The proto package is `voyahslam.remote.v1`, and its field numbers never mirror `events::EventType`. |
+| 2026-12-13 | **Synchronous gRPC server, one handler thread per stream; the observer thread owns the hub.** (Claude's discretion under D-02; revisit with the callback API only if clients number in the hundreds.) The observer `WorkerThread` pops the inbox, encodes each event once and pushes the same immutable message into every live session's `ConcurrentQueue`; a handler thread waits on its session's `WakeSignal` and writes. Only `ConcurrentQueue`, `WakeSignal` and atomics cross the threads (no lock). The sync API has no cancel callback, so a 100 ms ticker wakes idle sessions to notice a client that left. |
 
 ## 9. Open Questions
 

@@ -12,14 +12,22 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <voyahslam/errors.h>
 #include <voyahslam/events/observable.h>
+#include <voyahslam/events/subscription.h>
 #include <voyahslam/events/tracking_lost.h>
+#include <voyahslam/features/orb_feature_extractor.h>
+#include <voyahslam/logging/logger.h>
 #include <voyahslam/remote/observer_client.h>
 #include <voyahslam/remote/observer_server.h>
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
+#include <voyahslam/slam/slam.h>
 
 using namespace voyahslam;
 namespace v1 = voyahslam::remote::v1;
@@ -57,6 +65,7 @@ public:
         return WaitUntil([this] { return closed_.load(); }, timeout);
     }
 
+    [[nodiscard]] bool closed() const { return closed_.load(); }
     [[nodiscard]] int hello_count() const { return hello_count_.load(); }
     [[nodiscard]] size_t event_count() const { return event_count_.load(); }
     // Valid once WaitForHello()/WaitForClosed() returned true.
@@ -269,5 +278,197 @@ TEST(ObserverServerTest, TwoClientsEachGetEveryEvent) {
     for (size_t i = 0; i < 3; ++i) {
         ExpectEquals(from_first[i], kSpecs[i]);
         ExpectEquals(from_second[i], kSpecs[i]);
+    }
+}
+
+// The server reads the Slam only to connect its inbox to the producers.
+TEST(ObserverServerTest, AttachConnectsEveryProducer) {
+    // Declared before the Slam: the Subscriptions are destroyed after it stopped.
+    std::vector<events::Subscription> subscriptions;
+    remote::ObserverServer server;
+    slam::Slam<features::OrbFeatureExtractor> slam;
+
+    subscriptions = server.Attach(slam);
+    EXPECT_EQ(subscriptions.size(), 3u);  // tracker, mapper, loop closer; no global BA
+
+    EXPECT_NO_THROW(slam.Start());
+    EXPECT_NO_THROW(slam.Stop());
+    server.Start();
+    server.Stop();
+}
+
+TEST(ObserverServerTest, LoopbackClientReceivesEvents) {
+    remote::ObserverServer server;  // default options: 127.0.0.1, port chosen by the OS
+    server.Start();
+    ASSERT_GE(server.port(), 1);
+    ASSERT_LE(server.port(), 65535);
+
+    remote::ObserverClientOptions options;
+    options.target = "127.0.0.1:" + std::to_string(server.port());
+    CollectingClient client(options);
+    ASSERT_TRUE(client.WaitForHello());
+
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(server.inbox());
+    PublishSpecs(source, 1);
+    ASSERT_TRUE(client.WaitForEvents(1));
+    ExpectEquals(client.Events().at(0), kSpecs[0]);
+}
+
+// Captures the warnings of the "ObserverServer" logger while it lives.
+class LogCapture {
+public:
+    LogCapture()
+        : sink_(std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(64)),
+          logger_(Logger::CreateLogger("ObserverServer")) {
+        logger_->sinks().push_back(sink_);
+    }
+    ~LogCapture() { logger_->sinks().pop_back(); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+
+    [[nodiscard]] std::vector<std::string> Warnings() const {
+        std::vector<std::string> lines;
+        for (const auto& message : sink_->last_raw(64)) {
+            if (message.level == spdlog::level::warn) {
+                lines.emplace_back(message.payload.begin(), message.payload.end());
+            }
+        }
+        return lines;
+    }
+
+private:
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink_;
+    std::shared_ptr<spdlog::logger> logger_;
+};
+
+TEST(ObserverServerTest, NonLoopbackAddressWarns) {
+    {
+        LogCapture capture;
+        remote::ObserverServerOptions options;
+        options.address = "0.0.0.0:0";
+        remote::ObserverServer server(options);
+        server.Start();
+        const std::vector<std::string> warnings = capture.Warnings();
+        ASSERT_EQ(warnings.size(), 1u);
+        EXPECT_NE(warnings[0].find("no TLS"), std::string::npos);
+        EXPECT_NE(warnings[0].find("0.0.0.0:0"), std::string::npos);
+    }
+    for (const char* address : {"127.0.0.1:0", "localhost:0"}) {
+        LogCapture capture;
+        remote::ObserverServerOptions options;
+        options.address = address;
+        remote::ObserverServer server(options);
+        server.Start();
+        EXPECT_TRUE(capture.Warnings().empty()) << address;
+    }
+}
+
+TEST(ObserverServerTest, SecondServerOnTakenPortThrows) {
+    remote::ObserverServer first;
+    first.Start();
+    ASSERT_GT(first.port(), 0);
+
+    remote::ObserverServerOptions options;
+    options.address = "127.0.0.1:" + std::to_string(first.port());
+    remote::ObserverServer second(options);
+    EXPECT_THROW(second.Start(), std::runtime_error);
+}
+
+TEST(ObserverServerTest, ClientsBeyondMaxClientsAreRefused) {
+    remote::ObserverServerOptions options;
+    options.max_clients = 2;
+    remote::ObserverServer server(options);
+    server.Start();
+
+    CollectingClient first(server);
+    CollectingClient second(server);
+    ASSERT_TRUE(first.WaitForHello());
+    ASSERT_TRUE(second.WaitForHello());
+
+    CollectingClient third(server);
+    ASSERT_TRUE(third.WaitForClosed());
+    EXPECT_EQ(third.status().code, static_cast<int>(grpc::StatusCode::RESOURCE_EXHAUSTED));
+    EXPECT_EQ(third.hello_count(), 0);
+
+    // A finished stream frees its place: the server notices the cancelled call
+    // within about its liveness period, so the next client may need a retry.
+    first.Stop();
+    std::unique_ptr<CollectingClient> fourth;
+    const auto deadline = std::chrono::steady_clock::now() + milliseconds(5000);
+    while (!fourth && std::chrono::steady_clock::now() < deadline) {
+        auto candidate = std::make_unique<CollectingClient>(server);
+        ASSERT_TRUE(WaitUntil([&] { return candidate->hello_count() > 0 || candidate->closed(); }));
+        if (candidate->hello_count() > 0) {
+            fourth = std::move(candidate);
+        } else {
+            EXPECT_EQ(candidate->status().code,
+                      static_cast<int>(grpc::StatusCode::RESOURCE_EXHAUSTED));
+        }
+    }
+    EXPECT_TRUE(fourth) << "no place became free within 5 s";
+}
+
+TEST(ObserverServerTest, WrongSchemaVersionIsRefused) {
+    remote::ObserverServer server;
+    server.Start();
+    for (const uint32_t version : {2u, 0u}) {
+        RawStream stream(server.port(), version);
+        ASSERT_TRUE(stream.WaitForClosed()) << version;
+        EXPECT_EQ(stream.status().error_code(), grpc::StatusCode::INVALID_ARGUMENT) << version;
+        EXPECT_EQ(stream.Events().size(), 0u);
+    }
+}
+
+TEST(ObserverServerTest, StopEndsClientStreams) {
+    remote::ObserverServer server;
+    server.Start();
+    CollectingClient first(server);
+    CollectingClient second(server);
+    ASSERT_TRUE(first.WaitForHello());
+    ASSERT_TRUE(second.WaitForHello());
+
+    const auto begin = std::chrono::steady_clock::now();
+    server.Stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(2));
+    EXPECT_TRUE(first.WaitForClosed(milliseconds(2000)));
+    EXPECT_TRUE(second.WaitForClosed(milliseconds(2000)));
+    EXPECT_NO_THROW(server.Stop());  // idempotent
+}
+
+TEST(ObserverServerTest, LifecycleMisuseThrows) {
+    {
+        remote::ObserverServer server;
+        server.Start();
+        EXPECT_THROW(server.Start(), UsageError);
+    }
+    {
+        remote::ObserverServer server;
+        server.Start();
+        server.Stop();
+        EXPECT_THROW(server.Start(), UsageError);
+    }
+    {
+        remote::ObserverServer never_started;
+        EXPECT_THROW(remote::ObserverClient client(never_started), UsageError);
+    }
+    {
+        remote::ObserverServerOptions no_clients;
+        no_clients.max_clients = 0;
+        EXPECT_THROW(remote::ObserverServer server(no_clients), std::invalid_argument);
+        remote::ObserverServerOptions no_address;
+        no_address.address.clear();
+        EXPECT_THROW(remote::ObserverServer server(no_address), std::invalid_argument);
+        remote::ObserverServerOptions no_keepalive;
+        no_keepalive.keepalive_time_ms = 0;
+        EXPECT_THROW(remote::ObserverServer server(no_keepalive), std::invalid_argument);
+    }
+    {
+        remote::ObserverClientOptions no_target;
+        EXPECT_THROW(remote::ObserverClient client(no_target), std::invalid_argument);
+        remote::ObserverClientOptions no_size;
+        no_size.target = "127.0.0.1:1";
+        no_size.max_receive_message_bytes = 0;
+        EXPECT_THROW(remote::ObserverClient client(no_size), std::invalid_argument);
     }
 }

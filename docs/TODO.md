@@ -753,10 +753,15 @@ BA" (smoke table there).
 - [ ] **Late joining:** a component that starts mid-run (a GlobalBA or
       LoopCloser switched on later, or a remote one) needs a full-map
       snapshot to build its replica. Today components exist from the start
-      or not at all (user decision).
+      or not at all (user decision). Phase 3.2 gives late joining to the gRPC
+      observer's clients only (a snapshot on connect); SLAM's own components
+      are unchanged, so this stays open.
 - [ ] **Serialization and a gRPC transport** for pluggable components: the
       events are plain data (`GlobalBAFinished`, `LoopDetected`,
-      `MapTransaction`) but nothing serializes them yet.
+      `MapTransaction`). **In progress, Phase 3.2 (2026-12-13):** the one-way
+      gRPC observer (`voyah_grpc`, DESIGN "gRPC Event Observer") serializes
+      the events to listeners; pluggable remote components that publish back
+      into SLAM remain open.
 - [ ] **Memory, about 1 MB per Frame:** stereo corridor1 peaked at 1.7 GB with
       1780 Frames and 113k points. The 2026-10-10 global-BA smoke measured
       2.28 / 2.33 GB without global BA (1649 / 1709 Frames, about 101k / 106k
@@ -1363,11 +1368,32 @@ Quality" (smoke table there).
     new Frame's pose. Frame culling is aggressive on the synthetic mono unit
     sequences (about 3 Frames remain).
 
+## gRPC observer (Phase 3.2, 2026-12-13)
+
+- [ ] **A lighter client-only library** (user decision D-20): `voyah_grpc`
+      holds the server and the client, so a viewer-only machine that links the
+      client also links `voyah_slam` and, through `voyah_algs`, g2o (the server
+      side needs `AtlasReplica`). Split a `voyah_grpc_client` without them when
+      a viewer-only machine matters.
+- [ ] **Move the server to the gRPC callback API** if clients ever number in
+      the hundreds. Phase 3.2 uses the synchronous API (one handler thread per
+      stream, at most `max_clients` = 8), which has no cancel callback: an idle
+      stream whose client left is noticed within about 100 ms by a ticker, and
+      a blocked `Write` only by keepalive (30 s / 10 s). A `ServerWriteReactor`
+      gets `OnCancel` and removes both.
+- [ ] **TLS and authentication** for the observer stream (deferred by the
+      user, D-12): today it is loopback by default, with a warning for any
+      other address.
+- [ ] **Clients in other languages** (Python etc.): the `.proto`
+      (`libs/grpc/proto`) allows them; none is built or tested.
+
 ## Visualization
 
 - [ ] Event serialization + transport (HTTP or ROS) for a remote viewer: a
       serializing async observer on the SLAM side, a receiver feeding
-      `SceneState` on the viewer side.
+      `SceneState` on the viewer side. **Phase 3.2 builds the serializing
+      observer and the C++ client (gRPC, `voyah_grpc`); the receiver feeding
+      `SceneState` stays open: no viewer app in that phase.**
 - [ ] Separate image flow for the camera view (images/keypoints are outside the
       SLAM events).
 - [ ] `MapViewer` hardening (deferred review findings, 2026-10-03/04):
