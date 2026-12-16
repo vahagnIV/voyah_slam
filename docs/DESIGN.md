@@ -982,12 +982,13 @@ Specs: `docs/superpowers/specs/2026-10-04-pangolin-viewer-design.md`
 
 ## gRPC Event Observer (voyah_grpc, Phase 3.2)
 
-*Status (plan 03.2-07): every event type crosses the wire (plan 03.2-02), a
+*Status (plan 03.2-08): every event type crosses the wire (plan 03.2-02), a
 client that connects mid-run gets the map as a snapshot, then the live events
 (plan 03.2-03), each client chooses what it receives ("Per-client options"), a
 client that does not keep up is resynced or told of its gap ("Slow clients"), and
 camera images travel on a second stream, raw, PNG or JPEG, and the client library
-finds the image of an event by its timestamp ("Camera images"). The later plans of
+finds the image of an event by its timestamp ("Camera images"); a real SLAM run
+watched over loopback TCP proves it end to end ("Testing"). The later plans of
 Phase 3.2 extend this section.*
 
 **Purpose.** REMOTE-01's first step: a remote process watches a running SLAM
@@ -1533,6 +1534,78 @@ event to its image.
   the next consumer-thread call. If real use shows duplicate or jittery
   timestamps, the fallback is the explicit image sequence number of D-17
   (`docs/TODO.md`).
+
+### Testing
+
+How the observer is tested, by layer (plans 03.2-01 to 03.2-08). Everything runs
+without a dataset: synthetic sequences and images only.
+
+- **Unit tests (`voyah_grpc_tests`, label `unit`, run by `check`).** One file per
+  layer: the event and measurement codecs round-trip every event type bit-exactly
+  and refuse malformed wire data (`codec_test.cpp`, `codec_validation_test.cpp`); the
+  snapshot builder rebuilds an Atlas equal to the source's (`snapshot_test.cpp`); the
+  fan-out, the per-client queues and the byte-bound overflow run on the hub with no
+  sockets (`session_fan_out_test.cpp`, `session_overflow_test.cpp`: the
+  transport-agnostic ones a sanitizer tree could run later); the stream options and
+  their validation (`stream_options_test.cpp`); the server and client over gRPC,
+  in-process and over loopback (`observer_server_test.cpp`); images: downscale,
+  PNG and JPEG codecs and their decode safety, latest-only slots, the intake bound
+  and its own connection (`image_*_test.cpp`); the timestamp lookups
+  (`image_lookup_test.cpp`). Shared helpers in `tests/support/`: `ExpectAtlasEqual`
+  (`atlas_equality.h`), `ExpectEventEqual` (`event_equality.h`), scripted
+  transactions.
+- **Integration tests (`voyah_grpc_integration_tests`, label `integration`, run by
+  `check_all`; `ctest -L integration -R GrpcObserver`).** A real run of the
+  synthetic stereo sequence of `SlamTest.MapFollowerMirrorsMapper` (surround scene,
+  700 points, `stereo_min_features` 150, 120 frames), fed in the Tracker's lock step
+  (`RemoteRun`, `integration/remote_run.h`), watched by `ObserverClient`s over
+  loopback TCP. About 1.3 s per test in the `-O2` Debug tree.
+  - **The equality reference is the Tracker's own replica**, not a second recording:
+    after `Slam::Stop()` and a drain of the Tracker
+    (`TrackerTestAccess::ProcessPending`) a client's `AtlasMirror` equals
+    `TrackerTestAccess::Atlas(tracker)` through `ExpectAtlasEqual`, the reference
+    distance of every point included (`RemoteClientMirrorsTrackerAtlas`, D-06). It
+    holds for a client from the start and for one that joins at frame 40 with a
+    snapshot (`SeveralClientsDuringARun`, D-03); the late client's first live event is
+    the server's event k + 1 after its snapshot of the first k, and the live events it
+    saw number exactly the server's final position minus k (LATE-01: no gap, no
+    duplicate). Map-and-poses and tracking-only clients get exactly their selection
+    (D-08, D-08a).
+  - **A slow client** that stops reading overflows `max_pending_bytes`, is resynced
+    with a fresh snapshot and ends equal; SLAM processes every frame
+    (`SlowClientResyncsAndEndsEqual`, D-05). The run's whole stream is only 4.5 MB
+    (139 events, the largest 70 KB) and gRPC's flow-control windows and the kernel's
+    socket buffers absorb several MB from a client that stopped reading: at a bound of
+    512 KiB no queue builds up in the run alone, and even at 512 bytes it overflows
+    only by a race (about one run in five). The test therefore adds ballast to the
+    stall: while the client is held, large `FrameTracked` events (1500 features per
+    camera, about 190 KB each) are published into the server's inbox next to the run's
+    own events until the server counts an overflow (40 events; the log names 586 818
+    bytes queued against the bound 524 288). The Tracker's replica and the mirror
+    ignore them, so the equality is unchanged. What this shows: with default gRPC
+    settings a stalled client reaches a bound only after several MB of traffic (here
+    about 7 MB were absorbed before three messages queued), not within a short stall
+    of an ordinary run.
+  - **Stalled streams delay nothing (D-05, D-15, D-23).** One client holds its image
+    handler, another its event handler, raw 1024 x 1024 RGB images are published
+    every frame: the events of the client whose image stream is stalled arrive within
+    1 s of each `Track()` (the check is `Track()` to arrival; measured maximum 14 to
+    27 ms, also with four runs in parallel), every `FrameTracked` of the run arrives,
+    `Slam::Stop()` returns at once and `ObserverServer::Stop()` within 3 s (about 1 s)
+    with both streams still stalled (`StalledStreamsDelayNothing`).
+  - **Images match frames (D-17).** With images published next to `Track()` under the
+    measurement's timestamp, the client's `ImageStore` finds the image of the last
+    `FrameTracked` by exact timestamp and its pixels equal the box-downscaled
+    published image; the newest keyframe's image is found through its Frame id when the
+    latest-only stream still holds it, and the lookup is a plain `nullptr` when not
+    (`ImagesMatchFramesByTimestamp`).
+  - The tests use no mutex: results cross threads through atomics and moodycamel
+    queues; the `ImageStore` is fed by `Add` on the image thread and read on the
+    event thread, or on the test thread after both ended.
+- **Sanitizers.** `with_grpc` stays out of the TSan and ASan trees (the Conan gRPC
+  stack is not instrumented, "Packaging (D-11)"); the transport-agnostic fan-out and
+  overflow tests above are the ones a sanitizer tree could run later, recorded in
+  `docs/TODO.md` by plan 03.2-10.
 
 ## ORB Extractor Workspace (ownership audit #7, 0.7.0)
 
@@ -5821,6 +5894,7 @@ branch → review → merge to `master`. Update this document at the end.
 | 2026-12-13 | **Slow observer clients: byte-bounded queues, snapshot resync, Gap for live-only (D-05, D-08a, GRPC-03).** [USER DECISION 2026-12-13: D-05 a slow client never stalls SLAM or other clients and is resynced, not disconnected, MapTransactions never silently dropped for a client in sync. The bound and the mechanism are under Claude's discretion; the bound is documented as required.] Each session's queue is bounded in bytes (`max_pending_bytes`, default 128 MiB, server-side only, inclusive, one oversize message always fits an empty queue). On overflow the observer purges the queue and bumps the session generation; a client that gets snapshots becomes `NeedsSnapshot` and is resynced with a fresh snapshot only after its handler signals it is ready (one replica copy per drained backlog, not per event); a client without snapshots gets one `Gap{dropped_messages, stream_position}` and stays live. The handler drops items older than the newest SnapshotBegin or Gap it wrote. `ObserverServer::stats()` and one warning per overflow make it visible. Rejected: an event-count bound (event sizes differ by five orders of magnitude), disconnecting a slow client, a resync copy at overflow time (a client that never keeps up would cost a copy per event), blocking the observer on a full queue (stalls every client and SLAM's inbox grows). See "Slow clients". | The observer is the one thread that sees every event, so it must not wait on any client; flow control then stalls only that client's handler thread. Memory is what a stalled client costs, hence bytes. Generations judged by the handler make "nothing of the old stream after the new" hold without a lock and keep `written + counted == selected` exact. |
 | 2026-12-13 | **Camera images: `PublishImage`, a second RPC, latest-only slots, an image worker, an own channel, box downscale (D-13, D-14, D-15, D-17, D-22, D-23, D-24; GRPC-05).** [USER DECISION 2026-12-13: D-13 to D-15 and D-17 images enter through the server, two streams, lossy video; D-22 to D-24 an image worker thread, the client's own channel, integer downscale default 2. The per-client skip count derived on the client from sequence gaps, the intake bound and its drop-oldest policy, the duplicate warning, and the slot mechanics are Claude's discretion.] The app calls `ObserverServer::PublishImage(timestamp, camera, image)` next to `Track()`; it copies the pixels only while an image client is connected and pushes into a bounded intake (`image_intake_capacity`, oldest dropped), a dedicated worker downscales and encodes once per distinct option set into a shared message and stores it in each client's latest-only slot per camera; `SubscribeImages` writes the slots. The client opens the stream on a second channel with its own subchannel pool. The image identity is `(timestamp bit pattern, camera)`; a repeat warns once and is still delivered. Rejected: images on the event stream (they would hold up `MapTransaction`s), a queue per image client (memory, and lag instead of loss), a per-client skip counter on the wire (it would stop one encoded message from serving every client), arbitrary target sizes (an integer factor keeps the coordinate mapping exact), image ids in the core (D-17). See "Camera images". | Video wants the opposite of the event stream: freshness over completeness. One slot per camera bounds the memory a stalled client can pin to one image per camera, and replacing in the slot keeps the worker from ever waiting. The copy on the caller's thread is what makes the app's buffer reusable on return (Pitfall 12), and doing it only for connected clients keeps `PublishImage` free for a server nobody watches. |
 | 2026-12-13 | **Image encodings and client lookups: raw, PNG and JPEG encoded once per key; `ImageStore` by timestamp (D-16, D-17; GRPC-05).** [USER DECISION 2026-12-13: D-16 the client chooses raw, PNG or JPEG; D-17 the image is found by its timestamp, with no image id in the core. The defaults (PNG level 1, JPEG quality 85, decode cap 64 MiB, store capacity 64 per camera), the encode-once key, the decode hardening and the FrameId index are Claude's discretion from the research measurements.] The image worker encodes each image once per distinct (format, PNG level or JPEG quality, effective downscale, `every_nth`) and shares the message; the client decodes under `max_image_bytes` after checking the header against the message; `ImageStore` keeps the newest images per camera by the timestamp's bit pattern and offers `ImageFor` / `ImagesFor` for the frame-bearing events, with a FrameId to timestamp index filled from `NewFrame`s. Rejected: PNG level 6 as the default (about ten times the cost of level 1 for 14 % fewer bytes, it cannot keep up at camera rate), asserting JPEG equality (it is lossy, a tolerance is the honest test), a decoder that trusts the message's size, and an image id in the core (D-17). See "Camera images". | The cost lever is the PNG level, so the default is the cheap one; a hostile or broken server must not be able to make a client allocate gigabytes or crash it through libpng's `longjmp`, so sizes are capped and checked before allocating and every libpng call is contained in plain frames. Timestamps are exact doubles end to end, so a bit-pattern key finds the image without any change to the core types. |
+| 2026-12-16 | **Observer integration tests: a real run over loopback TCP against the Tracker's replica; ballast for the slow-client stall (D-05, D-06, D-15, D-17, D-23).** [Claude's discretion within the plan: the reference is `TrackerTestAccess::Atlas` after a Tracker drain, the clients are real `ObserverClient`s over TCP, the data is synthetic.] `GrpcObserverTest.*` (label integration) compares a remote `AtlasMirror` with the Tracker's replica exactly, for a client from the start, a client that joins mid-run, and a slow client that is resynced; checks the late client's no-gap, no-duplicate adjacency from its snapshot position; times the events of a client whose image stream is stalled against `Track()` (1 s bar, measured under 30 ms); and finds images by timestamp in a real run. The slow-client test publishes ballast events (large `FrameTracked`s that the replica and the mirror ignore) during the stall, because the run's whole 4.5 MB stream is absorbed by gRPC flow control and the kernel's socket buffers whatever bound the server holds. Rejected: lowering the bound until it overflows by chance (512 bytes overflowed in one run of five), loosening the resync assertion, a server or client option that shrinks the transport buffers only for the test, and looping the sequence for more data (the SLAM would see a loop). See "Testing". | The observable promised to the user is that a remote viewer ends with the map SLAM has; comparing with the Tracker's own replica tests that, not a mock. A stall test that passes only by a race would say nothing about D-05, and the only honest way to reach the bound without a product change is traffic of realistic size. |
 
 ## 9. Open Questions
 

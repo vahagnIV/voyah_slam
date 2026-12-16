@@ -483,4 +483,199 @@ TEST(GrpcObserverTest, SlowClientResyncsAndEndsEqual) {
     remote_test::ExpectAtlasEqual(slow.mirror().atlas(), tracker_atlas);
 }
 
+// While one client's image stream is stalled (its image handler is blocked) and
+// raw 1024 x 1024 RGB images are published every frame, and another client's event
+// stream is stalled too, SLAM and the healthy clients are not delayed (D-05, D-15,
+// D-23): the stalled client's own event stream keeps flowing (every FrameTracked
+// arrives within 1 s of its Track() call), and Slam::Stop() and
+// ObserverServer::Stop() return in bounded time with both streams still stalled.
+TEST(GrpcObserverTest, StalledStreamsDelayNothing) {
+    RemoteRunOptions options;
+    options.num_frames = 60;
+    options.publish_images = true;  // raw 1024 x 1024 RGB, every frame
+    RemoteRun run(options);
+    run.StartServer();
+    const size_t n = options.num_frames;
+    std::vector<std::atomic<int64_t>> track_ns(n);
+    std::vector<std::atomic<int64_t>> arrival_ns(n);  // client H
+    std::atomic<size_t> reference_tracked{0};         // client G
+    std::atomic<size_t> reference_lost{0};
+    const auto arrival_tap = [&](const events::EventPtr& event) {
+        if (event->type != events::EventType::FrameTracked) return;
+        const size_t index = FrameIndexOf(static_cast<const TrackedEvent&>(*event).timestamp);
+        if (index < n) arrival_ns[index].store(NowNs());
+    };
+
+    // H: tracking events, and a raw image stream whose handler never returns.
+    WatchingClient h(run.target(), {.stream = TrackingOnly(), .tap = arrival_tap});
+    h.HoldImages(true);
+    h.SubscribeImages({.downscale = 1, .format = remote::ImageFormat::Raw});
+    // G: a healthy reference for what the Tracker published.
+    WatchingClient g(run.target(), {.stream = TrackingOnly(), .tap = [&](const events::EventPtr& event) {
+                                        if (event->type == events::EventType::FrameTracked) reference_tracked.fetch_add(1);
+                                        if (event->type == events::EventType::TrackingLost) reference_lost.fetch_add(1);
+                                    }});
+    // S: every event, and an event handler that never returns.
+    WatchingClient s(run.target());
+    s.HoldEvents(true);
+    ASSERT_TRUE(WaitForClients(run, 3));
+    ASSERT_TRUE(WaitUntil([&] { return run.server().stats().image_clients >= 1; }));
+    run.StartSlam();
+
+    const auto feed_start = steady_clock::now();
+    for (size_t i = 0; i < n; ++i) {
+        track_ns[i].store(NowNs());
+        ASSERT_TRUE(run.FeedFrame(i)) << "frame " << i;
+    }
+    const auto feed_time = steady_clock::now() - feed_start;
+
+    // SLAM stops promptly although a stream of each kind is stalled (D-05).
+    const auto stop_start = steady_clock::now();
+    run.slam().Stop();
+    const auto slam_stop_time = steady_clock::now() - stop_start;
+    EXPECT_LT(slam_stop_time, seconds(5));
+    ASSERT_TRUE(run.DrainAfterStop());
+
+    // H and G got every FrameTracked of the run: the frames after the init frame, less
+    // those the Tracker lost.
+    ASSERT_TRUE(WaitUntil([&] {
+        return h.events() > 0 && g.events() > 0 && reference_tracked.load() + reference_lost.load() >= n - options.init_frames;
+    })) << "tracked " << reference_tracked.load() << " lost " << reference_lost.load();
+    ASSERT_TRUE(WaitUntil([&] { return h.events() == g.events(); }));
+    EXPECT_EQ(reference_tracked.load() + reference_lost.load(), n - options.init_frames);
+    EXPECT_GT(reference_tracked.load(), 0u);
+
+    // D-23: the stalled image stream did not hold the events up.
+    int64_t max_latency_ns = 0;
+    size_t received = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t arrival = arrival_ns[i].load();
+        if (arrival == 0) continue;
+        ++received;
+        const int64_t latency = arrival - track_ns[i].load();
+        max_latency_ns = std::max(max_latency_ns, latency);
+        EXPECT_LT(latency, int64_t{1'000'000'000}) << "FrameTracked of frame " << i << " arrived " << latency / 1'000'000 << " ms after Track()";
+    }
+    EXPECT_EQ(received, reference_tracked.load());
+
+    // The stalls were real: no image reached H, and the server replaced the images
+    // its stalled handler never took; the intake took every image, none dropped.
+    const remote::ObserverStats stats = run.server().stats();
+    EXPECT_EQ(h.images(), 0u);
+    EXPECT_EQ(stats.image_intake_pushed, n);
+    EXPECT_GT(stats.image_replaced, 0u);
+    EXPECT_EQ(stats.image_intake_dropped, 0u);
+    EXPECT_EQ(stats.resyncs, 0u);
+
+    // The server stops promptly with both streams still stalled (D-15).
+    const auto server_stop_start = steady_clock::now();
+    run.server().Stop();
+    const auto server_stop_time = steady_clock::now() - server_stop_start;
+    EXPECT_LT(server_stop_time, seconds(3));
+    std::printf("[ info ] %zu frames fed in %lld ms; max FrameTracked latency %.1f ms over %zu events; images "
+                "replaced %llu; Slam::Stop %lld ms, ObserverServer::Stop %lld ms\n",
+                n, static_cast<long long>(std::chrono::duration_cast<milliseconds>(feed_time).count()),
+                static_cast<double>(max_latency_ns) / 1e6, received, static_cast<unsigned long long>(stats.image_replaced),
+                static_cast<long long>(std::chrono::duration_cast<milliseconds>(slam_stop_time).count()),
+                static_cast<long long>(std::chrono::duration_cast<milliseconds>(server_stop_time).count()));
+
+    // The clients are released and destroyed (in reverse order) with the test.
+    h.HoldImages(false);
+    s.HoldEvents(false);
+}
+
+void ExpectPixelsEqual(const remote::ReceivedImage& received, const images::Image<uint8_t, 3>& expected) {
+    ASSERT_TRUE((std::holds_alternative<images::Image<uint8_t, 3>>(received.image)));
+    const auto& actual = std::get<images::Image<uint8_t, 3>>(received.image);
+    ASSERT_EQ(actual.Width(), expected.Width());
+    ASSERT_EQ(actual.Height(), expected.Height());
+    size_t different = 0;
+    for (unsigned y = 0; y < expected.Height(); ++y) {
+        for (unsigned x = 0; x < expected.Width(); ++x) {
+            for (unsigned c = 0; c < 3; ++c) different += actual.At(y, x, c) != expected.At(y, x, c) ? 1 : 0;
+        }
+    }
+    EXPECT_EQ(different, 0u) << "samples that differ";
+}
+
+// In a real run with images published next to Track() under the measurement's
+// timestamp, a client's ImageStore finds the image of a FrameTracked and of a
+// keyframe by exact timestamp, and the pixels are the downscaled published image
+// (D-17).
+TEST(GrpcObserverTest, ImagesMatchFramesByTimestamp) {
+    RemoteRunOptions options;
+    options.num_frames = 60;
+    options.publish_images = true;
+    options.image_width = 320;
+    options.image_height = 240;
+    RemoteRun run(options);
+    run.StartServer();
+    const size_t n = options.num_frames;
+
+    // Index() runs on the event reader thread, Add() on the image reader thread
+    // (the store's hand-over is lock-free); the lookups run on the test thread
+    // after both threads ended.
+    remote::ImageStore store;
+    WatchingClient client(run.target(), {.collect = true, .tap = [&](const events::EventPtr& event) { store.Index(*event); }});
+    client.SubscribeImages({}, [&](remote::ReceivedImage&& image) { store.Add(std::move(image)); });
+    ASSERT_TRUE(WaitForClients(run, 1));
+    ASSERT_TRUE(WaitUntil([&] { return run.server().stats().image_clients >= 1; }));
+    run.StartSlam();
+
+    ASSERT_TRUE(run.FeedAll());
+    ASSERT_TRUE(run.StopAndDrain());
+    ASSERT_TRUE(run.WaitForCatchUp(client.mirror()));
+    // The newest image is always delivered (latest-only replaces older ones only).
+    const uint64_t last_timestamp_bits = std::bit_cast<uint64_t>(run.sequence().frames[n - 1].measurement.timestamp());
+    ASSERT_TRUE(WaitUntil([&] { return client.last_image_bits() == last_timestamp_bits; }));
+    client.Stop();
+    EXPECT_GT(client.images(), 0u);
+
+    // The last FrameTracked and the newest keyframe of the event stream.
+    const std::vector<events::EventPtr> got = client.TakeEvents();
+    const TrackedEvent* last_tracked = nullptr;
+    const events::NewFrame<features::OrbFeatureExtractor>* newest_keyframe = nullptr;
+    for (const events::EventPtr& event : got) {
+        if (event->type == events::EventType::FrameTracked) last_tracked = static_cast<const TrackedEvent*>(event.get());
+        if (event->type == events::EventType::MapTransaction) {
+            const auto& transaction = static_cast<const TransactionEvent&>(*event);
+            if (!transaction.added_frames.empty()) newest_keyframe = &transaction.added_frames.back();
+        }
+    }
+    ASSERT_NE(last_tracked, nullptr);
+    ASSERT_NE(newest_keyframe, nullptr);
+
+    // FrameTracked: its timestamp is the last frame's, so its image is the newest one.
+    const size_t tracked_index = FrameIndexOf(last_tracked->timestamp);
+    ASSERT_EQ(tracked_index, n - 1) << "the run ended with a frame that was not tracked";
+    const remote::ReceivedImage* tracked_image = store.ImageFor(*last_tracked);
+    ASSERT_NE(tracked_image, nullptr);
+    EXPECT_EQ(tracked_image->camera, remote::Camera::Left);
+    EXPECT_EQ(tracked_image->downscale, 2u);
+    EXPECT_EQ(tracked_image->source_width, options.image_width);
+    EXPECT_EQ(tracked_image->source_height, options.image_height);
+    remote_test::ExpectBitEqual(tracked_image->timestamp, last_tracked->timestamp, "image timestamp");
+    ExpectPixelsEqual(*tracked_image, remote::detail::BoxDownscale<3>(
+                                          remote_test::SyntheticImage(tracked_index, options.image_width, options.image_height), 2));
+
+    // The newest keyframe: through its Frame id (the index filled by Index()). The
+    // image stream is latest-only, so its image may not be there any more: then the
+    // lookup is a plain nullptr (D-17, Pitfall 15), and when it is there it is the
+    // frame's own.
+    const double keyframe_timestamp = TimestampOf(*newest_keyframe->measurement);
+    const size_t keyframe_index = FrameIndexOf(keyframe_timestamp);
+    ASSERT_LT(keyframe_index, n);
+    const bool keyframe_image_held = store.Find(keyframe_timestamp, remote::Camera::Left) != nullptr;
+    const remote::ReceivedImage* keyframe_image = store.ImageForFrame(newest_keyframe->id);
+    EXPECT_EQ(keyframe_image != nullptr, keyframe_image_held);
+    if (keyframe_image != nullptr) {
+        remote_test::ExpectBitEqual(keyframe_image->timestamp, keyframe_timestamp, "keyframe image timestamp");
+        ExpectPixelsEqual(*keyframe_image,
+                          remote::detail::BoxDownscale<3>(
+                              remote_test::SyntheticImage(keyframe_index, options.image_width, options.image_height), 2));
+    }
+    std::printf("[ info ] %zu images delivered of %zu; newest keyframe is frame %zu (image %s)\n", client.images(), n,
+                keyframe_index, keyframe_image_held ? "held" : "replaced by a newer one");
+}
+
 }  // namespace
