@@ -150,6 +150,10 @@ public:
     // is empty and the stream position has not moved for 200 ms).
     [[nodiscard]] bool StopAndDrain() {
         slam_.Stop();
+        return DrainAfterStop();
+    }
+    // The second half of StopAndDrain(), for a test that times Slam::Stop() itself.
+    [[nodiscard]] bool DrainAfterStop() {
         while (tracking::TrackerTestAccess::ProcessPending(slam_.tracker())) {
         }
         uint64_t position = server_.stats().stream_position;

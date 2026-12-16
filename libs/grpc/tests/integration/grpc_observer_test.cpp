@@ -13,6 +13,8 @@
 #include <gtest/gtest.h>
 
 #include <concurrentqueue.h>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <support/test_measurements.h>
 
 #include <algorithm>
 #include <atomic>
@@ -29,8 +31,11 @@
 #include <vector>
 #include <voyahslam/events/frame_tracked.h>
 #include <voyahslam/events/map_transaction.h>
+#include <voyahslam/events/observable.h>
+#include <voyahslam/events/subscription.h>
 #include <voyahslam/events/tracking_lost.h>
 #include <voyahslam/features/orb_feature_extractor.h>
+#include <voyahslam/logging/logger.h>
 #include <voyahslam/remote/atlas_mirror.h>
 #include <voyahslam/remote/image_store.h>
 #include <voyahslam/remote/image_types.h>
@@ -231,6 +236,251 @@ TEST(GrpcObserverTest, RemoteClientMirrorsTrackerAtlas) {
                 static_cast<unsigned long long>(run.server().stats().stream_position));
     EXPECT_EQ(client.begins(), 1);  // the snapshot of the attach (empty map), no resync
     EXPECT_EQ(run.server().stats().resyncs, 0u);
+}
+
+// Timestamp of a measurement of either kind.
+double TimestampOf(const features::TMeasurement<features::OrbFeatureExtractor>& measurement) {
+    return std::visit([](const auto& m) { return m.timestamp(); }, measurement);
+}
+
+// Features of the (left) image of a measurement of either kind, and its descriptor columns.
+struct StubShape {
+    Eigen::Index points = 0;
+    Eigen::Index descriptors = 0;
+};
+StubShape ShapeOf(const features::TMeasurement<features::OrbFeatureExtractor>& measurement) {
+    if (const auto* mono = std::get_if<remote_test::TestMono>(&measurement)) {
+        return {mono->points().cols(), mono->descriptors().cols()};
+    }
+    const auto& left = std::get<remote_test::TestBino>(measurement).left();
+    return {left.points().cols(), left.descriptors().cols()};
+}
+
+size_t Count(const std::vector<events::EventPtr>& events, events::EventType type) {
+    return static_cast<size_t>(std::count_if(events.begin(), events.end(),
+                                             [type](const events::EventPtr& event) { return event->type == type; }));
+}
+
+// Four clients in one run: A from the start, D (tracking only) from the start,
+// C (map and poses) at frame 20 and B (everything) at frame 40, each joining a
+// run that is already going (the later two get a snapshot, D-03).
+TEST(GrpcObserverTest, SeveralClientsDuringARun) {
+    RemoteRun run;
+    run.StartServer();
+    WatchingClient a(run.target(), {.collect = true});
+    WatchingClient d(run.target(), {.stream = TrackingOnly(), .collect = true});
+    ASSERT_TRUE(WaitForClients(run, 2));
+    run.StartSlam();
+
+    std::unique_ptr<WatchingClient> b;
+    std::unique_ptr<WatchingClient> c;
+    ASSERT_TRUE(run.FeedAll([&](size_t i) {
+        if (i == 20) {
+            c = std::make_unique<WatchingClient>(
+                run.target(), WatchingClient::Config{.stream = remote::StreamOptions::MapAndPoses(), .collect = true});
+            EXPECT_TRUE(WaitUntil([&] { return c->ends() >= 1; })) << "no snapshot for C";
+        }
+        if (i == 40) {
+            b = std::make_unique<WatchingClient>(run.target());
+            EXPECT_TRUE(WaitUntil([&] { return b->ends() >= 1; })) << "no snapshot for B";
+        }
+    }));
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(c, nullptr);
+    ASSERT_TRUE(run.StopAndDrain());
+    ASSERT_TRUE(run.WaitForCatchUp(a.mirror()));
+    ASSERT_TRUE(run.WaitForCatchUp(b->mirror()));
+    // C and D read no mirror position: wait until their last frame arrived.
+    const uint64_t final_position = run.server().stats().stream_position;
+    ASSERT_TRUE(WaitUntil([&] { return d.events() > 0 && c->events() > 0; }));
+    a.Stop();
+    b->Stop();
+    c->Stop();
+    d.Stop();
+
+    const auto& tracker_atlas = tracking::TrackerTestAccess::Atlas(run.slam().tracker());
+    ExpectNonTrivialAtlas(tracker_atlas);
+    EXPECT_EQ(run.server().stats().resyncs, 0u);
+
+    // A (from the start) and B (mid-run, snapshot of the live Atlas) both end equal to
+    // the Tracker's replica (D-03, D-06).
+    remote_test::ExpectAtlasEqual(a.mirror().atlas(), tracker_atlas);
+    remote_test::ExpectAtlasEqual(b->mirror().atlas(), tracker_atlas);
+
+    // LATE-01 adjacency: B's snapshot says "the server's first k events"; its first live
+    // event is the server's k + 1 (the mirror's position after it) and every later one
+    // follows: the live events it saw are exactly the server's events k + 1 .. n.
+    EXPECT_EQ(b->begins(), 1);
+    EXPECT_EQ(b->ends(), 1);
+    const uint64_t k = b->end_position();
+    EXPECT_GT(k, 0u);
+    EXPECT_EQ(b->first_live_position(), k + 1);
+    EXPECT_EQ(b->live_events(), final_position - k);
+    // A saw every event; B saw the snapshot's transactions and then the live ones.
+    EXPECT_EQ(a.live_events(), final_position);
+
+    // C (map and poses): MapTransactions and FrameTracked as stubs without descriptors,
+    // with the measurement's timestamp (D-08).
+    const std::vector<events::EventPtr> got_c = c->TakeEvents();
+    EXPECT_EQ(c->begins(), 1);
+    size_t transactions = 0;
+    size_t stub_frames = 0;
+    size_t nonzero_timestamps = 0;
+    size_t tracked_c = 0;
+    for (const events::EventPtr& event : got_c) {
+        if (event->type == events::EventType::MapTransaction) {
+            ++transactions;
+            for (const auto& frame : static_cast<const TransactionEvent&>(*event).added_frames) {
+                ASSERT_TRUE(frame.measurement);
+                const double timestamp = TimestampOf(*frame.measurement);
+                const size_t index = FrameIndexOf(timestamp);
+                ASSERT_LT(index, run.sequence().frames.size());
+                remote_test::ExpectBitEqual(timestamp, run.sequence().frames[index].measurement.timestamp(),
+                                            "NewFrame timestamp");
+                const StubShape shape = ShapeOf(*frame.measurement);
+                EXPECT_EQ(shape.points, 0);
+                EXPECT_EQ(shape.descriptors, 0);
+                ++stub_frames;
+                if (timestamp != 0.0) ++nonzero_timestamps;
+            }
+        } else if (event->type == events::EventType::FrameTracked) {
+            ++tracked_c;
+            const auto& tracked = static_cast<const TrackedEvent&>(*event);
+            ASSERT_TRUE(tracked.measurement);
+            const size_t index = FrameIndexOf(tracked.timestamp);
+            ASSERT_LT(index, run.sequence().frames.size());
+            remote_test::ExpectBitEqual(TimestampOf(*tracked.measurement), tracked.timestamp, "FrameTracked stub");
+            remote_test::ExpectBitEqual(tracked.timestamp, run.sequence().frames[index].measurement.timestamp(),
+                                        "FrameTracked timestamp");
+            const StubShape shape = ShapeOf(*tracked.measurement);
+            EXPECT_EQ(shape.points, 0);
+            EXPECT_EQ(shape.descriptors, 0);
+        } else {
+            ADD_FAILURE() << "C received a " << static_cast<int>(event->type) << " it did not select";
+        }
+    }
+    EXPECT_GE(transactions, 1u);
+    EXPECT_GE(stub_frames, 1u);
+    EXPECT_GE(nonzero_timestamps, 1u);  // frame 0 has the timestamp 0; later keyframes do not
+    EXPECT_GT(tracked_c, 0u);
+
+    // D (tracking only): the FrameTracked events of the whole run, no MapTransaction and
+    // no snapshot (D-08a).
+    const std::vector<events::EventPtr> got_d = d.TakeEvents();
+    const std::vector<events::EventPtr> got_a = a.TakeEvents();
+    EXPECT_EQ(d.begins(), 0);
+    EXPECT_EQ(d.ends(), 0);
+    EXPECT_EQ(Count(got_d, events::EventType::MapTransaction), 0u);
+    EXPECT_GT(Count(got_d, events::EventType::FrameTracked), 0u);
+    EXPECT_EQ(Count(got_d, events::EventType::FrameTracked), Count(got_a, events::EventType::FrameTracked));
+    EXPECT_EQ(Count(got_d, events::EventType::TrackingLost), Count(got_a, events::EventType::TrackingLost));
+    for (const events::EventPtr& event : got_d) {
+        EXPECT_TRUE(event->type == events::EventType::FrameTracked || event->type == events::EventType::TrackingLost ||
+                    event->type == events::EventType::InitializationMeasurement ||
+                    event->type == events::EventType::RelocalizedInMap)
+            << "D received type " << static_cast<int>(event->type);
+    }
+    std::printf("[ info ] B joined at stream position %llu of %llu; C saw %zu transactions, %zu FrameTracked; "
+                "D saw %zu FrameTracked\n",
+                static_cast<unsigned long long>(k), static_cast<unsigned long long>(final_position), transactions,
+                tracked_c, Count(got_d, events::EventType::FrameTracked));
+}
+
+// Captures the warnings of the "ObserverServer" logger while it lives (the
+// overflow warning names the bytes the client's queue held).
+class LogCapture {
+public:
+    LogCapture()
+        : sink_(std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(64)),
+          logger_(Logger::CreateLogger("ObserverServer")) {
+        logger_->sinks().push_back(sink_);
+    }
+    ~LogCapture() { logger_->sinks().pop_back(); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+
+    [[nodiscard]] std::vector<std::string> Warnings() const {
+        std::vector<std::string> lines;
+        for (const auto& message : sink_->last_raw(64)) {
+            if (message.level == spdlog::level::warn) lines.emplace_back(message.payload.begin(), message.payload.end());
+        }
+        return lines;
+    }
+
+private:
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink_;
+    std::shared_ptr<spdlog::logger> logger_;
+};
+
+// A FrameTracked of a few hundred KiB (a measurement of 1500 features per camera)
+// that only adds bytes to the stream: the Tracker's replica and the mirror ignore
+// it (a stalled client of a real, longer run falls behind with the same kind of
+// traffic: MapTransactions of a loop correction).
+std::shared_ptr<TrackedEvent> MakeBallast(size_t index) {
+    auto ballast = std::make_shared<TrackedEvent>();
+    ballast->map_id = map::MapId{1};
+    ballast->timestamp = 1.0e6 + static_cast<double>(index);
+    ballast->measurement = test::Share<features::OrbFeatureExtractor>(test::MakeBinocular(1500, ballast->timestamp));
+    return ballast;
+}
+
+// A client whose handler is held for frames 10 to 30 falls behind the server's
+// byte bound: the server resyncs it with a fresh snapshot (D-05) and it still ends
+// equal to the Tracker's replica; SLAM processes every frame.
+//
+// The synthetic run's whole stream is 4.5 MB (139 events, the largest 70 KB), and
+// gRPC's flow-control windows and the kernel's socket buffers absorb that much
+// from a client that stopped reading, whatever bound the server holds (measured:
+// at 512 KiB, no queue builds up; even at 512 bytes it overflows in about one run
+// in five, by a race between the observer and the writer). So the stall is
+// filled with ballast events (MakeBallast) published into the server's inbox
+// next to the run's own events, until the server counts an overflow.
+TEST(GrpcObserverTest, SlowClientResyncsAndEndsEqual) {
+    RemoteRunOptions options;
+    options.server.max_pending_bytes = uint64_t{512} << 10;
+    LogCapture capture;
+    RemoteRun run(options);
+    run.StartServer();
+    events::Observable ballast_source;
+    const events::Subscription ballast_subscription = ballast_source.ConnectAsync(run.server().inbox());
+    WatchingClient slow(run.target());
+    ASSERT_TRUE(WaitForClients(run, 1));
+    run.StartSlam();
+
+    size_t ballast_published = 0;
+    ASSERT_TRUE(run.FeedAll([&](size_t i) {
+        if (i == 10) {
+            slow.HoldEvents(true);
+            // The client's reader stops after the event it holds; gRPC and the
+            // kernel absorb some megabytes before the server's writer blocks, so
+            // keep publishing (bounded) until the server counts the overflow.
+            while (run.server().stats().dropped_messages == 0 && ballast_published < 400) {
+                for (size_t k = 0; k < 10; ++k) ballast_source.Notify(MakeBallast(ballast_published++));
+                EXPECT_TRUE(WaitUntil([&] { return run.server().inbox().size_approx() == 0; }));
+            }
+        }
+        if (i == 30) slow.HoldEvents(false);
+    }));
+    ASSERT_TRUE(run.StopAndDrain());
+    ASSERT_TRUE(run.WaitForCatchUp(slow.mirror()));
+    slow.Stop();
+
+    const remote::ObserverStats stats = run.server().stats();
+    std::printf("[ info ] max_pending_bytes %llu, %zu ballast events: resyncs %llu, gaps %llu, dropped messages %llu, "
+                "snapshots seen %d\n",
+                static_cast<unsigned long long>(options.server.max_pending_bytes), ballast_published,
+                static_cast<unsigned long long>(stats.resyncs), static_cast<unsigned long long>(stats.gaps),
+                static_cast<unsigned long long>(stats.dropped_messages), slow.begins());
+    for (const std::string& warning : capture.Warnings()) std::printf("[ info ] server: %s\n", warning.c_str());
+    // Every frame was processed whatever the stalled client did (D-05).
+    EXPECT_EQ(run.slam().tracker().num_processed(), run.options().num_frames);
+    EXPECT_GE(stats.resyncs, 1u);
+    EXPECT_GE(slow.begins(), 2);
+    EXPECT_EQ(slow.gaps(), 0);  // a client with snapshots is resynced, never sent a Gap
+
+    const auto& tracker_atlas = tracking::TrackerTestAccess::Atlas(run.slam().tracker());
+    ExpectNonTrivialAtlas(tracker_atlas);
+    remote_test::ExpectAtlasEqual(slow.mirror().atlas(), tracker_atlas);
 }
 
 }  // namespace
