@@ -130,7 +130,8 @@ public:
     [[nodiscard]] uint64_t intake_pushed() const {
         return intake_pushed_.load(std::memory_order_acquire);
     }
-    // Queued images dropped at the intake bound, oldest first.
+    // Queued images dropped at the intake bound, oldest first, and images whose
+    // queuing failed to allocate.
     [[nodiscard]] uint64_t intake_dropped() const {
         return intake_dropped_.load(std::memory_order_acquire);
     }

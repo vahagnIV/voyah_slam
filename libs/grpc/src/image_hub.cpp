@@ -176,7 +176,14 @@ void ImageHub::PushBounded(Intake&& image) {
         }
         depth = intake_depth_.load(std::memory_order_acquire);
     }
-    intake_.enqueue(std::move(image));
+    if (!intake_.enqueue(std::move(image))) {
+        // The queue could not allocate (WR-05): the image is dropped and its
+        // reserved place released, or the intake would stay full for good and
+        // the loop above would spin on the app's thread.
+        intake_depth_.fetch_sub(1, std::memory_order_acq_rel);
+        intake_dropped_.fetch_add(1, std::memory_order_acq_rel);
+        return;
+    }
     intake_pushed_.fetch_add(1, std::memory_order_acq_rel);
     wake_.Notify();
 }
@@ -186,7 +193,10 @@ std::shared_ptr<ImageSession> ImageHub::Register(const ImageSessionOptions& opti
         options, next_session_id_.fetch_add(1, std::memory_order_relaxed));
     // Counted before it is queued: a Publish that follows this call copies.
     image_sessions_.fetch_add(1, std::memory_order_acq_rel);
-    registrations_.enqueue(session);
+    if (!registrations_.enqueue(session)) {
+        Close(*session);  // could not allocate (WR-05): the stream ends at once
+        return session;
+    }
     // Pairs with the fence in CloseAll(): either CloseAll() sees this
     // registration, or the registering handler sees the server's `stopping`.
     std::atomic_thread_fence(std::memory_order_seq_cst);

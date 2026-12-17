@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include <voyahslam/events/map_transaction.h>
@@ -60,7 +61,13 @@ EventHub::EventHub(EventHubOptions options, events::WakeSignal& observer_wake)
 std::shared_ptr<EventSession> EventHub::Register(const StreamOptions& options) {
     auto session = std::make_shared<EventSession>(
         options, &observer_wake_, next_session_id_.fetch_add(1, std::memory_order_relaxed));
-    registrations_.enqueue(session);
+    if (!registrations_.enqueue(session)) {
+        // The queue could not allocate (WR-05): the session ends at once (its
+        // handler sees Closed) instead of waiting for an admission that never
+        // comes.
+        CloseSession(*session);
+        return session;
+    }
     // Pairs with the fence in CloseAll(): either CloseAll() sees this
     // registration, or the registering handler sees the server's `stopping`.
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -300,13 +307,21 @@ void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t 
     // Only this thread adds to queued_bytes, so a stale (too high) reading can
     // only overflow a little early, never accept too much.
     const uint64_t queued = session.queued_bytes.load(std::memory_order_acquire);
+    bool queue_failed = false;
     if (Fits(queued, bytes, options_.max_pending_bytes)) {
         // Added before the enqueue: the handler subtracts after its dequeue, so
         // the count can never go below zero.
         session.queued_bytes.fetch_add(bytes, std::memory_order_acq_rel);
-        session.queue.enqueue(QueuedItem{message, bytes, session.generation.load(std::memory_order_relaxed)});
-        session.wake.Notify();
-        return;
+        if (session.queue.enqueue(
+                QueuedItem{message, bytes, session.generation.load(std::memory_order_relaxed)})) {
+            session.wake.Notify();
+            return;
+        }
+        // The queue could not allocate (WR-05): the bytes were never queued, and
+        // the message is lost like one over the bound, so the client is told the
+        // same way (a resync or a Gap), never left to miss it silently.
+        session.queued_bytes.fetch_sub(bytes, std::memory_order_acq_rel);
+        queue_failed = true;
     }
 
     // Overflow (D-05): the client does not keep up. Everything queued is stale
@@ -314,6 +329,9 @@ void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t 
     // popped before the purge.
     const uint32_t generation = session.generation.fetch_add(1, std::memory_order_acq_rel) + 1;
     const uint64_t held = queued + bytes;  // what the queue would have held
+    const std::string why = queue_failed ? std::string("its queue could not allocate")
+                                         : std::to_string(held) + " bytes > max_pending_bytes " +
+                                               std::to_string(options_.max_pending_bytes);
     const Purged purged = Purge(session);
     const uint64_t lost = purged.messages + 1;  // the new message is dropped too
     dropped_messages_.fetch_add(lost, std::memory_order_acq_rel);
@@ -329,10 +347,8 @@ void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t 
         // A snapshot copy the handler never took is stale now: free it, a stalled
         // client holds no replica copy (the next admission makes a new one).
         session.snapshot.store(nullptr, std::memory_order_release);
-        log_->warn(
-            "ObserverServer: client {} fell behind ({} bytes > max_pending_bytes {}): resync with "
-            "a fresh snapshot",
-            session.id, held, options_.max_pending_bytes);
+        log_->warn("ObserverServer: client {} fell behind ({}): resync with a fresh snapshot",
+                   session.id, why);
     } else {
         // A client without snapshots stays Live and is told what it lost: one Gap
         // in place of the discarded messages, counting those of an earlier Gap
@@ -342,12 +358,20 @@ void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t 
         gap->mutable_gap()->set_stream_position(position);
         const size_t gap_bytes = gap->ByteSizeLong();
         session.queued_bytes.fetch_add(gap_bytes, std::memory_order_acq_rel);
-        session.queue.enqueue(QueuedItem{std::move(gap), gap_bytes, generation});
+        if (!session.queue.enqueue(QueuedItem{std::move(gap), gap_bytes, generation})) {
+            // Not even the Gap fits in memory: the stream ends instead of
+            // losing messages silently (WR-05).
+            session.queued_bytes.fetch_sub(gap_bytes, std::memory_order_acq_rel);
+            log_->error(
+                "ObserverServer: client {} fell behind ({}) and its Gap could not be queued: "
+                "the client is closed",
+                session.id, why);
+            CloseSession(session);
+            return;
+        }
         gaps_.fetch_add(1, std::memory_order_acq_rel);
-        log_->warn(
-            "ObserverServer: client {} fell behind ({} bytes > max_pending_bytes {}): sent Gap of "
-            "{} messages",
-            session.id, held, options_.max_pending_bytes, lost + purged.gapped);
+        log_->warn("ObserverServer: client {} fell behind ({}): sent Gap of {} messages", session.id,
+                   why, lost + purged.gapped);
     }
     session.wake.Notify();
 }

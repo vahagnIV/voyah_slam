@@ -70,7 +70,8 @@ struct ObserverStats {
     // replaced them first (D-15), summed over the clients.
     uint64_t image_replaced = 0;
     uint64_t image_intake_pushed = 0;   // images PublishImage queued for the image worker
-    uint64_t image_intake_dropped = 0;  // queued images dropped (oldest first) at the bound
+    uint64_t image_intake_dropped = 0;  // queued images dropped (oldest first) at the bound,
+                                        // or not queued for lack of memory
 };
 
 // The peers of the open streams as gRPC reports them ("ipv4:127.0.0.1:50321").
