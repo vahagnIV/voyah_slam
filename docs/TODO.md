@@ -1452,6 +1452,19 @@ The Info findings of the Phase 3.2 code review. CR-01 and WR-01 to WR-05 were fi
       machine can miss under `check_all`. Suggested fix: raise it to about 20 s or drop it; the
       structural assertions are the meaningful ones.
 
+Info findings of the re-review of those fixes (`03.2-REVIEW-FIX-CHECK.md`, 2026-12-17):
+
+- [ ] Re-review IN-01: a hostile merge can still hit a debug-only assert in `MapReplica`
+      (`!keyframes_.contains(id)`) when two maps carry the same frame id; the same kind of gap
+      as the NaN distances of CR-01. Suggested fix: check frame ids of an absorbed map in
+      `AtlasMirror` before applying.
+- [ ] Re-review IN-02: `AtlasMirror` rejects `new_map` for a removed map id, which the replica
+      would ignore, contradicting its own comment. Harmless; align the check with the replica.
+- [ ] Re-review IN-03: no test covers the merge part of the CR-01 bound in `AtlasMirror`.
+- [ ] Re-review IN-05: `WakeSessions` does not wake registrations deferred by snapshot-copy
+      spacing, so a client that left while waiting is noticed only at admission (up to 9 times
+      the last copy's duration plus 100 ms later), holding a client slot and a gRPC thread.
+
 ## Visualization
 
 - [ ] Event serialization + transport (HTTP or ROS) for a remote viewer: a
