@@ -73,6 +73,10 @@ public:
     // liveness tick and by Close; the handler thread waits on it.
     events::WakeSignal wake;
     std::atomic<State> state{State::Registering};
+    // Set before `state` becomes Closed when the hub closed the session for a
+    // failure (its registration could not be queued): the handler then ends
+    // with SessionEnd::Failed, not Stopped.
+    std::atomic<bool> failed{false};
 };
 
 struct ImageHubOptions {
@@ -203,8 +207,8 @@ private:
 // The body of a SubscribeImages handler, transport-agnostic: waits on the
 // session's WakeSignal, takes what the two slots hold (the older timestamp
 // first), writes it and loops. Returns when `write` returns false (PeerGone),
-// `cancelled()` is true (Cancelled), the session is Closed or `stopping` is set
-// (Stopped). The caller registers the session first; this function checks
+// `cancelled()` is true (Cancelled), `stopping` is set or the session is Closed
+// (Stopped; Failed if a failure closed it). The caller registers the session first; this function checks
 // `stopping` after that registration and before every wait.
 SessionEnd RunImageSession(ImageSession& session, const std::atomic<bool>& stopping,
                            const std::function<bool(const v1::ImageMessage&)>& write,

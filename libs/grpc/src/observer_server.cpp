@@ -28,6 +28,33 @@ constexpr std::chrono::milliseconds kLivenessPeriod{100};
 // observer thread's time, however often clients connect (WR-02).
 constexpr uint32_t kSnapshotCopySpacing = 9;
 
+// The status of a stream the hub closed because of a failure: INTERNAL, never
+// OK, so a client does not take it for a normal stop of the server. The message
+// says whether reconnecting can help (see DESIGN "Any other exception on the
+// observer thread").
+grpc::Status FailedStatus(detail::EventSession::Failure failure) {
+    const char* reason = "";
+    switch (failure) {
+        case detail::EventSession::Failure::None:
+        case detail::EventSession::Failure::Event:
+            reason = "an event this stream selected failed on the server (see its log); "
+                     "reconnect for a fresh stream";
+            break;
+        case detail::EventSession::Failure::Copy:
+            reason = "copying the map for the snapshot failed on the server (see its log); "
+                     "reconnect to try again";
+            break;
+        case detail::EventSession::Failure::ReplicaBehind:
+            reason = "the server's map copy missed a transaction, it cannot send a snapshot "
+                     "until it restarts (see its log)";
+            break;
+        case detail::EventSession::Failure::Queue:
+            reason = "the server could not queue for this stream (out of memory, see its log)";
+            break;
+    }
+    return grpc::Status(grpc::StatusCode::INTERNAL, std::string("ObserverServer: ") + reason);
+}
+
 void ValidateOptions(const ObserverServerOptions& options) {
     if (options.address.empty()) {
         throw std::invalid_argument("voyahslam::remote::ObserverServer: address must not be empty");
@@ -334,6 +361,8 @@ grpc::Status ObserverServer::Impl::SubscribeService::Subscribe(
         case detail::SessionEnd::SnapshotFailed:
             return grpc::Status(grpc::StatusCode::INTERNAL,
                                 "ObserverServer: the map holds data without a wire form");
+        case detail::SessionEnd::Failed:
+            return FailedStatus(session->failure.load(std::memory_order_acquire));
         case detail::SessionEnd::PeerGone:
         case detail::SessionEnd::Cancelled:
             break;
@@ -371,7 +400,11 @@ grpc::Status ObserverServer::Impl::SubscribeService::SubscribeImages(
         *session, impl_.stopping,
         [writer](const v1::ImageMessage& message) { return writer->Write(message); },
         [context] { return context->IsCancelled(); });
-    return end == detail::SessionEnd::Stopped ? grpc::Status::OK : grpc::Status::CANCELLED;
+    if (end == detail::SessionEnd::Stopped) return grpc::Status::OK;
+    if (end == detail::SessionEnd::Failed) {
+        return FailedStatus(detail::EventSession::Failure::Queue);
+    }
+    return grpc::Status::CANCELLED;
 }
 
 ObserverServer::ObserverServer(ObserverServerOptions options) {

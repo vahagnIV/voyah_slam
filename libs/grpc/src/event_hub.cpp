@@ -19,6 +19,13 @@ void CloseSession(EventSession& session) {
     session.wake.Notify();
 }
 
+// Closes `session` because of a failure, not a Stop: its handler ends with
+// SessionEnd::Failed and the server sends a non-OK status naming `failure`.
+void FailSession(EventSession& session, EventSession::Failure failure) {
+    session.failure.store(failure, std::memory_order_release);
+    CloseSession(session);
+}
+
 // True if a queue holding `queued` bytes accepts a message of `bytes`: the bound
 // is inclusive, and a message larger than the bound still fits an empty queue
 // (a loop-correction transaction can exceed 10 MB), so the queue never holds
@@ -65,7 +72,7 @@ std::shared_ptr<EventSession> EventHub::Register(const StreamOptions& options) {
         // The queue could not allocate (WR-05): the session ends at once (its
         // handler sees Closed) instead of waiting for an admission that never
         // comes.
-        CloseSession(*session);
+        FailSession(*session, EventSession::Failure::Queue);
         return session;
     }
     // Pairs with the fence in CloseAll(): either CloseAll() sees this
@@ -89,11 +96,14 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
     enum class Copy : uint8_t { Ready, Deferred, Failed };
     std::shared_ptr<const SnapshotAtlas> batch_snapshot;
     std::optional<Copy> copy;
+    // Why the copy failed: the replica is behind, or the copy threw.
+    EventSession::Failure copy_failure = EventSession::Failure::Copy;
     const auto take_snapshot = [&]() -> Copy {
         if (!copy) {
             if (options_.snapshot_copy_spacing > 0 && options_.clock() < next_copy_) {
                 copy = Copy::Deferred;
             } else {
+                if (replica_failed_) copy_failure = EventSession::Failure::ReplicaBehind;
                 batch_snapshot = CopyReplica();
                 copy = batch_snapshot ? Copy::Ready : Copy::Failed;
             }
@@ -114,7 +124,7 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
                 const Copy state = take_snapshot();
                 if (state == Copy::Deferred) return false;  // stays queued
                 if (state == Copy::Failed) {
-                    CloseSession(*waiting);
+                    FailSession(*waiting, copy_failure);
                     return true;
                 }
                 waiting->snapshot.store(batch_snapshot, std::memory_order_relaxed);
@@ -150,7 +160,7 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         if (state == Copy::Deferred) continue;  // a later pass
         did_work = true;
         if (state == Copy::Failed) {
-            CloseSession(*session);
+            FailSession(*session, copy_failure);
             continue;
         }
         session->snapshot.store(batch_snapshot, std::memory_order_relaxed);
@@ -252,7 +262,7 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             for (const auto& session : sessions_) {
                 if (session->Selects(type) &&
                     session->state.load(std::memory_order_acquire) != EventSession::State::Closed) {
-                    CloseSession(*session);
+                    FailSession(*session, EventSession::Failure::Event);
                     ++closed;
                 }
             }
@@ -366,7 +376,7 @@ void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t 
                 "ObserverServer: client {} fell behind ({}) and its Gap could not be queued: "
                 "the client is closed",
                 session.id, why);
-            CloseSession(session);
+            FailSession(session, EventSession::Failure::Queue);
             return;
         }
         gaps_.fetch_add(1, std::memory_order_acq_rel);
@@ -391,6 +401,14 @@ void EventHub::CloseAll() {
 }
 
 namespace {
+
+// The end of a handler whose session is Closed: Failed if a failure closed it
+// (FailSession), else Stopped (the server closed it, or the handler itself).
+SessionEnd ClosedEnd(const EventSession& session) {
+    return session.failure.load(std::memory_order_acquire) == EventSession::Failure::None
+               ? SessionEnd::Stopped
+               : SessionEnd::Failed;
+}
 
 // Writes SnapshotBegin, the snapshot transactions as Events with the join
 // position, and SnapshotEnd. Returns nullopt when everything was written.
@@ -453,7 +471,7 @@ SessionEnd RunEventSession(EventSession& session, const v1::ServerMessage& hello
         const uint32_t seen = session.wake.Snapshot();
         if (stopping.load(std::memory_order_seq_cst)) return SessionEnd::Stopped;
         const EventSession::State state = session.state.load(std::memory_order_acquire);
-        if (state == EventSession::State::Closed) return SessionEnd::Stopped;
+        if (state == EventSession::State::Closed) return ClosedEnd(session);
         if (state != EventSession::State::Registering) break;
         if (cancelled()) return SessionEnd::Cancelled;
         session.wake.Wait(seen);
@@ -518,9 +536,9 @@ SessionEnd RunEventSession(EventSession& session, const v1::ServerMessage& hello
                 if (!write(*item.message)) return SessionEnd::PeerGone;
             }
         }
-        if (stopping.load(std::memory_order_seq_cst) ||
-            session.state.load(std::memory_order_acquire) == EventSession::State::Closed) {
-            return SessionEnd::Stopped;
+        if (stopping.load(std::memory_order_seq_cst)) return SessionEnd::Stopped;
+        if (session.state.load(std::memory_order_acquire) == EventSession::State::Closed) {
+            return ClosedEnd(session);
         }
         if (cancelled()) return SessionEnd::Cancelled;
         session.wake.Wait(seen);

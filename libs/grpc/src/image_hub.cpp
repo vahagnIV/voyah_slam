@@ -194,7 +194,9 @@ std::shared_ptr<ImageSession> ImageHub::Register(const ImageSessionOptions& opti
     // Counted before it is queued: a Publish that follows this call copies.
     image_sessions_.fetch_add(1, std::memory_order_acq_rel);
     if (!registrations_.enqueue(session)) {
-        Close(*session);  // could not allocate (WR-05): the stream ends at once
+        // Could not allocate (WR-05): the stream ends at once, as a failure.
+        session->failed.store(true, std::memory_order_release);
+        Close(*session);
         return session;
     }
     // Pairs with the fence in CloseAll(): either CloseAll() sees this
@@ -346,7 +348,8 @@ SessionEnd RunImageSession(ImageSession& session, const std::atomic<bool>& stopp
         const uint32_t seen = session.wake.Snapshot();
         if (stopping.load(std::memory_order_seq_cst)) return SessionEnd::Stopped;
         if (session.state.load(std::memory_order_acquire) == ImageSession::State::Closed) {
-            return SessionEnd::Stopped;
+            return session.failed.load(std::memory_order_acquire) ? SessionEnd::Failed
+                                                                  : SessionEnd::Stopped;
         }
 
         std::array<ImageMessagePtr, kNumCameras> pending;

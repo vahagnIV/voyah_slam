@@ -111,6 +111,16 @@ public:
         return (type_mask >> static_cast<uint32_t>(type) & 1U) != 0;
     }
 
+    // Why the hub closed the session, if a failure did (not a Stop or the
+    // handler): the handler then ends with SessionEnd::Failed.
+    enum class Failure : uint8_t {
+        None,
+        Event,          // an event of a type it selected threw on the observer thread
+        Copy,           // the copy of the replica for its snapshot threw
+        ReplicaBehind,  // the replica missed a MapTransaction: no snapshot can be made
+        Queue,          // its registration or a Gap could not be queued (no memory)
+    };
+
     // A small number, from 1 in order of registration; only for logs.
     const uint32_t id;
     const StreamOptions options;
@@ -138,6 +148,9 @@ public:
     // server (Stop); the handler thread waits on it.
     events::WakeSignal wake;
     std::atomic<State> state{State::Registering};
+    // Set before `state` becomes Closed (release) when a failure closes the
+    // session; read by the handler after it saw Closed (acquire).
+    std::atomic<Failure> failure{Failure::None};
     // Written by the observer thread before it moves `state` from Registering
     // to Snapshotting (release); read by the handler after it saw that state
     // (acquire). The copy of the observer's Atlas after join_position events;
@@ -274,6 +287,7 @@ enum class SessionEnd {
     Stopped,         // the server is stopping or closed the session
     Cancelled,       // `cancelled()` became true
     SnapshotFailed,  // the map holds data without a wire form (EncodeError)
+    Failed,          // the hub closed the session after a failure (its `failure`)
 };
 
 // The body of a gRPC handler, transport-agnostic: waits until the observer

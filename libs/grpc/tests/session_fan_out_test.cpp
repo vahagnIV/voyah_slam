@@ -694,3 +694,71 @@ TEST(SessionFanOutTest, SnapshotCopiesAreSpaced) {
     EXPECT_EQ(Drain(*first).size(), 1u);
     EXPECT_TRUE(Drain(*second).empty());
 }
+
+// A session the hub closes because of a failure ends with SessionEnd::Failed and
+// the reason, never with Stopped: the client must not take it for a normal stop
+// of the server (fix check WR-01). A session closed by CloseAll still ends with
+// Stopped.
+TEST(SessionFanOutTest, FailureClosedSessionsEndFailed) {
+    namespace detail = remote::detail;
+    events::AsyncObserver inbox("FailureClosedSessionsEndFailed");
+    bool fail_events = false;
+    detail::EventHubOptions options{1000};
+    options.fault_for_testing = [&fail_events](std::string_view stage) {
+        if (stage == "event" && fail_events) throw std::bad_alloc();
+    };
+    detail::EventHub hub(options, inbox.wake_signal());
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(inbox);
+    remote::v1::ServerMessage hello;
+    hello.mutable_hello()->set_schema_version(detail::kSchemaVersion);
+    std::atomic<bool> stopping{false};
+
+    struct Handler {
+        std::shared_ptr<detail::EventSession> session;
+        std::atomic<int> written{0};
+        detail::SessionEnd end = detail::SessionEnd::PeerGone;
+        std::thread thread;
+    };
+    const auto start = [&](const remote::StreamOptions& stream_options) {
+        auto handler = std::make_unique<Handler>();
+        handler->session = hub.Register(stream_options);
+        Handler* raw = handler.get();
+        handler->thread = std::thread([&, raw] {
+            raw->end = detail::RunEventSession(
+                *raw->session, hello, stopping,
+                [raw](const remote::v1::ServerMessage&) { return ++raw->written > 0; },
+                [] { return false; });
+        });
+        return handler;
+    };
+
+    remote::StreamOptions tracking_only;
+    tracking_only.types = {events::EventType::TrackingLost};
+    auto mapping = start(remote::StreamOptions::Everything());
+    auto tracking = start(tracking_only);
+    while (hub.ProcessPending(inbox)) {}
+
+    TransactionScript script;
+    fail_events = true;
+    source.Notify(script.NewMap(1, 2, 12));  // throws before the replica: it falls behind
+    while (hub.ProcessPending(inbox)) {}
+    mapping->thread.join();
+    EXPECT_EQ(mapping->end, detail::SessionEnd::Failed);
+    EXPECT_EQ(mapping->session->failure.load(), detail::EventSession::Failure::Event);
+
+    // A snapshot client that comes now is refused before Hello.
+    auto late = start(remote::StreamOptions::Everything());
+    while (hub.ProcessPending(inbox)) {}
+    late->thread.join();
+    EXPECT_EQ(late->end, detail::SessionEnd::Failed);
+    EXPECT_EQ(late->session->failure.load(), detail::EventSession::Failure::ReplicaBehind);
+    EXPECT_EQ(late->written.load(), 0);
+
+    // The tracking client was not affected; a server stop ends it with Stopped.
+    stopping.store(true);
+    hub.CloseAll();
+    tracking->thread.join();
+    EXPECT_EQ(tracking->end, detail::SessionEnd::Stopped);
+    EXPECT_EQ(tracking->session->failure.load(), detail::EventSession::Failure::None);
+}
