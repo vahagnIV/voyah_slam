@@ -68,7 +68,7 @@ public:
     // A small number, from 1 in order of registration; only for logs.
     const uint32_t id;
     const ImageSessionOptions options;
-    std::array<std::atomic<ImageMessagePtr>, kNumCameras> slots;
+    std::array<AtomicSharedPtr<const v1::ImageMessage>, kNumCameras> slots;
     // Notified by the worker (a new slot content, a state change), by the
     // liveness tick and by Close; the handler thread waits on it.
     events::WakeSignal wake;

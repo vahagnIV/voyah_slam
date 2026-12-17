@@ -25,6 +25,7 @@
 #include <voyahslam/remote/v1/slam_observer.pb.h>
 #include <voyahslam/tracking/atlas_replica.h>
 
+#include "atomic_shared_ptr.h"
 #include "event_codec.h"
 #include "snapshot_builder.h"
 
@@ -157,7 +158,7 @@ public:
     // to Snapshotting (release); read by the handler after it saw that state
     // (acquire). The copy of the observer's Atlas after join_position events;
     // the handler takes it (exchange) and drops it when the snapshot is written.
-    std::atomic<std::shared_ptr<const SnapshotAtlas>> snapshot;
+    AtomicSharedPtr<const SnapshotAtlas> snapshot;
     std::atomic<uint64_t> join_position{0};
 
     // The handler tells the observer thread that it is ready for a snapshot.
