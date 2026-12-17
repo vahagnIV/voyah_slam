@@ -26,14 +26,14 @@ void FailSession(EventSession& session, EventSession::Failure failure) {
     CloseSession(session);
 }
 
-// True if a queue holding `queued` bytes accepts a message of `bytes`: the bound
-// is inclusive, and a message larger than the bound still fits an empty queue
-// (a loop-correction transaction can exceed 10 MB), so the queue never holds
-// more than the bound plus the largest message.
 // A replica copy at least this long is logged: it held up every client's
 // events for that time.
 constexpr std::chrono::milliseconds kSlowCopy{100};
 
+// True if a queue holding `queued` bytes accepts a message of `bytes`: the bound
+// is inclusive, and a message larger than the bound still fits an empty queue
+// (a loop-correction transaction can exceed 10 MB), so the queue never holds
+// more than the bound plus the largest message.
 bool Fits(uint64_t queued, uint64_t bytes, uint64_t bound) {
     return queued == 0 || queued + bytes <= bound;
 }

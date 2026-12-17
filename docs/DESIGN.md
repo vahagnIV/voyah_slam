@@ -1485,7 +1485,9 @@ client that stays in sync never silently loses a `MapTransaction`.
 - **Why SLAM can never be slowed (T-03.2-22).** Producers only push into the
   observer's unbounded inbox (warning "consumer is behind" at 1024 queued events,
   named "SlamObserver"); the observer thread pushes to a session and never waits on
-  one: not on a queue, not on a gRPC `Write`, not on a replica copy for a client. A
+  a client: not on its queue, its gRPC `Write` or its handler. Its only O(map) work
+  is the replica copy for a snapshot, which it makes itself and which is spaced
+  ("Copies are spaced (WR-02)"); the copy holds up the inbox, never SLAM. A
   blocked writer holds its own handler thread only
   (`SessionOverflowTest.BlockedWriterNeverStallsTheObserver`: 1000 events in well
   under 5 s with one writer blocked forever, the other sessions complete).

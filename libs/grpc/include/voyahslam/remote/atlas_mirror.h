@@ -59,9 +59,11 @@ public:
     void OnSnapshotEnd(uint64_t stream_position);
     // Applies a MapTransaction; every other event type is ignored. Throws
     // std::runtime_error, and applies nothing, for a MapTransaction whose new
-    // point range starts beyond the point slots its map has (a hostile or broken
-    // server: the replica would resize to that id); through MakeHandlers() the
-    // client then ends the stream with INTERNAL.
+    // point range starts beyond the point slots its map has (the replica would
+    // resize to that id): a hostile or broken server, or a stream that lost
+    // transactions (an `omit_snapshot` stream after a Gap, whose mirror had
+    // already diverged). Through MakeHandlers() the client then ends the stream
+    // with INTERNAL.
     void OnEvent(const events::EventPtr& event);
 
     // True between a snapshot's end and the next snapshot's begin.
