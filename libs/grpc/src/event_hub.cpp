@@ -22,6 +22,10 @@ void CloseSession(EventSession& session) {
 // is inclusive, and a message larger than the bound still fits an empty queue
 // (a loop-correction transaction can exceed 10 MB), so the queue never holds
 // more than the bound plus the largest message.
+// A replica copy at least this long is logged: it held up every client's
+// events for that time.
+constexpr std::chrono::milliseconds kSlowCopy{100};
+
 bool Fits(uint64_t queued, uint64_t bytes, uint64_t bound) {
     return queued == 0 || queued + bytes <= bound;
 }
@@ -72,43 +76,59 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
     // event position_ + 1. One copy of the replica serves every session
     // admitted in this batch. A copy that fails (or a replica that missed a
     // transaction) closes the sessions that wait for it instead of taking the
-    // observer thread down (WR-01).
+    // observer thread down (WR-01). Copies are spaced (WR-02): while the next
+    // one may not be made yet, a session that wants a snapshot waits for a
+    // later pass (the server's ticker wakes this thread every 100 ms).
+    enum class Copy : uint8_t { Ready, Deferred, Failed };
     std::shared_ptr<const SnapshotAtlas> batch_snapshot;
-    bool copy_failed = false;
-    const auto take_snapshot = [&]() -> std::shared_ptr<const SnapshotAtlas> {
-        if (!batch_snapshot && !copy_failed) {
-            batch_snapshot = CopyReplica();
-            copy_failed = !batch_snapshot;
+    std::optional<Copy> copy;
+    const auto take_snapshot = [&]() -> Copy {
+        if (!copy) {
+            if (options_.snapshot_copy_spacing > 0 && options_.clock() < next_copy_) {
+                copy = Copy::Deferred;
+            } else {
+                batch_snapshot = CopyReplica();
+                copy = batch_snapshot ? Copy::Ready : Copy::Failed;
+            }
         }
-        return batch_snapshot;
+        return *copy;
     };
     std::shared_ptr<EventSession> registration;
     while (registrations_.try_dequeue(registration)) {
         did_work = true;
-        if (registration->state.load(std::memory_order_acquire) == EventSession::State::Registering) {
+        waiting_.push_back(std::move(registration));
+    }
+    std::erase_if(waiting_, [&](const std::shared_ptr<EventSession>& waiting) {
+        if (waiting->state.load(std::memory_order_acquire) == EventSession::State::Registering) {
             // Only a session that wants a snapshot costs a copy of the replica; one
             // that does not goes straight to Live and gets events k + 1 onward.
-            const bool snapshot = registration->wants_snapshot;
-            if (snapshot && !take_snapshot()) {
-                CloseSession(*registration);
-                continue;
+            const bool snapshot = waiting->wants_snapshot;
+            if (snapshot) {
+                const Copy state = take_snapshot();
+                if (state == Copy::Deferred) return false;  // stays queued
+                if (state == Copy::Failed) {
+                    CloseSession(*waiting);
+                    return true;
+                }
+                waiting->snapshot.store(batch_snapshot, std::memory_order_relaxed);
             }
-            if (snapshot) registration->snapshot.store(batch_snapshot, std::memory_order_relaxed);
-            registration->join_position.store(position_, std::memory_order_relaxed);
+            waiting->join_position.store(position_, std::memory_order_relaxed);
             // The handler is the only other writer of `state` here (it closes the
             // session when its client leaves); the exchange publishes both fields.
             EventSession::State expected = EventSession::State::Registering;
-            if (registration->state.compare_exchange_strong(
+            if (waiting->state.compare_exchange_strong(
                     expected,
                     snapshot ? EventSession::State::Snapshotting : EventSession::State::Live,
                     std::memory_order_acq_rel)) {
-                sessions_.push_back(registration);
+                sessions_.push_back(waiting);
+                did_work = true;
             } else {
-                registration->snapshot.store(nullptr, std::memory_order_relaxed);
+                waiting->snapshot.store(nullptr, std::memory_order_relaxed);
             }
         }
-        registration->wake.Notify();
-    }
+        waiting->wake.Notify();
+        return true;
+    });
 
     // A session that overflowed is admitted again once its handler has dropped
     // the stale items and is ready to write (ready_for_snapshot): like a
@@ -119,8 +139,10 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             !session->ready_for_snapshot.load(std::memory_order_acquire)) {
             continue;
         }
+        const Copy state = take_snapshot();
+        if (state == Copy::Deferred) continue;  // a later pass
         did_work = true;
-        if (!take_snapshot()) {
+        if (state == Copy::Failed) {
             CloseSession(*session);
             continue;
         }
@@ -250,8 +272,19 @@ std::shared_ptr<const SnapshotAtlas> EventHub::CopyReplica() {
     }
     try {
         if (options_.fault_for_testing) options_.fault_for_testing("copy");
+        const auto start = options_.clock();
         auto copy = std::make_shared<const SnapshotAtlas>(replica_);
+        const auto end = options_.clock();
         replica_copies_.fetch_add(1, std::memory_order_acq_rel);
+        const auto took = end - start;
+        next_copy_ = end + took * options_.snapshot_copy_spacing;
+        if (took >= kSlowCopy) {
+            log_->warn(
+                "ObserverServer: copying the Atlas for a snapshot took {} ms on the observer "
+                "thread; the next copy waits {} ms",
+                std::chrono::duration_cast<std::chrono::milliseconds>(took).count(),
+                std::chrono::duration_cast<std::chrono::milliseconds>(next_copy_ - end).count());
+        }
         return copy;
     } catch (const std::exception& error) {
         log_->error(
@@ -327,6 +360,8 @@ void EventHub::CloseAll() {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     std::shared_ptr<EventSession> registration;
     while (registrations_.try_dequeue(registration)) CloseSession(*registration);
+    for (const auto& waiting : waiting_) CloseSession(*waiting);
+    waiting_.clear();
     for (const auto& session : sessions_) CloseSession(*session);
     sessions_.clear();
 }

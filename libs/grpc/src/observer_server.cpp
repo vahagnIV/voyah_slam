@@ -24,6 +24,9 @@ namespace {
 // How often the observer thread wakes the sessions of idle streams (see
 // Impl::ticks). Sets how soon a handler notices that its client is gone.
 constexpr std::chrono::milliseconds kLivenessPeriod{100};
+// Copies of the observer's Atlas for snapshots take at most 1 / (9 + 1) of the
+// observer thread's time, however often clients connect (WR-02).
+constexpr uint32_t kSnapshotCopySpacing = 9;
 
 void ValidateOptions(const ObserverServerOptions& options) {
     if (options.address.empty()) {
@@ -191,7 +194,8 @@ private:
 
 ObserverServer::Impl::Impl(ObserverServerOptions server_options)
     : options(std::move(server_options)),
-      hub(detail::EventHubOptions{.max_pending_bytes = options.max_pending_bytes},
+      hub(detail::EventHubOptions{.max_pending_bytes = options.max_pending_bytes,
+                                  .snapshot_copy_spacing = kSnapshotCopySpacing},
           inbox.wake_signal()),
       images(detail::ImageHubOptions{.intake_capacity = options.image_intake_capacity}),
       observer_thread(inbox.wake_signal()),

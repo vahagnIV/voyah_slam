@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -47,6 +48,17 @@ struct EventHubOptions {
     // Bytes one session's queue may hold (D-05). Inclusive; a message larger
     // than the bound is still accepted into an empty queue.
     uint64_t max_pending_bytes = uint64_t{128} << 20;
+    // After a copy of the replica for a snapshot that took d, the next copy
+    // waits until snapshot_copy_spacing x d has passed since it ended; sessions
+    // that want a snapshot meanwhile (registrations and resyncs) stay queued for
+    // a later pass, the others are admitted at once. Copies then take at most
+    // 1 / (snapshot_copy_spacing + 1) of the observer thread's time however often
+    // clients connect (WR-02). 0: no spacing. ObserverServer uses 9.
+    uint32_t snapshot_copy_spacing = 0;
+    // The clock of the spacing; a test passes its own.
+    std::function<std::chrono::steady_clock::time_point()> clock = [] {
+        return std::chrono::steady_clock::now();
+    };
     // A test hook, empty in production: called on the observer thread with
     // "event" before each popped event is applied and encoded, and with "copy"
     // before each copy of the replica for a snapshot. A test throws from it to
@@ -238,6 +250,12 @@ private:
     // Observer thread only.
     bool replica_failed_ = false;
     moodycamel::ConcurrentQueue<std::shared_ptr<EventSession>> registrations_;
+    // Registrations taken from the queue and not admitted yet: they want a
+    // snapshot and the next copy may not be made yet (snapshot_copy_spacing).
+    // Observer thread only.
+    std::vector<std::shared_ptr<EventSession>> waiting_;
+    // When the next copy of the replica may be made. Observer thread only.
+    std::chrono::steady_clock::time_point next_copy_{};
     std::vector<std::shared_ptr<EventSession>> sessions_;  // observer thread only
     uint64_t position_ = 0;                                // observer thread only
     std::atomic<uint64_t> stream_position_{0};

@@ -644,3 +644,53 @@ TEST(SessionFanOutTest, FailedSnapshotCopyClosesOnlyItsSessions) {
     EXPECT_EQ(third->state.load(), remote::detail::EventSession::State::Snapshotting);
     EXPECT_EQ(hub.replica_copies_for_testing(), 1u);
 }
+
+// Replica copies for snapshots are spaced (WR-02): after a copy that took d,
+// the next waits snapshot_copy_spacing x d, so clients that connect, drop and
+// reconnect in a loop cannot keep the observer thread copying. A client that
+// wants a snapshot meanwhile waits in Registering while events flow on; one that
+// wants none is admitted at once.
+TEST(SessionFanOutTest, SnapshotCopiesAreSpaced) {
+    events::AsyncObserver inbox("SnapshotCopiesAreSpaced");
+    std::chrono::steady_clock::time_point now{};
+    remote::detail::EventHubOptions options{1000};
+    options.snapshot_copy_spacing = 1000;
+    options.clock = [&now] {
+        now += milliseconds(1);  // every reading: a copy takes about 1 ms
+        return now;
+    };
+    remote::detail::EventHub hub(options, inbox.wake_signal());
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(inbox);
+    TransactionScript script;
+    source.Notify(script.NewMap(1, 2, 12));
+    while (hub.ProcessPending(inbox)) {}
+
+    const auto first = hub.Register();
+    while (hub.ProcessPending(inbox)) {}
+    EXPECT_EQ(first->state.load(), remote::detail::EventSession::State::Snapshotting);
+    EXPECT_EQ(hub.replica_copies_for_testing(), 1u);
+
+    remote::StreamOptions tracking_only;
+    tracking_only.types = {events::EventType::TrackingLost};
+    const auto second = hub.Register();
+    const auto tracking = hub.Register(tracking_only);
+    while (hub.ProcessPending(inbox)) {}
+    EXPECT_EQ(second->state.load(), remote::detail::EventSession::State::Registering);
+    EXPECT_EQ(tracking->state.load(), remote::detail::EventSession::State::Live);
+    EXPECT_EQ(hub.replica_copies_for_testing(), 1u);
+
+    source.Notify(script.AddKeyframe(1));
+    while (hub.ProcessPending(inbox)) {}
+    EXPECT_EQ(hub.stream_position(), 2u);
+    EXPECT_EQ(second->state.load(), remote::detail::EventSession::State::Registering);
+
+    now += std::chrono::seconds(10);
+    while (hub.ProcessPending(inbox)) {}
+    EXPECT_EQ(second->state.load(), remote::detail::EventSession::State::Snapshotting);
+    EXPECT_EQ(second->join_position.load(), 2u);
+    EXPECT_EQ(hub.replica_copies_for_testing(), 2u);
+    // The first client's queue started at event 2, the second's after it.
+    EXPECT_EQ(Drain(*first).size(), 1u);
+    EXPECT_TRUE(Drain(*second).empty());
+}
