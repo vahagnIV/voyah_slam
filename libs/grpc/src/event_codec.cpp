@@ -1,6 +1,7 @@
 #include "event_codec.h"
 
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -93,6 +94,19 @@ void CheckColumns(uint64_t count, const v1::PointColumns& positions, const v1::P
     if (descriptors.size() != expected_bytes) {
         Fail(names.descriptors,
              std::to_string(descriptors.size()) + " bytes for " + std::to_string(count) + " points");
+    }
+}
+
+// A point's reference distance is finite and not negative (-0.0 is fine): the
+// replica asserts on it, so it is the one value of a point that NaN and infinity
+// are not data for.
+void CheckDistances(const google::protobuf::RepeatedField<double>& distances, const char* what) {
+    for (int i = 0; i < distances.size(); ++i) {
+        const double distance = distances.Get(i);
+        if (!std::isfinite(distance) || distance < 0.0) {
+            Fail(what, "value " + std::to_string(i) + " is " + std::to_string(distance) +
+                           ", not a finite non-negative distance");
+        }
     }
 }
 
@@ -313,6 +327,7 @@ std::shared_ptr<TTransaction> DecodeMapTransaction(const v1::MapTransaction& in,
                  in.new_descriptors(), in.descriptors_omitted(),
                  {"MapTransaction.new_positions", "MapTransaction.new_normals",
                   "MapTransaction.new_distances", "MapTransaction.new_descriptors"});
+    CheckDistances(in.new_distances(), "MapTransaction.new_distances");
     t->new_points_start_id = map::MapPointId{in.new_points_start_id()};
     t->ResizeNewPoints(static_cast<uint32_t>(new_points));
     CopyColumns3(in.new_positions(), t->new_positions);
@@ -348,6 +363,7 @@ std::shared_ptr<TTransaction> DecodeMapTransaction(const v1::MapTransaction& in,
                  in.descriptors_omitted(),
                  {"MapTransaction.updated_positions", "MapTransaction.updated_normals",
                   "MapTransaction.updated_distances", "MapTransaction.updated_descriptors"});
+    CheckDistances(in.updated_distances(), "MapTransaction.updated_distances");
     t->ResizeUpdatedPoints(static_cast<uint32_t>(updated_points));
     for (int i = 0; i < in.updated_ids_size(); ++i) {
         t->updated_ids[static_cast<size_t>(i)] = map::MapPointId{in.updated_ids(i)};

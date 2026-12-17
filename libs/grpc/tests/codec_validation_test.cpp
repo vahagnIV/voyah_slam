@@ -1,6 +1,9 @@
 // CodecValidationTest: malformed wire data never asserts or crashes. Each case
 // takes a valid message from the test builders, breaks one field and expects
-// DecodeError. Values such as NaN are not a protocol error and pass through.
+// DecodeError. Values such as NaN are not a protocol error and pass through,
+// except where the replica relies on them (point distances).
+// AtlasMirrorValidationTest: decoded values that are only wrong against the
+// client's own map are rejected by AtlasMirror before it applies them.
 
 #include <gtest/gtest.h>
 
@@ -8,13 +11,17 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <voyahslam/remote/atlas_mirror.h>
 #include <voyahslam/remote/v1/slam_observer.pb.h>
 
 #include "event_codec.h"
 #include "measurement_codec.h"
 #include "support/event_equality.h"
 #include "support/test_events.h"
+#include "support/transaction_script.h"
 
 using namespace voyahslam;
 using namespace voyahslam::remote_test;
@@ -340,7 +347,8 @@ TEST(CodecValidationTest, FrameAndBowStructuresMustBeConsistent) {
     }
 }
 
-// NaN and infinity are data, not a protocol error.
+// NaN and infinity are data, not a protocol error (point distances excepted,
+// see below).
 TEST(CodecValidationTest, NonFiniteValuesPassThrough) {
     auto lost = MakeTestTrackingLost();
     lost->timestamp = std::numeric_limits<double>::quiet_NaN();
@@ -350,9 +358,33 @@ TEST(CodecValidationTest, NonFiniteValuesPassThrough) {
 
     auto transaction = MakeTestMapTransaction();
     transaction->new_positions.matrix()(0, 0) = std::numeric_limits<double>::infinity();
-    transaction->new_distances.matrix()(0, 1) = std::numeric_limits<double>::quiet_NaN();
+    transaction->new_normals.matrix()(1, 1) = std::numeric_limits<double>::quiet_NaN();
     const events::EventPtr moved = detail::DecodeEvent(Encode(*transaction), cache);
     ExpectEventEqual(*moved, *transaction);
+}
+
+// A point's reference distance is finite and not negative; the replica asserts
+// on it, so a wire value that is not is rejected (CR-01).
+TEST(CodecValidationTest, NonFiniteOrNegativeDistancesAreRejected) {
+    for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity(), -0.5}) {
+        {
+            v1::Event wire = Encode(*MakeTestMapTransaction());
+            Transaction(wire)->set_new_distances(2, bad);
+            ExpectRejected(wire, "new_distances");
+        }
+        {
+            v1::Event wire = Encode(*MakeTestMapTransaction());
+            Transaction(wire)->set_updated_distances(1, bad);
+            ExpectRejected(wire, "updated_distances");
+        }
+    }
+    // -0.0 is not negative.
+    v1::Event wire = Encode(*MakeTestMapTransaction());
+    Transaction(wire)->set_new_distances(0, -0.0);
+    detail::DistortionModelCache cache;
+    EXPECT_NO_THROW((void)detail::DecodeEvent(wire, cache));
 }
 
 // Truncated bytes and single flipped bits either fail to parse, throw
@@ -385,4 +417,34 @@ TEST(CodecValidationTest, TruncatedBytesNeverCrash) {
         attempt(flipped);
     }
     EXPECT_GT(parse_failures + rejected + decoded, 0);
+}
+
+// A MapTransaction whose new point range starts beyond the point slots of the
+// map it applies to would make the replica resize to that id (an allocation of
+// hundreds of GB for an id near 2^32): AtlasMirror rejects it before applying,
+// and the map is unchanged (CR-01).
+TEST(AtlasMirrorValidationTest, NewPointsBeyondTheSlotsAreRejected) {
+    remote_test::TransactionScript script;
+    remote::AtlasMirror mirror;
+    mirror.OnEvent(script.NewMap(1, 2, 10));
+    const auto slots = [&] { return mirror.atlas().map(map::MapId{1})->num_points(); };
+    ASSERT_EQ(slots(), 10u);
+
+    const auto hostile = [&](uint32_t start) {
+        auto transaction = std::make_shared<TestTransaction>(*script.AddPoints(1, 2));
+        transaction->new_points_start_id = map::MapPointId{start};
+        return transaction;
+    };
+    EXPECT_THROW(mirror.OnEvent(hostile(10 + 1000)), std::runtime_error);
+    EXPECT_THROW(mirror.OnEvent(hostile(0xFFFFFFF0u)), std::runtime_error);
+    EXPECT_EQ(slots(), 10u);
+    // Directly after the last slot is the normal case.
+    EXPECT_NO_THROW(mirror.OnEvent(hostile(10)));
+    EXPECT_EQ(slots(), 12u);
+
+    // A new map has no slots yet: its points start at 0.
+    auto new_map = std::make_shared<TestTransaction>(*script.NewMap(3, 1, 4));
+    new_map->new_points_start_id = map::MapPointId{5};
+    EXPECT_THROW(mirror.OnEvent(new_map), std::runtime_error);
+    EXPECT_EQ(mirror.atlas().map(map::MapId{3}), nullptr);
 }

@@ -57,7 +57,11 @@ public:
     void OnSnapshotBegin(uint64_t stream_position);
     // The snapshot is complete: the Atlas is the server's as of `stream_position`.
     void OnSnapshotEnd(uint64_t stream_position);
-    // Applies a MapTransaction; every other event type is ignored.
+    // Applies a MapTransaction; every other event type is ignored. Throws
+    // std::runtime_error, and applies nothing, for a MapTransaction whose new
+    // point range starts beyond the point slots its map has (a hostile or broken
+    // server: the replica would resize to that id); through MakeHandlers() the
+    // client then ends the stream with INTERNAL.
     void OnEvent(const events::EventPtr& event);
 
     // True between a snapshot's end and the next snapshot's begin.

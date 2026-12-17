@@ -1,16 +1,52 @@
 #include <voyahslam/remote/atlas_mirror.h>
 
 #include <atomic>
+#include <cstdint>
+#include <string>
 #include <utility>
 #include <voyahslam/events/map_transaction.h>
 #include <voyahslam/features/orb_feature_extractor.h>
 #include <voyahslam/tracking/atlas_replica.h>
 
+#include "decode_error.h"
+
 namespace voyahslam::remote {
 
 namespace {
+
 using Extractor = features::OrbFeatureExtractor;
+
+// Throws DecodeError when `transaction`'s new point range would start beyond the
+// point slots its map has when the points are added: the replica resizes its
+// point arrays to the range's end, so a hostile id near 2^32 would allocate
+// hundreds of GB. The bound follows the replica rule: a transaction the replica
+// ignores is not checked; a new map has no slots; a merge adds at most the
+// absorbed map's slots. A faithful stream never trips it: the Mapper appends
+// point ids and a snapshot sends every slot from 0.
+void CheckNewPointRange(const tracking::AtlasReplica<Extractor>& atlas,
+                        const events::MapTransaction<Extractor>& transaction) {
+    if (transaction.map_id.value == 0) return;  // no map: ignored by the replica
+    const auto* map = atlas.map(transaction.map_id);
+    if (map == nullptr && !transaction.new_map) return;  // unknown: ignored too
+    uint64_t slots = 0;
+    if (map != nullptr && !transaction.new_map) {
+        slots = map->num_points();
+        if (transaction.absorbed_map && *transaction.absorbed_map != transaction.map_id) {
+            if (const auto* absorbed = atlas.map(*transaction.absorbed_map)) {
+                slots += absorbed->num_points();
+            }
+        }
+    }
+    const uint64_t start = transaction.new_points_start_id.value;
+    if (start > slots) {
+        throw detail::DecodeError("MapTransaction.new_points_start_id: " + std::to_string(start) +
+                                  " is beyond the " + std::to_string(slots) +
+                                  " point slots of map " +
+                                  std::to_string(transaction.map_id.value));
+    }
 }
+
+}  // namespace
 
 struct AtlasMirror::Impl {
     tracking::AtlasReplica<Extractor> atlas;
@@ -39,7 +75,9 @@ void AtlasMirror::OnEvent(const events::EventPtr& event) {
     if (!event) return;
     const bool live = impl_->in_sync.load(std::memory_order_relaxed);
     if (event->type == events::EventType::MapTransaction) {
-        if (impl_->atlas.Apply(static_cast<const events::MapTransaction<Extractor>&>(*event))) {
+        const auto& transaction = static_cast<const events::MapTransaction<Extractor>&>(*event);
+        CheckNewPointRange(impl_->atlas, transaction);
+        if (impl_->atlas.Apply(transaction)) {
             ++impl_->num_applied;
         }
     }
