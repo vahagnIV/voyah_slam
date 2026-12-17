@@ -814,6 +814,43 @@ TEST(ImageStreamTest, EncodeOncePerImageKey) {
     levels.Stop();
 }
 
+// Stop() does not wait for a whole pass of the image worker (WR-04): a pass
+// takes up to 8 images and encodes each once per distinct client key, which for
+// large PNG images is many seconds. The worker looks at Stop() before every
+// encode, so at most the encode in progress finishes.
+TEST(ImageStreamTest, StopInterruptsAPassOfEncodes) {
+    remote::detail::ImageHub hub(remote::detail::ImageHubOptions{.intake_capacity = 8});
+    std::vector<std::shared_ptr<remote::detail::ImageSession>> sessions;
+    for (int level = 6; level <= 9; ++level) {  // four keys: four encodes per image
+        remote::detail::ImageSessionOptions options;
+        options.downscale = 1;
+        options.format = remote::ImageFormat::Png;
+        options.png_level = level;
+        sessions.push_back(hub.Register(options));
+    }
+    // Noise: slow to deflate.
+    images::Image<uint8_t, 3> noise(960, 540);
+    uint32_t state = 12345;
+    for (unsigned y = 0; y < noise.Height(); ++y) {
+        for (unsigned x = 0; x < noise.Width(); ++x) {
+            for (int c = 0; c < 3; ++c) {
+                state = state * 1664525u + 1013904223u;
+                noise.Set(y, x, c, static_cast<uint8_t>(state >> 24));
+            }
+        }
+    }
+    for (int i = 0; i < 8; ++i) hub.Publish(1.0 + i, remote::Camera::Left, noise);
+    ASSERT_EQ(hub.intake_depth(), 8u);
+
+    hub.Start();
+    ASSERT_TRUE(WaitUntil([&] { return hub.encodes_for_testing() >= 1; }));
+    const uint64_t at_stop = hub.encodes_for_testing();
+    hub.Stop();
+    // The encode in progress may finish (one more, one for the race of reading
+    // the count); the rest of the 32 encodes of the pass do not happen.
+    EXPECT_LE(hub.encodes_for_testing(), at_stop + 2);
+}
+
 // png_level 0..9 and jpeg_quality 1..100; anything else is refused before the
 // session is registered, whatever the format.
 TEST(ImageStreamTest, CodecOptionBoundsAreChecked) {

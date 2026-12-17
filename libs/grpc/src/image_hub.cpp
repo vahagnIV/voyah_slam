@@ -232,8 +232,14 @@ bool ImageHub::ProcessPending() {
         registration->wake.Notify();
     }
 
+    // Stop() is looked at before every image and every encode (WR-04): a pass
+    // of 8 large PNG images, each encoded once per client key, can take many
+    // seconds, and Stop() joins this thread. What is left is freed by Stop().
     Intake image;
-    for (uint32_t popped = 0; popped < kMaxImagesPerPass && intake_.try_dequeue(image); ++popped) {
+    for (uint32_t popped = 0; popped < kMaxImagesPerPass &&
+                              !stopped_.load(std::memory_order_acquire) &&
+                              intake_.try_dequeue(image);
+         ++popped) {
         did_work = true;
         intake_depth_.fetch_sub(1, std::memory_order_acq_rel);
         NoteTimestamp(image);
@@ -301,6 +307,7 @@ void ImageHub::FanOut(const Intake& image) {
                             options.format == ImageFormat::Jpeg ? options.jpeg_quality : 0};
         auto known = std::ranges::find(encoded, key, &Encoded::key);
         if (known == encoded.end()) {
+            if (stopped_.load(std::memory_order_acquire)) return;  // Stop() waits for us
             ImageMessagePtr message;
             try {
                 message = Encode(image.pixels, key, image.timestamp, image.camera, image.sequence);

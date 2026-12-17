@@ -1529,7 +1529,11 @@ event to its image.
   `moodycamel::ConcurrentQueue`s, wake signals and atomics, as everywhere in
   `voyah_grpc`. The worker pops the intake, and for each client whose camera
   filter and `every_nth` select the image it encodes once per distinct key into a
-  shared immutable `ImageMessage` and stores it in the client's camera slot.
+  shared immutable `ImageMessage` and stores it in the client's camera slot. It
+  takes up to 8 images per pass and looks at `Stop()` before every image and every
+  encode, so `Stop()` waits for at most the encode in progress, not for a pass of
+  up to 8 images times the client keys, many seconds for large PNG images (WR-04,
+  `ImageStreamTest.StopInterruptsAPassOfEncodes`).
 - **What `PublishImage` costs the app's thread (Pitfall 12).** With no image
   client connected it only increments the camera's sequence counter: no copy, no
   allocation (`ImageStreamTest.PublishWithoutClientsDoesNotCopy`). With one it
