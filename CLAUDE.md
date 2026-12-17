@@ -26,9 +26,9 @@ lower layer cannot include an upper one (DESIGN §7 "Library layout").
 
 Build and test (`cmake` from the CLion bundle or any CMake >= 3.23):
 - Debug: `cmake --build cmake-build-debug/build/Debug -j8`
-- Fast loop (957 unit tests in a default tree, 1094 in a with_grpc tree; about 10 s plus the build): `cmake --build cmake-build-debug/build/Debug --target check`
+- Fast loop (957 unit tests in a default tree, 1101 in a with_grpc tree; about 10 s plus the build): `cmake --build cmake-build-debug/build/Debug --target check`
 - Every test (end of a task, before a merge; about 150 s, the merge integration tests take most of it): `cmake --build cmake-build-debug/build/Debug --target check_all`
-  (1002 tests in a default tree, 1144 in a with_grpc tree; labels `unit` + `integration` + `vocabulary`). Both run in the Debug tree with `VOYAHSLAM_OPTIMIZE_TESTS=ON`
+  (1002 tests in a default tree, 1151 in a with_grpc tree; labels `unit` + `integration` + `vocabulary`). Both run in the Debug tree with `VOYAHSLAM_OPTIMIZE_TESTS=ON`
   (default: `-O2 -g`, asserts on); turn it off to step through code in a debugger.
 - Release: `cmake --build build/build/Release -j8` (apps in `examples/full_slam/`).
 - Tests, apps and tools are built only with `VOYAHSLAM_BUILD_TESTS` / `VOYAHSLAM_BUILD_EXAMPLES`
