@@ -1383,7 +1383,9 @@ Quality" (smoke table there).
       gets `OnCancel` and removes both.
 - [ ] **TLS and authentication** for the observer stream (deferred by the
       user, D-12): today it is loopback by default, with a warning for any
-      other address.
+      other address. Until then, review the phase's threat model again
+      (`/gsd-secure-phase`, `.planning/phases/03.2-grpc-event-observer/03.2-SECURITY.md`)
+      before any non-loopback deployment.
 - [ ] **Clients in other languages** (Python etc.): the `.proto`
       (`libs/grpc/proto`) allows them; none is built or tested.
 - [ ] **`SessionFanOutTest.RegistrationRacingProcessPending` is load

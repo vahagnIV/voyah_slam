@@ -45,11 +45,11 @@ Source: `../voyah_jni/docs/voyah_slam_ownership_audit.md` (TODO "Ownership audit
 
 Source: user decisions 2026-12-13, `.planning/phases/03.2-grpc-event-observer/03.2-CONTEXT.md`. First step of REMOTE-01 (one-way, SLAM to listeners); the snapshot on connect gives LATE-01 for this observer only.
 
-- [ ] **GRPC-01**: The gRPC event observer lives in a new optional library `voyah_grpc` (`libs/grpc`, namespace `voyahslam::remote`) behind the Conan option `with_grpc` (CMake `VOYAHSLAM_WITH_GRPC`), off by default. The core package and the android-arm64 build never depend on gRPC, protobuf, libpng or libjpeg-turbo; nothing in the four core libraries includes a `voyahslam/remote` header. Acceptance: `conan graph info` with default options lists none of those packages for `profiles/linux-gcc13` and for android-arm64, and lists them with `-o with_grpc=True`. *(D-11, D-20, D-21)*
-- [ ] **GRPC-02**: Every event type crosses as a protobuf message and the C++ client rebuilds the library's own event type equal to the original (round-trip tests for every type, both measurement variants); malformed wire data is rejected without undefined behaviour (the client never asserts on wire data). A server-streaming subscribe RPC only: nothing a client sends changes SLAM state; loopback by default, a warning for other addresses, a cap on concurrent clients. *(D-01, D-02, D-07, D-09, D-10, D-12, D-18)*
-- [ ] **GRPC-03**: A client that connects mid-run gets a full-map snapshot, then the live events with no gap and no duplicate; its rebuilt Atlas equals the Tracker's replica exactly, `PointReference::distance` included (only dead-slot contents and replica-private history are excluded). A client that falls behind is brought back in sync by a new snapshot instead of being disconnected; a slow client never stalls SLAM or other clients. LATE-01 for this observer only. *(D-03, D-04, D-05, D-06, D-18)*
-- [ ] **GRPC-04**: What is sent is configurable per client: events by type and by source group (Tracking, Mapping, LoopClosing, GlobalBA; `LoopRejected` is LoopClosing), payload options including a light map-and-poses stream; default is everything; several clients at once. Only a client that receives `MapTransaction`s gets a snapshot. *(D-07, D-08, D-08a, D-19)*
-- [ ] **GRPC-05**: Camera images: the app calls `PublishImage(timestamp, camera, image)` next to `Track()`; a second RPC `SubscribeImages` sends them latest-only per client and camera, every Nth image, with a box downscale (integer k, default 2), raw, PNG or JPEG encoded once per distinct option set on an image worker thread (never a SLAM thread); the client library decodes back to `images::Image` and finds the image of a frame by timestamp (bit-exact) and camera. *(D-13..D-17, D-22..D-24)*
+- [x] **GRPC-01**: The gRPC event observer lives in a new optional library `voyah_grpc` (`libs/grpc`, namespace `voyahslam::remote`) behind the Conan option `with_grpc` (CMake `VOYAHSLAM_WITH_GRPC`), off by default. The core package and the android-arm64 build never depend on gRPC, protobuf, libpng or libjpeg-turbo; nothing in the four core libraries includes a `voyahslam/remote` header. Acceptance: `conan graph info` with default options lists none of those packages for `profiles/linux-gcc13` and for android-arm64, and lists them with `-o with_grpc=True`. *(D-11, D-20, D-21)*
+- [x] **GRPC-02**: Every event type crosses as a protobuf message and the C++ client rebuilds the library's own event type equal to the original (round-trip tests for every type, both measurement variants); malformed wire data is rejected without undefined behaviour (the client never asserts on wire data). A server-streaming subscribe RPC only: nothing a client sends changes SLAM state; loopback by default, a warning for other addresses, a cap on concurrent clients. *(D-01, D-02, D-07, D-09, D-10, D-12, D-18)*
+- [x] **GRPC-03**: A client that connects mid-run gets a full-map snapshot, then the live events with no gap and no duplicate; its rebuilt Atlas equals the Tracker's replica exactly, `PointReference::distance` included (only dead-slot contents and replica-private history are excluded). A client that falls behind is brought back in sync by a new snapshot instead of being disconnected; a slow client never stalls SLAM or other clients. LATE-01 for this observer only. *(D-03, D-04, D-05, D-06, D-18)*
+- [x] **GRPC-04**: What is sent is configurable per client: events by type and by source group (Tracking, Mapping, LoopClosing, GlobalBA; `LoopRejected` is LoopClosing), payload options including a light map-and-poses stream; default is everything; several clients at once. Only a client that receives `MapTransaction`s gets a snapshot. *(D-07, D-08, D-08a, D-19)*
+- [x] **GRPC-05**: Camera images: the app calls `PublishImage(timestamp, camera, image)` next to `Track()`; a second RPC `SubscribeImages` sends them latest-only per client and camera, every Nth image, with a box downscale (integer k, default 2), raw, PNG or JPEG encoded once per distinct option set on an image worker thread (never a SLAM thread); the client library decodes back to `images::Image` and finds the image of a frame by timestamp (bit-exact) and camera. *(D-13..D-17, D-22..D-24)*
 
 ### Feature front-end and geometry (Phase 4)
 
@@ -112,11 +112,11 @@ None. All 33 requirements are mapped to phases. The remaining open items of `doc
 | GBA-01 | Phase 3 | Complete |
 | ATLAS-01 | Phase 3 | Complete |
 | MASK-01 | Phase 3.1 | Complete |
-| GRPC-01 | Phase 3.2 | Pending |
-| GRPC-02 | Phase 3.2 | Pending |
-| GRPC-03 | Phase 3.2 | Pending |
-| GRPC-04 | Phase 3.2 | Pending |
-| GRPC-05 | Phase 3.2 | Pending |
+| GRPC-01 | Phase 3.2 | Complete |
+| GRPC-02 | Phase 3.2 | Complete |
+| GRPC-03 | Phase 3.2 | Complete |
+| GRPC-04 | Phase 3.2 | Complete |
+| GRPC-05 | Phase 3.2 | Complete |
 | EXTR-01 | Phase 4 | Pending |
 | GEOM-01 | Phase 4 | Pending |
 | LAYR-01 | Phase 4 | Pending |
@@ -140,4 +140,4 @@ None. All 33 requirements are mapped to phases. The remaining open items of `doc
 
 ---
 *Requirements defined: 2026-10-12*
-*Last updated: 2026-12-16: GRPC-01..05 added for Phase 3.2 (gRPC event observer); 2026-12-04: MASK-01 added for Phase 3.1 (feature mask)*
+*Last updated: 2026-12-17: GRPC-01..05 complete (Phase 3.2 verified); 2026-12-16: GRPC-01..05 added for Phase 3.2 (gRPC event observer); 2026-12-04: MASK-01 added for Phase 3.1 (feature mask)*

@@ -1226,6 +1226,11 @@ and any number it does not know.
   stream with INTERNAL. A faithful stream never trips it: the Mapper appends point
   ids and a snapshot sends every slot from 0. A stream that lost transactions
   (`omit_snapshot` and a `Gap`) may trip it; such a mirror had already diverged.
+  Known residue (accepted 2026-12-17, docs/TODO.md "Re-review IN-01"): a hostile
+  stream that puts one frame id in two maps and then merges them reaches
+  `MapReplica`'s debug-only assert that an absorbed keyframe is new, so a client
+  built with asserts aborts (a release client keeps a stale entry). A real SLAM
+  never sends this; it is left until a client faces untrusted servers.
 - **Encoding errors**: an event with data that has no wire form (a distortion
   model class outside the three the library ships) is skipped and counted by the
   hub (`unencodable_events()`), never thrown into the observer thread.
