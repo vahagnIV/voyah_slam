@@ -108,6 +108,33 @@ TEST(ImageLookupTest, EvictsOldestPerCamera) {
                  std::invalid_argument);
 }
 
+// The images waiting for a consumer-thread call are bounded too (WR-03): with
+// nobody calling in, at most capacity_per_camera per camera wait, the oldest of
+// a camera is dropped and counted, and the newest are found once a call comes.
+TEST(ImageLookupTest, WaitingImagesAreBoundedPerCamera) {
+    ImageStore store(remote::ImageStoreOptions{.capacity_per_camera = 3});
+    for (int i = 0; i < 100; ++i) {
+        store.Add(MakeImage(100.0 + i, Camera::Left, static_cast<uint8_t>(i)));
+    }
+    store.Add(MakeImage(100.0, Camera::Right, 50));
+    store.Add(MakeImage(101.0, Camera::Right, 51));
+    EXPECT_EQ(store.dropped(), 97u);  // the Right camera has its own bound
+
+    EXPECT_EQ(store.Find(196.0, Camera::Left), nullptr);
+    for (int i = 97; i < 100; ++i) {
+        const ReceivedImage* image = store.Find(100.0 + i, Camera::Left);
+        ASSERT_NE(image, nullptr) << i;
+        EXPECT_EQ(Marker(image), i);
+    }
+    ASSERT_NE(store.Find(100.0, Camera::Right), nullptr);
+    ASSERT_NE(store.Find(101.0, Camera::Right), nullptr);
+
+    // A consumer that keeps up loses nothing at the intake.
+    store.Add(MakeImage(300.0, Camera::Left, 1));
+    ASSERT_NE(store.Find(300.0, Camera::Left), nullptr);
+    EXPECT_EQ(store.dropped(), 97u);
+}
+
 TEST(ImageLookupTest, FrameTrackedTrackingLostRelocalizedLookup) {
     ImageStore store;
     store.Add(MakeImage(11.25, Camera::Left, 1));

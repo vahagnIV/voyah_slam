@@ -5,6 +5,7 @@
 // or protobuf type appears here.
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <voyahslam/events/event_types.h>
@@ -67,7 +68,10 @@ public:
     ImageStore& operator=(const ImageStore&) = delete;
 
     // The image reader thread. Never blocks. An image with the timestamp and
-    // camera of one already held replaces it.
+    // camera of one already held replaces it. Until a consumer-thread call takes
+    // them, at most capacity_per_camera images of a camera wait; a newer one
+    // drops the oldest waiting image of its camera (counted in dropped()), so the
+    // store's memory stays bounded when the consumer does not call in.
     void Add(ReceivedImage&& image);
 
     // Consumer thread. Records the timestamp of every NewFrame of a
@@ -92,6 +96,11 @@ public:
     // nullptr also for a Frame Index() has not seen.
     [[nodiscard]] const ReceivedImage* ImageForFrame(map::FrameId frame,
                                                      Camera camera = Camera::Left);
+
+    // Any thread. Images Add() dropped because more than capacity_per_camera
+    // of their camera waited for a consumer-thread call (the oldest first), or
+    // because queuing failed to allocate.
+    [[nodiscard]] uint64_t dropped() const;
 
     // (query, match); each nullptr when not held.
     [[nodiscard]] std::pair<const ReceivedImage*, const ReceivedImage*> ImagesFor(

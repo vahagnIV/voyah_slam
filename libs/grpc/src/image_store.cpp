@@ -3,6 +3,7 @@
 #include <concurrentqueue.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <deque>
@@ -42,19 +43,47 @@ struct ImageStore::Impl {
         std::deque<uint64_t> order;  // oldest first
     };
 
+    // The images of one camera that Add() queued and no consumer-thread call
+    // took yet, and how many they are (WR-03).
+    struct Waiting {
+        moodycamel::ConcurrentQueue<ReceivedImage> queue;
+        std::atomic<size_t> depth{0};
+    };
+
+    // The image reader thread. At most capacity_per_camera images of a camera
+    // wait (Drain would keep no more of them): beyond that the oldest is dropped.
+    void Add(ReceivedImage&& image) {
+        Waiting& camera = waiting[CameraSlot(image.camera)];
+        if (!camera.queue.enqueue(std::move(image))) {  // allocation failure
+            dropped.fetch_add(1, std::memory_order_acq_rel);
+            return;
+        }
+        if (camera.depth.fetch_add(1, std::memory_order_acq_rel) + 1 > options.capacity_per_camera) {
+            ReceivedImage oldest;
+            if (camera.queue.try_dequeue(oldest)) {
+                camera.depth.fetch_sub(1, std::memory_order_acq_rel);
+                dropped.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
+    }
+
     // Takes what Add() queued. Consumer thread.
     void Drain() {
         ReceivedImage image;
-        while (pending.try_dequeue(image)) {
-            PerCamera& camera = cameras[CameraSlot(image.camera)];
-            const uint64_t key = KeyOf(image.timestamp);
-            const auto [slot, inserted] = camera.images.try_emplace(key);
-            slot->second = std::move(image);
-            if (!inserted) continue;  // a repeat replaces the image in place
-            camera.order.push_back(key);
-            while (camera.order.size() > options.capacity_per_camera) {
-                camera.images.erase(camera.order.front());
-                camera.order.pop_front();
+        for (size_t index = 0; index < kNumCameras; ++index) {
+            Waiting& queued = waiting[index];
+            PerCamera& camera = cameras[index];
+            while (queued.queue.try_dequeue(image)) {
+                queued.depth.fetch_sub(1, std::memory_order_acq_rel);
+                const uint64_t key = KeyOf(image.timestamp);
+                const auto [slot, inserted] = camera.images.try_emplace(key);
+                slot->second = std::move(image);
+                if (!inserted) continue;  // a repeat replaces the image in place
+                camera.order.push_back(key);
+                while (camera.order.size() > options.capacity_per_camera) {
+                    camera.images.erase(camera.order.front());
+                    camera.order.pop_front();
+                }
             }
         }
     }
@@ -73,7 +102,8 @@ struct ImageStore::Impl {
     }
 
     ImageStoreOptions options;
-    moodycamel::ConcurrentQueue<ReceivedImage> pending;
+    std::array<Waiting, kNumCameras> waiting;
+    std::atomic<uint64_t> dropped{0};
     std::array<PerCamera, kNumCameras> cameras;               // consumer thread only
     std::unordered_map<uint32_t, double> frame_timestamps;    // consumer thread only
 };
@@ -88,7 +118,7 @@ ImageStore::ImageStore(ImageStoreOptions options) {
 
 ImageStore::~ImageStore() = default;
 
-void ImageStore::Add(ReceivedImage&& image) { impl_->pending.enqueue(std::move(image)); }
+void ImageStore::Add(ReceivedImage&& image) { impl_->Add(std::move(image)); }
 
 void ImageStore::Index(const events::Event& event) {
     impl_->Drain();
@@ -136,6 +166,8 @@ const ReceivedImage* ImageStore::ImageForFrame(map::FrameId frame, Camera camera
     impl_->Drain();
     return impl_->LookupFrame(frame, camera);
 }
+
+uint64_t ImageStore::dropped() const { return impl_->dropped.load(std::memory_order_acquire); }
 
 std::pair<const ReceivedImage*, const ReceivedImage*> ImageStore::ImagesFor(
     const events::LoopRejected& event, Camera camera) {
