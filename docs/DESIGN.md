@@ -6354,9 +6354,9 @@ branch → review → merge to `master`. Update this document at the end.
   (137 cases, label `unit`) and `voyah_grpc_integration_tests` (5 cases, `GrpcObserverTest.*`, label `integration`);
   1094 - 137 = 957, 49 - 5 = 44, 1144 - 142 = 1002. Every other test binary is the same in both trees. The default-tree
   numbers are derived by this subtraction, not measured in a second tree.
-- Test suite after the Phase 3.2 code-review fixes (CR-01, WR-01 to WR-05): `voyah_grpc_tests` has 144 cases
-  (+7), so a with_grpc tree has 1151 tests (1101 `unit`, 49 `integration`, 1 `vocabulary`); the default tree is
-  unchanged at 1002 (957 `unit`): 1101 - 144 = 957, 1151 - 149 = 1002.
+- Test suite after the Phase 3.2 code-review fixes (CR-01, WR-01 to WR-05, and the fix check's WR-01 and IN-04):
+  `voyah_grpc_tests` has 146 cases (+9), so a with_grpc tree has 1153 tests (1103 `unit`, 49 `integration`,
+  1 `vocabulary`); the default tree is unchanged at 1002 (957 `unit`): 1103 - 146 = 957, 1153 - 151 = 1002.
 - Reference distance refresh (D-18), package version 0.12.0 (branch `fix/reference-distance`, before Phase 3.2; merge
   waits for the user's "merge and push"): the Mapper refreshes `PointReference::distance` with the normal and
   sends it in `MapTransaction` (`new_distances`, `updated_distances`); replicas take the sent value. Minor version:
