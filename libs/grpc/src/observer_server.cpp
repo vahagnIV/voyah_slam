@@ -245,7 +245,15 @@ void ObserverServer::Impl::Start() {
     images.Start();
     uint64_t seen_ticks = 0;
     observer_thread.Start([this, seen_ticks]() mutable {
-        const bool did_work = hub.ProcessPending(inbox);
+        bool did_work = false;
+        try {
+            did_work = hub.ProcessPending(inbox);
+        } catch (const std::exception& error) {
+            // The hub contains what an event or a snapshot copy throws; this is
+            // the last guard, so nothing ends the observer thread (and with it
+            // the process) from here. The next wake (at most one tick) retries.
+            log->error("ObserverServer: the observer thread caught: {}", error.what());
+        }
         const uint64_t ticks_now = ticks.load(std::memory_order_acquire);
         if (ticks_now != seen_ticks) {
             seen_ticks = ticks_now;

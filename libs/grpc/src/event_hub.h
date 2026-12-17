@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string_view>
 #include <vector>
 #include <voyahslam/events/async_observer.h>
 #include <voyahslam/events/wake_signal.h>
@@ -46,6 +47,11 @@ struct EventHubOptions {
     // Bytes one session's queue may hold (D-05). Inclusive; a message larger
     // than the bound is still accepted into an empty queue.
     uint64_t max_pending_bytes = uint64_t{128} << 20;
+    // A test hook, empty in production: called on the observer thread with
+    // "event" before each popped event is applied and encoded, and with "copy"
+    // before each copy of the replica for a snapshot. A test throws from it to
+    // check that the observer thread survives (WR-01).
+    std::function<void(std::string_view stage)> fault_for_testing;
 };
 
 // One client's stream, shared by the observer thread (producer) and one gRPC
@@ -204,8 +210,10 @@ public:
     [[nodiscard]] uint64_t dropped_messages() const {
         return dropped_messages_.load(std::memory_order_acquire);
     }
-    // Events popped that could not be encoded: a type without a codec, or data
-    // without a wire form (EncodeError). Stays 0 for the library's own events.
+    // Events popped that could not be encoded: a type without a codec, data
+    // without a wire form (EncodeError), or an exception while the event was
+    // applied or fanned out (the sessions of its type are then closed). Stays 0
+    // for the library's own events.
     [[nodiscard]] uint64_t unencodable_events() const {
         return unencodable_events_.load(std::memory_order_acquire);
     }
@@ -216,12 +224,19 @@ private:
     // the byte bound.
     void Deliver(EventSession& session, const MessagePtr& message, size_t bytes,
                  uint64_t position);
+    // Observer thread: a copy of the replica for a snapshot, or null (logged)
+    // when the copy throws or the replica missed a MapTransaction.
+    [[nodiscard]] std::shared_ptr<const SnapshotAtlas> CopyReplica();
 
     EventHubOptions options_;
     events::WakeSignal& observer_wake_;
     // The observer's own Atlas (D-04): every MapTransaction it popped, applied
     // by the replica rule. Observer thread only.
     SnapshotAtlas replica_;
+    // A MapTransaction threw before it reached the replica: the replica is no
+    // longer the source's Atlas, so no snapshot is taken from it any more.
+    // Observer thread only.
+    bool replica_failed_ = false;
     moodycamel::ConcurrentQueue<std::shared_ptr<EventSession>> registrations_;
     std::vector<std::shared_ptr<EventSession>> sessions_;  // observer thread only
     uint64_t position_ = 0;                                // observer thread only

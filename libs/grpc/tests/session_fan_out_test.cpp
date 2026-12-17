@@ -12,7 +12,10 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <random>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -568,4 +571,76 @@ TEST(SessionFanOutTest, SnapshotRespectsPayloadOptions) {
     }
     EXPECT_TRUE(full_has_images);
     EXPECT_EQ(light->snapshot_atlas->map_ids().size(), 1u);
+}
+
+// The observer thread never dies of an exception (WR-01): an event that throws
+// while it is applied or encoded (std::bad_alloc on a large map, for example)
+// is counted and the sessions that selected its type are closed, so none of
+// them misses it silently; every other session keeps its stream. The replica
+// missed a MapTransaction, so a later snapshot client is closed too instead of
+// getting a wrong map.
+TEST(SessionFanOutTest, ObserverSurvivesAnEventThatThrows) {
+    events::AsyncObserver inbox("ObserverSurvivesAnEventThatThrows");
+    int events_seen = 0;
+    remote::detail::EventHubOptions options{1000};
+    options.fault_for_testing = [&events_seen](std::string_view stage) {
+        if (stage == "event" && ++events_seen == 2) throw std::bad_alloc();
+    };
+    remote::detail::EventHub hub(options, inbox.wake_signal());
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(inbox);
+
+    remote::StreamOptions tracking_only;
+    tracking_only.types = {events::EventType::TrackingLost};
+    const auto mapping = hub.Register();
+    const auto tracking = hub.Register(tracking_only);
+    EXPECT_NO_THROW((void)hub.ProcessPending(inbox));
+
+    TransactionScript script;
+    source.Notify(remote_test::MakeTestTrackingLost());
+    source.Notify(script.NewMap(1, 2, 12));  // throws
+    source.Notify(remote_test::MakeTestTrackingLost());
+    EXPECT_NO_THROW(while (hub.ProcessPending(inbox)) {});
+    EXPECT_EQ(hub.stream_position(), 3u);
+    EXPECT_EQ(hub.unencodable_events(), 1u);
+    EXPECT_EQ(mapping->state.load(), remote::detail::EventSession::State::Closed);
+    EXPECT_EQ(tracking->state.load(), remote::detail::EventSession::State::Live);
+    EXPECT_EQ(Drain(*tracking).size(), 2u);
+
+    const auto late = hub.Register();
+    EXPECT_NO_THROW((void)hub.ProcessPending(inbox));
+    EXPECT_EQ(late->state.load(), remote::detail::EventSession::State::Closed);
+    EXPECT_EQ(late->snapshot.load(), nullptr);
+}
+
+// A copy of the replica that fails closes the sessions that wait for that
+// snapshot; the observer thread and the other sessions go on (WR-01).
+TEST(SessionFanOutTest, FailedSnapshotCopyClosesOnlyItsSessions) {
+    events::AsyncObserver inbox("FailedSnapshotCopyClosesOnlyItsSessions");
+    bool fail_copy = true;
+    remote::detail::EventHubOptions options{1000};
+    options.fault_for_testing = [&fail_copy](std::string_view stage) {
+        if (stage == "copy" && fail_copy) throw std::length_error("copy");
+    };
+    remote::detail::EventHub hub(options, inbox.wake_signal());
+    events::Observable source;
+    const events::Subscription subscription = source.ConnectAsync(inbox);
+
+    remote::StreamOptions tracking_only;
+    tracking_only.types = {events::EventType::TrackingLost};
+    const auto first = hub.Register();
+    const auto second = hub.Register();
+    const auto tracking = hub.Register(tracking_only);
+    EXPECT_NO_THROW((void)hub.ProcessPending(inbox));
+    EXPECT_EQ(first->state.load(), remote::detail::EventSession::State::Closed);
+    EXPECT_EQ(second->state.load(), remote::detail::EventSession::State::Closed);
+    EXPECT_EQ(tracking->state.load(), remote::detail::EventSession::State::Live);
+    EXPECT_EQ(hub.replica_copies_for_testing(), 0u);
+
+    // The replica itself is intact: the next client gets its snapshot.
+    fail_copy = false;
+    const auto third = hub.Register();
+    EXPECT_NO_THROW((void)hub.ProcessPending(inbox));
+    EXPECT_EQ(third->state.load(), remote::detail::EventSession::State::Snapshotting);
+    EXPECT_EQ(hub.replica_copies_for_testing(), 1u);
 }

@@ -70,8 +70,18 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
     // Admission happens here, between two whole events: the replica holds
     // exactly the first position_ events, and the session's queue starts with
     // event position_ + 1. One copy of the replica serves every session
-    // admitted in this batch.
+    // admitted in this batch. A copy that fails (or a replica that missed a
+    // transaction) closes the sessions that wait for it instead of taking the
+    // observer thread down (WR-01).
     std::shared_ptr<const SnapshotAtlas> batch_snapshot;
+    bool copy_failed = false;
+    const auto take_snapshot = [&]() -> std::shared_ptr<const SnapshotAtlas> {
+        if (!batch_snapshot && !copy_failed) {
+            batch_snapshot = CopyReplica();
+            copy_failed = !batch_snapshot;
+        }
+        return batch_snapshot;
+    };
     std::shared_ptr<EventSession> registration;
     while (registrations_.try_dequeue(registration)) {
         did_work = true;
@@ -79,9 +89,9 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             // Only a session that wants a snapshot costs a copy of the replica; one
             // that does not goes straight to Live and gets events k + 1 onward.
             const bool snapshot = registration->wants_snapshot;
-            if (snapshot && !batch_snapshot) {
-                batch_snapshot = std::make_shared<const SnapshotAtlas>(replica_);
-                replica_copies_.fetch_add(1, std::memory_order_acq_rel);
+            if (snapshot && !take_snapshot()) {
+                CloseSession(*registration);
+                continue;
             }
             if (snapshot) registration->snapshot.store(batch_snapshot, std::memory_order_relaxed);
             registration->join_position.store(position_, std::memory_order_relaxed);
@@ -109,9 +119,10 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             !session->ready_for_snapshot.load(std::memory_order_acquire)) {
             continue;
         }
-        if (!batch_snapshot) {
-            batch_snapshot = std::make_shared<const SnapshotAtlas>(replica_);
-            replica_copies_.fetch_add(1, std::memory_order_acq_rel);
+        did_work = true;
+        if (!take_snapshot()) {
+            CloseSession(*session);
+            continue;
         }
         session->snapshot.store(batch_snapshot, std::memory_order_relaxed);
         session->join_position.store(position_, std::memory_order_relaxed);
@@ -124,7 +135,6 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             session->snapshot.store(nullptr, std::memory_order_relaxed);  // it closed meanwhile
         }
         session->wake.Notify();
-        did_work = true;
     }
     batch_snapshot.reset();
 
@@ -135,32 +145,28 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         size_t bytes = 0;    // message->ByteSizeLong(), computed once
     };
     std::vector<Encoded> encoded;
-    events::EventPtr event;
-    for (uint32_t popped = 0; popped < options_.max_events_per_pass && inbox.TryPop(event);
-         ++popped) {
-        did_work = true;
-        const uint64_t position = ++position_;
-        const events::EventType type = event->type;
-        stream_position_.store(position, std::memory_order_release);
+    const auto wants = [](const EventSession& session, events::EventType type) {
+        if (!session.Selects(type)) return false;
+        const EventSession::State state = session.state.load(std::memory_order_acquire);
+        // A session waiting for its fresh snapshot gets nothing: the snapshot
+        // will cover this event.
+        return state != EventSession::State::Closed && state != EventSession::State::NeedsSnapshot;
+    };
+    // Applies one event to the replica and fans it out. `applied` tells the
+    // caller whether a MapTransaction reached the replica before a throw.
+    const auto fan_out = [&](const events::Event& event, uint64_t position, bool& applied) {
+        const events::EventType type = event.type;
+        if (options_.fault_for_testing) options_.fault_for_testing("event");
         if (type == events::EventType::MapTransaction) {
-            replica_.Apply(static_cast<const SnapshotTransaction&>(*event));
+            replica_.Apply(static_cast<const SnapshotTransaction&>(event));
+            applied = true;
         }
         if (!CanEncode(type)) {
             unencodable_events_.fetch_add(1, std::memory_order_acq_rel);
-            event.reset();
-            continue;
+            return;
         }
-        const auto wants = [type](const std::shared_ptr<EventSession>& session) {
-            if (!session->Selects(type)) return false;
-            const EventSession::State state = session->state.load(std::memory_order_acquire);
-            // A session waiting for its fresh snapshot gets nothing: the snapshot
-            // will cover this event.
-            return state != EventSession::State::Closed &&
-                   state != EventSession::State::NeedsSnapshot;
-        };
-        if (!std::ranges::any_of(sessions_, wants)) {
-            event.reset();
-            continue;
+        if (std::ranges::none_of(sessions_, [&](const auto& session) { return wants(*session, type); })) {
+            return;
         }
         // Encoded once per distinct payload key among the sessions that select
         // this type (a handful at most); every session with that key queues the
@@ -169,13 +175,13 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         encoded.clear();
         bool failed = false;
         for (const auto& session : sessions_) {
-            if (!wants(session)) continue;
+            if (!wants(*session, type)) continue;
             const PayloadKey& key = session->KeyOf(type);
             const auto known = std::ranges::find(encoded, key, &Encoded::key);
             if (known != encoded.end()) continue;
             auto message = std::make_shared<v1::ServerMessage>();
             try {
-                EncodeEvent(*event, position, key, *message->mutable_event());
+                EncodeEvent(event, position, key, *message->mutable_event());
                 const size_t bytes = message->ByteSizeLong();
                 encoded.push_back({key, std::move(message), bytes});
                 encodes_.fetch_add(1, std::memory_order_acq_rel);
@@ -188,19 +194,72 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
             }
         }
         if (failed) unencodable_events_.fetch_add(1, std::memory_order_acq_rel);
-        event.reset();
         for (const auto& session : sessions_) {
-            if (!wants(session)) continue;
+            if (!wants(*session, type)) continue;
             const auto found = std::ranges::find(encoded, session->KeyOf(type), &Encoded::key);
             if (found == encoded.end() || !found->message) continue;
             Deliver(*session, found->message, found->bytes, position);
         }
+    };
+
+    events::EventPtr event;
+    for (uint32_t popped = 0; popped < options_.max_events_per_pass && inbox.TryPop(event);
+         ++popped) {
+        did_work = true;
+        const uint64_t position = ++position_;
+        const events::EventType type = event->type;
+        stream_position_.store(position, std::memory_order_release);
+        bool applied = false;
+        try {
+            fan_out(*event, position, applied);
+        } catch (const std::exception& error) {
+            // An allocation failure on a large event, for example. The observer
+            // thread and every other client go on (D-01: the observer never
+            // affects SLAM); the clients of this type are closed rather than
+            // left to miss the event silently (D-05).
+            unencodable_events_.fetch_add(1, std::memory_order_acq_rel);
+            if (type == events::EventType::MapTransaction && !applied) replica_failed_ = true;
+            uint32_t closed = 0;
+            for (const auto& session : sessions_) {
+                if (session->Selects(type) &&
+                    session->state.load(std::memory_order_acquire) != EventSession::State::Closed) {
+                    CloseSession(*session);
+                    ++closed;
+                }
+            }
+            log_->error(
+                "ObserverServer: event type {} at stream position {} failed on the observer thread "
+                "({}); {} client(s) that selected it were closed",
+                static_cast<int>(type), position, error.what(), closed);
+        }
+        event.reset();
     }
 
     std::erase_if(sessions_, [](const std::shared_ptr<EventSession>& session) {
         return session->state.load(std::memory_order_acquire) == EventSession::State::Closed;
     });
     return did_work;
+}
+
+std::shared_ptr<const SnapshotAtlas> EventHub::CopyReplica() {
+    if (replica_failed_) {
+        log_->error(
+            "ObserverServer: the observer's Atlas missed a MapTransaction (see the error before): "
+            "a client that wants a snapshot is closed");
+        return nullptr;
+    }
+    try {
+        if (options_.fault_for_testing) options_.fault_for_testing("copy");
+        auto copy = std::make_shared<const SnapshotAtlas>(replica_);
+        replica_copies_.fetch_add(1, std::memory_order_acq_rel);
+        return copy;
+    } catch (const std::exception& error) {
+        log_->error(
+            "ObserverServer: copying the Atlas for a snapshot failed ({}); the clients waiting for "
+            "it are closed",
+            error.what());
+        return nullptr;
+    }
 }
 
 void EventHub::Deliver(EventSession& session, const MessagePtr& message, size_t bytes,
