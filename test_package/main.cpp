@@ -1,5 +1,7 @@
 // Consumer smoke test: a Brown-Conrady camera (voyah_common), a pose
 // optimization (voyah_algs, so g2o must link) and the umbrella's version.
+// A package built with with_grpc also starts and stops an ObserverServer
+// (voyahslam::voyah_grpc); VOYAHSLAM_TEST_GRPC is defined by the CMake file.
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -10,6 +12,9 @@
 #include <voyahslam/geometry/rigid_transformation.h>
 #include <voyahslam/optimization/pose_optimization.h>
 #include <voyahslam/voyahslam.h>
+#ifdef VOYAHSLAM_TEST_GRPC
+#include <voyahslam/remote/observer_server.h>
+#endif
 
 int main() {
     using namespace voyahslam;
@@ -37,5 +42,16 @@ int main() {
 
     std::printf("voyahslam %d.%d: unproject error %.2e, pose error %.2e, inliers %zu\n",
                 version_major(), version_minor(), ray_error, pose_error, result.num_inliers);
-    return (ray_error < 1e-6 && result.success && pose_error < 1e-4) ? 0 : 1;
+    bool ok = ray_error < 1e-6 && result.success && pose_error < 1e-4;
+
+#ifdef VOYAHSLAM_TEST_GRPC
+    // Default options: loopback with a port the operating system chooses.
+    remote::ObserverServer server;
+    server.Start();
+    const int port = server.port();
+    server.Stop();
+    std::printf("voyah_grpc: observer served on port %d\n", port);
+    ok = ok && port > 0;
+#endif
+    return ok ? 0 : 1;
 }

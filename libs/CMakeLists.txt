@@ -3,6 +3,12 @@ add_subdirectory(events)
 add_subdirectory(algs)
 add_subdirectory(slam)
 
+# Optional: the gRPC event observer and its client (not part of the umbrella
+# target or of the install list below).
+if(VOYAHSLAM_WITH_GRPC)
+    add_subdirectory(grpc)
+endif()
+
 # Shared test helpers (voyah_test_support), used by the libraries' tests.
 if(VOYAHSLAM_BUILD_TESTS)
     add_subdirectory(test_support)
@@ -22,9 +28,17 @@ target_link_libraries(voyahslam
 # libraries and the umbrella as voyahslam::<target>, their headers (each
 # include root merges into one include/voyahslam/ tree) and a CMake package
 # config. Conan consumers use the recipe's components instead (conanfile.py).
+# With VOYAHSLAM_WITH_GRPC the optional voyahslam::voyah_grpc is installed too
+# (never part of the umbrella voyahslam target; its generated protobuf headers
+# stay private).
 include(CMakePackageConfigHelpers)
 
 set(VOYAHSLAM_LIBRARIES voyah_common voyah_events voyah_algs voyah_slam)
+set(VOYAHSLAM_HEADER_DIRS common events algs slam)
+if(TARGET voyah_grpc)
+    list(APPEND VOYAHSLAM_LIBRARIES voyah_grpc)
+    list(APPEND VOYAHSLAM_HEADER_DIRS grpc)
+endif()
 # Shared builds: versioned sonames, and the installed libraries find each other
 # next to themselves (libvoyah_slam.so -> libvoyah_algs.so ...).
 set_target_properties(${VOYAHSLAM_LIBRARIES} PROPERTIES
@@ -40,7 +54,7 @@ install(TARGETS ${VOYAHSLAM_LIBRARIES} voyahslam
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-foreach(lib common events algs slam)
+foreach(lib ${VOYAHSLAM_HEADER_DIRS})
     install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/${lib}/include/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 endforeach()

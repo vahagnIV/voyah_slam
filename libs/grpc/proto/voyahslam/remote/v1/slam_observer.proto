@@ -1,0 +1,581 @@
+// Wire format of the voyahslam gRPC event observer (voyah_grpc, Phase 3.2).
+//
+// One-way: SLAM is the server, clients subscribe to a server-streaming RPC and
+// receive what SLAM publishes. Nothing a client sends changes SLAM state: the
+// only request is the schema version and what the client wants to receive
+// (StreamOptions).
+syntax = "proto3";
+
+package voyahslam.remote.v1;
+
+service SlamObserver {
+  // The event stream. The first message of every stream is Hello.
+  rpc Subscribe(SubscribeRequest) returns (stream ServerMessage);
+
+  // Camera images (D-14): a second server-streaming RPC, so the video never
+  // delays the ordered event stream. Lossy by design (D-15): a client that does
+  // not keep up gets the newest image of each camera and nothing else. There is
+  // no Hello, no snapshot and no resync; a stream carries ImageMessages only.
+  rpc SubscribeImages(ImageSubscribeRequest) returns (stream ImageMessage);
+}
+
+message SubscribeRequest {
+  // Must equal the server's schema version (Hello.schema_version), otherwise
+  // the call ends with INVALID_ARGUMENT.
+  uint32 schema_version = 1;
+  // What to send. Absent or all-default means everything: every event type, the
+  // full payload and the snapshot on connect (D-07).
+  StreamOptions options = 2;
+}
+
+// The event types a client can select. The numbers are this wire's own and never
+// mirror events::EventType (those moved twice): the codec maps them with
+// exhaustive switches.
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;
+  EVENT_KIND_MAP_TRANSACTION = 1;
+  EVENT_KIND_LOOP_DETECTED = 2;
+  EVENT_KIND_FRAME_TRACKED = 3;
+  EVENT_KIND_INITIALIZATION_MEASUREMENT = 4;
+  EVENT_KIND_GLOBAL_BA_FINISHED = 5;
+  EVENT_KIND_LOOP_REJECTED = 6;
+  EVENT_KIND_LOOP_CANDIDATES = 7;
+  EVENT_KIND_RELOCALIZED_IN_MAP = 8;
+  EVENT_KIND_TRACKING_LOST = 9;
+}
+
+// Named sets of event types: TRACKING = FrameTracked, TrackingLost,
+// InitializationMeasurement, RelocalizedInMap; MAPPING = MapTransaction;
+// LOOP_CLOSING = LoopDetected, LoopCandidates, LoopRejected; GLOBAL_BA =
+// GlobalBAFinished.
+enum SourceGroup {
+  SOURCE_GROUP_UNSPECIFIED = 0;
+  SOURCE_GROUP_TRACKING = 1;
+  SOURCE_GROUP_MAPPING = 2;
+  SOURCE_GROUP_LOOP_CLOSING = 3;
+  SOURCE_GROUP_GLOBAL_BA = 4;
+}
+
+// Negative-form flags, so that the proto3 zero value means "send everything".
+// kinds and groups are a union; both empty means every type. An unspecified or
+// unknown kind or group is refused with INVALID_ARGUMENT; duplicates are
+// accepted.
+message StreamOptions {
+  repeated EventKind kinds = 1;
+  repeated SourceGroup groups = 2;
+  bool omit_measurements = 3;
+  bool omit_descriptors = 4;
+  bool omit_bow = 5;
+  bool omit_observations = 6;
+  // Only meaningful for a client that selects MapTransaction.
+  bool omit_snapshot = 7;
+}
+
+message ServerMessage {
+  oneof payload {
+    Hello hello = 1;
+    SnapshotBegin snapshot_begin = 2;
+    Event event = 3;
+    SnapshotEnd snapshot_end = 4;
+    Gap gap = 5;
+  }
+}
+
+// A client that fell behind the server's byte bound (a server-side option the
+// client cannot raise) and does not get snapshots (it did not select
+// MapTransaction, or it omitted the snapshot) loses its queued messages and is
+// told so: this message replaces them in the stream. The messages that follow
+// are live again, from stream_position + 1 onward.
+// A client that selected MapTransaction is not sent a Gap: it is brought back
+// with a new SnapshotBegin instead (see SnapshotBegin).
+message Gap {
+  // Messages discarded, the one that overflowed the bound included.
+  uint64 dropped_messages = 1;
+  // The stream position of the last event the gap covers.
+  uint64 stream_position = 2;
+}
+
+// A client that connects mid-run (or falls behind) first gets the whole map as
+// ordinary Event messages (MapTransaction bodies, every one carrying
+// stream_position = k), wrapped in SnapshotBegin and SnapshotEnd. The map it
+// rebuilds from them is the observer's Atlas after exactly the first k events;
+// the live events that follow carry positions k + 1 onward, none missing and
+// none twice. A client resets what it holds of the map at SnapshotBegin.
+message SnapshotBegin {
+  uint64 stream_position = 1;
+  // Live maps in the snapshot.
+  uint32 num_maps = 2;
+}
+
+message SnapshotEnd {
+  uint64 stream_position = 1;
+  // The Event messages between SnapshotBegin and this message.
+  uint32 num_transactions = 2;
+}
+
+message Hello {
+  uint32 schema_version = 1;
+  string library_version = 2;
+  // ORB descriptor length in bytes (32 today); a later extractor may differ.
+  uint32 descriptor_size = 3;
+  // What this stream carries: the request's options with the groups expanded
+  // into kinds (sorted by number, no duplicates; every kind for a request
+  // without a selection) and omit_snapshot cleared when MapTransaction is not
+  // selected.
+  StreamOptions effective_options = 4;
+}
+
+message Event {
+  // Counts the events the server's observer popped from its inbox, starting at
+  // 1. For a client that receives every event type it increases by exactly 1
+  // per event.
+  uint64 stream_position = 1;
+  uint32 map_id = 2;
+  bool priority = 3;
+  // The numbers below never mirror events::EventType values (those moved
+  // twice): the codec maps every type with exhaustive switches, and a
+  // static_assert fails the build when EventType gains a value.
+  oneof body {
+    MapTransaction map_transaction = 10;
+    FrameTracked frame_tracked = 11;
+    TrackingLost tracking_lost = 12;
+    InitializationMeasurement initialization_measurement = 13;
+    RelocalizedInMap relocalized_in_map = 14;
+    LoopDetected loop_detected = 15;
+    LoopCandidates loop_candidates = 16;
+    LoopRejected loop_rejected = 17;
+    GlobalBAFinished global_ba_finished = 18;
+  }
+}
+
+message TrackingLost {
+  double timestamp = 1;
+  // "final" is a C++ keyword with special meaning, so the field is is_final.
+  bool is_final = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Shared value types. Doubles are always `double` (fixed64 on the wire): never
+// converted through float or text, so a client rebuilds the exact bits.
+// ---------------------------------------------------------------------------
+
+// Row-major, exactly 9 values.
+message Matrix33 {
+  repeated double values = 1;
+}
+
+message Vector3 {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+}
+
+// The rotation matrix as the library stores it (no quaternion conversion), so
+// a pose is bit-exact.
+message RigidTransform {
+  Matrix33 rotation = 1;
+  Vector3 translation = 2;
+}
+
+enum DistortionType {
+  DISTORTION_TYPE_UNSPECIFIED = 0;
+  DISTORTION_TYPE_PINHOLE = 1;         // no model (null in the library): no coefficients
+  DISTORTION_TYPE_DUMMY = 2;           // identity: no coefficients
+  DISTORTION_TYPE_BROWN_CONRADY = 3;   // k1, k2, p1, p2, k3
+  DISTORTION_TYPE_KANNALA_BRANDT = 4;  // k1, k2, k3, k4
+}
+
+message DistortionModel {
+  DistortionType type = 1;
+  repeated double coefficients = 2;
+}
+
+// The keypoints of one image: `count` features. Points are the distorted
+// pixels, interleaved x0, y0, x1, y1, ...; descriptors are 32 bytes per
+// feature, feature after feature; levels one byte per feature.
+message ImageFeatures {
+  uint32 count = 1;
+  repeated double distorted_points = 2;
+  repeated double strengths = 3;
+  repeated double angles = 4;
+  bytes descriptors = 5;
+  bytes levels = 6;
+  // The sender left the descriptors out (omit_descriptors): `descriptors` is
+  // empty and the receiver rebuilds zero descriptors for `count` features.
+  // Without this flag, empty descriptors for count > 0 are malformed.
+  bool descriptors_omitted = 7;
+}
+
+message MonocularMeasurement {
+  ImageFeatures features = 1;
+  Matrix33 k = 2;
+  DistortionModel distortion = 3;
+  double timestamp = 4;
+}
+
+message StereoRig {
+  Matrix33 k_left = 1;
+  Matrix33 k_right = 2;
+  RigidTransform t_rl = 3;
+  double baseline = 4;
+  DistortionModel distortion_left = 5;
+  DistortionModel distortion_right = 6;
+}
+
+// Both images with the rig; the capture time is the left one's, and the right
+// message carries the same value. The K and distortion of the two image messages
+// repeat the rig's for readers that want them there; a decoder takes both from
+// the rig. With stereo_matched, depths and right_indices
+// hold one entry per left feature (-1 = none); otherwise both are empty.
+message BinocularMeasurement {
+  MonocularMeasurement left = 1;
+  MonocularMeasurement right = 2;
+  StereoRig rig = 3;
+  bool stereo_matched = 4;
+  repeated double depths = 5;
+  repeated sint32 right_indices = 6;
+}
+
+// What a measurement without its features looks like, for streams that leave the
+// images out (omit_measurements): the receiver rebuilds a measurement of the
+// same kind (monocular or binocular) with this timestamp and zero features. A
+// measurement is never absent: the replica asserts on a null one.
+message MeasurementStub {
+  double timestamp = 1;
+  bool binocular = 2;
+}
+
+message Measurement {
+  oneof variant {
+    MonocularMeasurement monocular = 1;
+    BinocularMeasurement binocular = 2;
+    MeasurementStub stub = 3;
+  }
+}
+
+// BoW data of a Frame's descriptors: words[i] has weight weights[i].
+message BowVector {
+  repeated uint32 words = 1;
+  repeated double weights = 2;
+}
+
+message FeatureVector {
+  repeated uint32 nodes = 1;
+  repeated uint32 offsets = 2;
+  repeated uint32 features = 3;
+}
+
+// Three values per point, point after point (x0, y0, z0, x1, ...).
+message PointColumns {
+  repeated double values = 1;
+}
+
+// ---------------------------------------------------------------------------
+// MapTransaction
+// ---------------------------------------------------------------------------
+
+message NewFrame {
+  uint32 id = 1;
+  RigidTransform t_cw = 2;
+  Measurement measurement = 3;
+  // The Frame's timestamp (the left camera's for a binocular measurement),
+  // explicit so it survives a measurement stripped to a stub. A decoder
+  // rejects a value that differs from the measurement's own, bit for bit.
+  double timestamp = 4;
+  repeated uint32 observed_features = 5;
+  repeated uint32 observed_points = 6;
+  BowVector bow = 7;
+  FeatureVector features = 8;
+  optional uint32 parent = 9;
+}
+
+message TransactionObservation {
+  uint32 frame = 1;
+  uint32 feature = 2;
+  uint32 point = 3;
+  double depth = 4;
+  sint32 right_index = 5;
+}
+
+message RemovedObservation {
+  uint32 frame = 1;
+  uint32 point = 2;
+}
+
+message ReplacedPoint {
+  uint32 loser = 1;
+  uint32 winner = 2;
+}
+
+message FramePair {
+  uint32 first = 1;
+  uint32 second = 2;
+}
+
+message FramePose {
+  uint32 frame = 1;
+  RigidTransform t_cw = 2;
+}
+
+// Every part may be empty; every repeated field keeps the producer's order.
+// The numbers follow the C++ struct's field order.
+message MapTransaction {
+  bool new_map = 1;
+  optional uint32 start_frame = 2;
+  repeated NewFrame added_frames = 3;
+  uint32 new_points_start_id = 4;
+  // New points: the columns hold the same number of points (positions and
+  // normals 3 values each, distances 1, descriptors 32 bytes each).
+  PointColumns new_positions = 5;
+  PointColumns new_normals = 6;
+  repeated double new_distances = 7;
+  bytes new_descriptors = 8;
+  repeated TransactionObservation added_observations = 9;
+  // Updated points: updated_ids[i] takes entry i of every column.
+  repeated uint32 updated_ids = 10;
+  PointColumns updated_positions = 11;
+  PointColumns updated_normals = 12;
+  repeated double updated_distances = 13;
+  bytes updated_descriptors = 14;
+  repeated RemovedObservation removed_observations = 15;
+  repeated ReplacedPoint replaced_points = 16;
+  repeated uint32 removed_points = 17;
+  repeated FramePose updated_poses = 18;
+  repeated uint32 removed_frames = 19;
+  repeated FramePair parent_changes = 20;
+  repeated FramePair added_loop_edges = 21;
+  uint32 map_epoch = 22;
+  optional uint32 active_map = 23;
+  repeated uint32 removed_maps = 24;
+  optional uint32 absorbed_map = 25;
+  // The sender left the map-point descriptors out (omit_descriptors):
+  // new_descriptors and updated_descriptors are empty and the receiver rebuilds
+  // zero descriptors for the new and updated points.
+  bool descriptors_omitted = 26;
+}
+
+// ---------------------------------------------------------------------------
+// The other events
+// ---------------------------------------------------------------------------
+
+enum TrackingStage {
+  TRACKING_STAGE_UNSPECIFIED = 0;
+  TRACKING_STAGE_MOTION_MODEL = 1;
+  TRACKING_STAGE_ZERO_MOTION = 2;
+  TRACKING_STAGE_REFERENCE_FRAME = 3;
+  TRACKING_STAGE_RELOCALIZATION = 4;
+}
+
+message FrameTracked {
+  double timestamp = 1;
+  RigidTransform pose = 2;
+  Measurement measurement = 3;
+  repeated uint32 observed_features = 4;
+  repeated uint32 observed_points = 5;
+  repeated uint32 visible_points = 6;
+  optional uint32 reference_frame_id = 7;
+  repeated uint32 local_frames = 8;
+  TrackingStage stage = 9;
+  uint32 num_matches = 10;
+  uint32 num_inliers = 11;
+  bool urgent = 12;
+  uint32 map_epoch = 13;
+}
+
+message InitializationMeasurement {
+  Measurement measurement = 1;
+}
+
+message RelocalizedInMap {
+  uint32 target_map = 1;
+  uint32 frame = 2;
+  double timestamp = 3;
+  uint32 num_inliers = 4;
+}
+
+// x_query = scale * rotation * x_match + translation.
+message Sim3 {
+  double scale = 1;
+  Matrix33 rotation = 2;
+  Vector3 translation = 3;
+}
+
+message PointPair {
+  uint32 first = 1;
+  uint32 second = 2;
+}
+
+message LoopDetected {
+  uint32 query_map_id = 1;
+  uint32 match_map_id = 2;
+  uint32 query_frame = 3;
+  uint32 match_frame = 4;
+  Sim3 s_query_match = 5;
+  repeated PointPair matched_points = 6;
+}
+
+enum LoopKind {
+  LOOP_KIND_UNSPECIFIED = 0;
+  LOOP_KIND_LOOP = 1;
+  LOOP_KIND_MERGE = 2;
+}
+
+enum LoopCandidateSite {
+  LOOP_CANDIDATE_SITE_UNSPECIFIED = 0;
+  LOOP_CANDIDATE_SITE_CANDIDATE = 1;
+  LOOP_CANDIDATE_SITE_COVISIBLE_CONFIRMATION = 2;
+  LOOP_CANDIDATE_SITE_REFINEMENT = 3;
+}
+
+// The first gate that rejected a record; LOOP_GATE_NONE if it passed every gate
+// it met.
+enum LoopGate {
+  LOOP_GATE_UNSPECIFIED = 0;
+  LOOP_GATE_NONE = 1;
+  LOOP_GATE_NEAR_QUERY = 2;
+  LOOP_GATE_BOW_MATCHES = 3;
+  LOOP_GATE_RANSAC = 4;
+  LOOP_GATE_COARSE_PROJECTION = 5;
+  LOOP_GATE_OPTIMIZED = 6;
+  LOOP_GATE_PROJECTION = 7;
+  LOOP_GATE_DRIFT = 8;
+  LOOP_GATE_NORMALS = 9;
+}
+
+message LoopCandidateRecord {
+  uint32 match_map_id = 1;
+  uint32 match_frame = 2;
+  double match_timestamp = 3;
+  uint32 confirming_frame = 4;
+  LoopKind kind = 5;
+  LoopCandidateSite site = 6;
+  LoopGate rejected_by = 7;
+  uint32 bow_matches = 8;
+  uint32 ransac_inliers = 9;
+  uint32 coarse_projection = 10;
+  uint32 optimized_inliers = 11;
+  uint32 projection_matches = 12;
+  uint32 normal_pairs = 13;
+  double normal_disagreement = 14;
+  bool has_drift = 15;
+  double rotation_rad = 16;
+  double translation = 17;
+  double log_scale = 18;
+  double map_distance = 19;
+  double claimed_distance = 20;
+  double path_length = 21;
+  double median_spacing = 22;
+  uint32 path_frames = 23;
+  double sim3_scale = 24;
+}
+
+message LoopCandidates {
+  uint32 query_map_id = 1;
+  uint32 query_frame = 2;
+  double query_timestamp = 3;
+  repeated LoopCandidateRecord records = 4;
+}
+
+enum LoopRejectionReason {
+  LOOP_REJECTION_REASON_UNSPECIFIED = 0;
+  LOOP_REJECTION_REASON_OUTLIER_SHARE = 1;
+  LOOP_REJECTION_REASON_TOO_FEW_OBSERVATIONS = 2;
+  LOOP_REJECTION_REASON_EVALUATION_FAILED = 3;
+  LOOP_REJECTION_REASON_DRY_RUN = 4;
+}
+
+message LoopRejected {
+  uint32 query_map_id = 1;
+  uint32 match_map_id = 2;
+  uint32 query_frame = 3;
+  uint32 match_frame = 4;
+  double query_timestamp = 5;
+  double match_timestamp = 6;
+  LoopKind kind = 7;
+  LoopRejectionReason reason = 8;
+  double outlier_share = 9;
+  double outlier_share_before = 10;
+  double max_outlier_share = 11;
+  uint32 num_observations = 12;
+  bool evaluated = 13;
+}
+
+message PointPosition {
+  uint32 point = 1;
+  Vector3 position = 2;
+}
+
+message GlobalBAFinished {
+  uint32 map_epoch = 1;
+  repeated FramePose frame_poses = 2;
+  repeated PointPosition point_positions = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Camera images (D-13 to D-17, D-22 to D-24)
+// ---------------------------------------------------------------------------
+
+enum Camera {
+  CAMERA_UNSPECIFIED = 0;
+  CAMERA_LEFT = 1;
+  CAMERA_RIGHT = 2;
+}
+
+enum ImageFormat {
+  // In a request: the default, RAW. The server never writes it.
+  IMAGE_FORMAT_UNSPECIFIED = 0;
+  IMAGE_FORMAT_RAW = 1;
+  IMAGE_FORMAT_PNG = 2;
+  IMAGE_FORMAT_JPEG = 3;
+}
+
+// What one image client wants. The request is the only thing a client sends.
+message ImageStreamOptions {
+  // Empty: every camera. An unspecified or unknown camera is refused with
+  // INVALID_ARGUMENT.
+  repeated Camera cameras = 1;
+  // Every Nth image of a camera, by the server's per-camera sequence
+  // (sequence % N == 0, a phase that does not depend on when the client joined).
+  // 0 and 1 mean every image.
+  uint32 every_nth = 2;
+  // Integer box-average factor, 1 (full resolution) to 16 (D-24). Unset: 2.
+  optional uint32 downscale = 3;
+  ImageFormat format = 4;
+  // PNG compression level and JPEG quality; validated and used by the PNG and
+  // JPEG formats.
+  optional uint32 png_level = 5;
+  optional uint32 jpeg_quality = 6;
+}
+
+message ImageSubscribeRequest {
+  // Must equal the server's schema version, otherwise INVALID_ARGUMENT.
+  uint32 schema_version = 1;
+  ImageStreamOptions options = 2;
+}
+
+// One camera image. It carries no per-client field, so one encoded message
+// serves every client with the same options. A client derives how many images
+// it skipped per camera from the gaps of `sequence` and `every_nth`.
+message ImageMessage {
+  // The app's own timestamp, bit-exact (D-17); (timestamp, camera) is the
+  // image's identity.
+  double timestamp = 1;
+  Camera camera = 2;
+  ImageFormat format = 3;
+  // Size of the image in `data` (after the downscale).
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 channels = 6;  // 1 (gray) or 3 (RGB, interleaved)
+  // Size of the image the app published.
+  uint32 source_width = 7;
+  uint32 source_height = 8;
+  // The server's per-camera count of PublishImage calls before this one (the
+  // first image of a camera is 0). Message-scoped: it counts and phases the
+  // stream, it is not an identity to match events with.
+  uint64 sequence = 9;
+  // The box factor actually applied: min(requested, source_width, source_height).
+  uint32 downscale = 10;
+  uint32 every_nth = 11;
+  // RAW: width * height * channels bytes, row-major interleaved.
+  bytes data = 12;
+}

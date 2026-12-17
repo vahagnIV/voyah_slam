@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -92,6 +93,12 @@ struct Options {
     // and discarded (MapperOptions::loop.dry_run); changes nothing without loop
     // closing.
     bool loop_dry_run = false;
+    // Serve a read-only gRPC observer stream on this address (needs a with_grpc
+    // build); empty: off. The strings are only parsed here, the apps own the server.
+    std::string grpc_address;
+    // Seconds the observer keeps serving after playback, so a client can finish
+    // reading (0: stop at once).
+    double grpc_linger_seconds = 0.0;
 };
 
 // True if the key returned by voyahviz::ImageWindow::WaitKey() asks to quit.
@@ -125,6 +132,21 @@ inline std::optional<size_t> ParseCount(const std::string& text) {
     }
 }
 
+// A non-negative number of seconds: the whole text must be a finite number, zero allowed;
+// nullopt for anything else (a sign, trailing text, NaN, infinity).
+inline std::optional<double> ParseSeconds(const std::string& text) {
+    if (text.empty()) return std::nullopt;
+    size_t used = 0;
+    double value = 0.0;
+    try {
+        value = std::stod(text, &used);
+    } catch (const std::exception&) {
+        return std::nullopt;  // not a number, or out of range
+    }
+    if (used != text.size() || !std::isfinite(value) || value < 0.0) return std::nullopt;
+    return value;
+}
+
 // A time budget in seconds: the whole text must be a number above zero ("10s" and "0" are
 // rejected; "inf" is accepted and means unbounded); nullopt for anything else, NaN included.
 inline std::optional<double> ParseTimeBudget(const std::string& text) {
@@ -144,14 +166,14 @@ inline std::optional<double> ParseTimeBudget(const std::string& text) {
 //                  [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]
 //                  [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]
 //                  [--max_old_maps=N] [--reloc_max_candidates=N] [--pnp_solver=p3p|mlpnp]
-//                  [--loop_csv <file>] [--loop_dry_run]
+//                  [--loop_csv <file>] [--loop_dry_run] [--grpc=ADDRESS] [--grpc_linger=S]
 inline Options ParseOptions(int argc, char** argv) {
     auto usage = [argv]() {
         std::cerr << "Usage: " << argv[0] << " <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]"
                   << " [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]"
                   << " [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]"
                   << " [--max_old_maps=N] [--reloc_max_candidates=N] [--pnp_solver=p3p|mlpnp]"
-                  << " [--loop_csv <file>] [--loop_dry_run]\n"
+                  << " [--loop_csv <file>] [--loop_dry_run] [--grpc=ADDRESS] [--grpc_linger=S]\n"
                   << "  --rate=R                  playback speed (1 = real time, 0 = as fast as possible)\n"
                   << "  --max-frames=N            stop after N frames\n"
                   << "  --show                    show frames with keypoints (q / Esc to quit)\n"
@@ -172,7 +194,10 @@ inline Options ParseOptions(int argc, char** argv) {
                   << " (default: the library's, p3p)\n"
                   << "  --loop_csv <file>         write loop candidates, detections and rejections (CSV; needs --loop_closing)\n"
                   << "  --loop_dry_run            measurement mode: attempt every loop and merge correction, measure,"
-                  << " discard (needs --loop_closing)\n";
+                  << " discard (needs --loop_closing)\n"
+                  << "  --grpc=ADDRESS            serve a read-only gRPC observer stream on ADDRESS (e.g. 127.0.0.1:50051;"
+                  << " needs a with_grpc build; no TLS or authentication: keep it on loopback or a trusted network)\n"
+                  << "  --grpc_linger=S           keep the observer serving S seconds after playback (default 0)\n";
         std::exit(EXIT_FAILURE);
     };
     Options options;
@@ -213,6 +238,13 @@ inline Options ParseOptions(int argc, char** argv) {
                 ParseFrameRange(arg == "--drop_frames" ? argv[++i] : arg.substr(14));
             if (!range) usage();
             options.drop_frames.push_back(*range);
+        } else if (arg.rfind("--grpc=", 0) == 0) {
+            options.grpc_address = arg.substr(7);
+            if (options.grpc_address.empty()) usage();
+        } else if (arg.rfind("--grpc_linger=", 0) == 0) {
+            const std::optional<double> seconds = ParseSeconds(arg.substr(14));
+            if (!seconds) usage();  // not a number, trailing text, or negative
+            options.grpc_linger_seconds = *seconds;
         } else if (arg == "--keep_lost_maps") {
             options.keep_lost_maps = true;
         } else if (arg.rfind("--max_old_maps=", 0) == 0) {

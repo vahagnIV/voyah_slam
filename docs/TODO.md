@@ -753,10 +753,15 @@ BA" (smoke table there).
 - [ ] **Late joining:** a component that starts mid-run (a GlobalBA or
       LoopCloser switched on later, or a remote one) needs a full-map
       snapshot to build its replica. Today components exist from the start
-      or not at all (user decision).
+      or not at all (user decision). Phase 3.2 gives late joining to the gRPC
+      observer's clients only (a snapshot on connect); SLAM's own components
+      are unchanged, so this stays open.
 - [ ] **Serialization and a gRPC transport** for pluggable components: the
       events are plain data (`GlobalBAFinished`, `LoopDetected`,
-      `MapTransaction`) but nothing serializes them yet.
+      `MapTransaction`). **In progress, Phase 3.2 (2026-12-13):** the one-way
+      gRPC observer (`voyah_grpc`, DESIGN "gRPC Event Observer") serializes
+      the events to listeners; pluggable remote components that publish back
+      into SLAM remain open.
 - [ ] **Memory, about 1 MB per Frame:** stereo corridor1 peaked at 1.7 GB with
       1780 Frames and 113k points. The 2026-10-10 global-BA smoke measured
       2.28 / 2.33 GB without global BA (1649 / 1709 Frames, about 101k / 106k
@@ -1363,11 +1368,112 @@ Quality" (smoke table there).
     new Frame's pose. Frame culling is aggressive on the synthetic mono unit
     sequences (about 3 Frames remain).
 
+## gRPC observer (Phase 3.2, 2026-12-13)
+
+- [ ] **A lighter client-only library** (user decision D-20): `voyah_grpc`
+      holds the server and the client, so a viewer-only machine that links the
+      client also links `voyah_slam` and, through `voyah_algs`, g2o (the server
+      side needs `AtlasReplica`). Split a `voyah_grpc_client` without them when
+      a viewer-only machine matters.
+- [ ] **Move the server to the gRPC callback API** if clients ever number in
+      the hundreds. Phase 3.2 uses the synchronous API (one handler thread per
+      stream, at most `max_clients` = 8), which has no cancel callback: an idle
+      stream whose client left is noticed within about 100 ms by a ticker, and
+      a blocked `Write` only by keepalive (30 s / 10 s). A `ServerWriteReactor`
+      gets `OnCancel` and removes both.
+- [ ] **TLS and authentication** for the observer stream (deferred by the
+      user, D-12): today it is loopback by default, with a warning for any
+      other address. Until then, review the phase's threat model again
+      (`/gsd-secure-phase`, `.planning/phases/03.2-grpc-event-observer/03.2-SECURITY.md`)
+      before any non-loopback deployment.
+- [ ] **Clients in other languages** (Python etc.): the `.proto`
+      (`libs/grpc/proto`) allows them; none is built or tested.
+- [ ] **`SessionFanOutTest.RegistrationRacingProcessPending` is load
+      sensitive** (found 2026-12-16 in plan 03.2-05, not caused by it): under
+      eight parallel test processes its last assertion (the clients joined at
+      more than one position) failed once in 240 runs, because a starved
+      registrar thread can join every client after the stream ended. Make the
+      joins wait for the observer to pass each target by a handshake rather
+      than by `yield()` polling.
+- [ ] **Rate-limit the overflow warning** (plan 03.2-05): every overflow of a
+      slow client logs one warning from the observer thread, so a client that
+      never keeps up and gets Gaps logs about once per bound's worth of
+      messages. Fine at the 128 MiB default; a small bound floods the log.
+- [ ] **Image sequence-number fallback** (D-17, plan 03.2-10): clients find
+      the image of an event by `(timestamp, camera)`. Only if real use shows
+      duplicate or jittery timestamps from a camera driver, add an explicit
+      image sequence number through the measurement and the events (the server
+      already warns once per distinct repeated timestamp).
+- [ ] **Send a shared measurement once and reference it** (D-09, RESEARCH
+      Pitfall 9): measurements cross by value wherever they appear, so a
+      keyframe's measurement crosses twice today (`FrameTracked`, then the
+      keyframe in `MapTransaction`). Reference an earlier copy instead if the
+      stream's bandwidth ever matters.
+- [ ] **Run `SessionFanOutTest` and `SessionOverflowTest` under TSan** (RESEARCH
+      Pitfall 7): they are transport-agnostic (no sockets, no gRPC), so a TSan
+      build could compile just the hub and its tests without enabling `with_grpc`
+      there (the Conan gRPC stack is not instrumented).
+- [ ] **A viewer app feeding `SceneState` from `ObserverClient`** (D-10: no
+      viewer in Phase 3.2): the events and the `AtlasMirror` are there; an app
+      that draws them (the remote counterpart of `MapViewer`) is not built.
+- [ ] **`ObserverServer::Stop()` takes about 1 s whenever a stalled client is
+      attached** (2026-12-16, plan 03.2-08 measurement, inside the 3 s bar of
+      `StalledStreamsDelayNothing`): the cause was not investigated; possibly the
+      one second shutdown deadline of the gRPC server waiting for the blocked
+      `Write`, to be checked before tightening it.
+
+## Phase 3.2 code review findings deferred (2026-12-17, `.planning/phases/03.2-grpc-event-observer/03.2-REVIEW.md`)
+
+The Info findings of the Phase 3.2 code review. CR-01 and WR-01 to WR-05 were fixed before the
+0.12.1 release.
+
+- [ ] IN-01: `AtlasMirror` does not flag a `Gap` on an `omit_snapshot` stream: it keeps applying
+      later transactions on a map that lost some, `in_sync()` is never true there and
+      `stream_position()` never advances. Since the CR-01 fix such a diverged mirror may also end
+      the stream with a bound error. Suggested fix: mark the mirror as possibly diverged on
+      `on_gap` (a `gap_seen()` flag) and document the no-snapshot behavior.
+- [ ] IN-02: the client does not validate `Hello` (`observer_client.cpp`): a server with another
+      descriptor size shows up later as a confusing per-event decode error, and a stream whose
+      first message is not `Hello` is accepted. Suggested fix: end the stream with a clear
+      message on a `schema_version` or `descriptor_size` mismatch, or a missing `Hello`.
+- [ ] IN-03: `DistortionModelCache` (`measurement_codec.cpp`) grows without bound when a hostile
+      server sends a fresh distortion model per frame. Suggested fix: cap it (for example 256
+      models) and fail the stream beyond that.
+- [ ] IN-04: with `with_grpc=True`, the Conan umbrella `voyahslam::voyahslam` aggregates
+      `voyah_grpc` too (so gRPC, protobuf, libpng and libjpeg-turbo), contradicting the CMake
+      config comment "not part of the umbrella". The default package is unaffected. Suggested
+      fix: set the umbrella's components explicitly to the four core ones, or correct the comment.
+- [ ] IN-05: the full_slam apps print a nonsense host for `unix:` or colon-less `--grpc`
+      addresses (`substr(0, rfind(':'))`). Suggested fix: print the address as given when it has
+      no `host:port` shape.
+- [ ] IN-06: `ObserverServer` `Impl::Start()` leaves the lifecycle in `Starting` (port bound,
+      ticker running) when a step after `BuildAndStart` throws, so a retry throws "called twice";
+      `Stop()` and the destructor still clean up. Suggested fix: on failure, stop what started and
+      revert to `Created` before rethrowing.
+- [ ] IN-07: `ImageStreamTest.PublishNeverBlocks` asserts a 2 s wall-clock bound that a loaded
+      machine can miss under `check_all`. Suggested fix: raise it to about 20 s or drop it; the
+      structural assertions are the meaningful ones.
+
+Info findings of the re-review of those fixes (`03.2-REVIEW-FIX-CHECK.md`, 2026-12-17):
+
+- [ ] Re-review IN-01: a hostile merge can still hit a debug-only assert in `MapReplica`
+      (`!keyframes_.contains(id)`) when two maps carry the same frame id; the same kind of gap
+      as the NaN distances of CR-01. Suggested fix: check frame ids of an absorbed map in
+      `AtlasMirror` before applying.
+- [ ] Re-review IN-02: `AtlasMirror` rejects `new_map` for a removed map id, which the replica
+      would ignore, contradicting its own comment. Harmless; align the check with the replica.
+- [ ] Re-review IN-03: no test covers the merge part of the CR-01 bound in `AtlasMirror`.
+- [ ] Re-review IN-05: `WakeSessions` does not wake registrations deferred by snapshot-copy
+      spacing, so a client that left while waiting is noticed only at admission (up to 9 times
+      the last copy's duration plus 100 ms later), holding a client slot and a gRPC thread.
+
 ## Visualization
 
 - [ ] Event serialization + transport (HTTP or ROS) for a remote viewer: a
       serializing async observer on the SLAM side, a receiver feeding
-      `SceneState` on the viewer side.
+      `SceneState` on the viewer side. **Phase 3.2 builds the serializing
+      observer and the C++ client (gRPC, `voyah_grpc`); the receiver feeding
+      `SceneState` stays open: no viewer app in that phase.**
 - [ ] Separate image flow for the camera view (images/keypoints are outside the
       SLAM events).
 - [ ] `MapViewer` hardening (deferred review findings, 2026-10-03/04):

@@ -275,45 +275,46 @@ Plans:
 
 **Goal:** A remote process can watch a running SLAM over gRPC: an asynchronous observer serializes the events and streams them to any number of clients, a client that connects mid-run (or falls behind) first receives a full-map snapshot and then the live events, and a C++ client library rebuilds the events on the other side.
 **Depends on:** Phase 3.1
-**Requirements**: TBD (part of REMOTE-01; snapshot on connect touches LATE-01 for this observer only)
+**Requirements**: REMOTE-01 (part), LATE-01 (this observer only); GRPC-01, GRPC-02, GRPC-03, GRPC-04, GRPC-05
 **Success Criteria** (what must be TRUE):
   1. SLAM runs a gRPC server inside a new optional library (`voyah_grpc`, Conan option `with_grpc`, off by default); the core package and the Android build do not depend on gRPC or protobuf.
   2. A client calls a server-streaming subscribe RPC and receives every event type as a serialized message; the C++ client library rebuilds them into the library's event types, equal to the originals (round-trip tests for every event type).
   3. A client that connects mid-run first receives a full-map snapshot of the Atlas (all live maps, active map), then the live events; its rebuilt Atlas ends equal to the Tracker's replica (a test compares them). A client that falls too far behind is brought back in sync by a new snapshot, not disconnected; slow clients never stall SLAM.
   4. What is sent is configurable per client (default everything, including measurements, descriptors and BoW); several clients at once; `check_all` green.
-**Plans:** 10 plans
+
+**Plans:** 10/10 plans executed
 **Notes**: One-way only (SLAM to listeners); remote components publishing back into SLAM, a remote viewer app and other languages' clients are later work (the .proto allows them). User decisions 2026-12-13.
 
 Plans:
 **Wave 1**
-- [ ] 03.2-01-PLAN.md — tracer: TrackingLost from the observer inbox to a C++ client behind with_grpc; Attach, loopback default, client cap, lifecycle; gRPC-free default/Android graphs; DESIGN record; GRPC-01..05 minted (precondition: the D-18 distance fix is merged)
+- [x] 03.2-01-PLAN.md — tracer: TrackingLost from the observer inbox to a C++ client behind with_grpc; Attach, loopback default, client cap, lifecycle; gRPC-free default/Android graphs; DESIGN record; GRPC-01..05 minted (precondition: the D-18 distance fix is merged)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 03.2-02-PLAN.md — codec for every event type and both measurement variants (explicit NewFrame timestamp, D-18 distances); malformed wire data rejected
+- [x] 03.2-02-PLAN.md — codec for every event type and both measurement variants (explicit NewFrame timestamp, D-18 distances); malformed wire data rejected
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 03.2-03-PLAN.md — snapshot on connect from the observer's Atlas copy; AtlasMirror; exact equality; no gap, no duplicate at the join
+- [x] 03.2-03-PLAN.md — snapshot on connect from the observer's Atlas copy; AtlasMirror; exact equality; no gap, no duplicate at the join
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 03.2-04-PLAN.md — per-client options: types and source groups, payload omits with timestamp stubs, encode once per key, map-and-poses preset
+- [x] 03.2-04-PLAN.md — per-client options: types and source groups, payload omits with timestamp stubs, encode once per key, map-and-poses preset
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 03.2-05-PLAN.md — slow clients: byte-bounded queues, snapshot resync, Gap for live-only clients, stats, stop under stall
+- [x] 03.2-05-PLAN.md — slow clients: byte-bounded queues, snapshot resync, Gap for live-only clients, stats, stop under stall
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 03.2-06-PLAN.md — camera images: PublishImage, SubscribeImages on the client's own channel, image worker, latest-only, every Nth, box downscale (default 2)
+- [x] 03.2-06-PLAN.md — camera images: PublishImage, SubscribeImages on the client's own channel, image worker, latest-only, every Nth, box downscale (default 2)
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 03.2-07-PLAN.md — PNG/JPEG encoded once per key, hardened client decoding, ImageStore timestamp lookups
+- [x] 03.2-07-PLAN.md — PNG/JPEG encoded once per key, hardened client decoding, ImageStore timestamp lookups
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 03.2-08-PLAN.md — real-run integration tests: remote Atlas equals the Tracker's replica, several clients, slow-client resync, stalled streams delay nothing, images match frames
+- [x] 03.2-08-PLAN.md — real-run integration tests: remote Atlas equals the Tracker's replica, several clients, slow-client resync, stalled streams delay nothing, images match frames
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 03.2-09-PLAN.md — apps serve the observer with --grpc and publish images; console monitor example; no-gRPC app path
+- [x] 03.2-09-PLAN.md — apps serve the observer with --grpc and publish images; console monitor example; no-gRPC app path
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 03.2-10-PLAN.md — release 0.11.2: voyah_grpc package component, docs, deferred items, gates (check_all, apps, conan matrix, graph re-check)
+- [x] 03.2-10-PLAN.md — release 0.12.1: voyah_grpc package component, docs, deferred items, gates (check_all, apps, conan matrix, graph re-check)
 
 ### Phase 4: Feature Front-End and Geometry Robustness
 

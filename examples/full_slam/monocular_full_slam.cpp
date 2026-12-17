@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <exception>
 #include <iostream>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -14,6 +15,9 @@
 #include <voyahslam/logging/logger.h>
 #include <voyahslam/features/orb_feature_extractor.h>
 #include <voyahslam/slam/slam.h>
+#ifdef VOYAHSLAM_WITH_GRPC
+#include <voyahslam/remote/observer_server.h>
+#endif
 
 #include "full_slam_common.h"
 
@@ -27,6 +31,12 @@ int main(int argc, char** argv) {
     // Debug logs (e.g. initialization and bundle adjustment) are shown by the examples.
     voyahslam::Logger::SetLevel(spdlog::level::debug);
     full_slam::Options options = full_slam::ParseOptions(argc, argv);
+#ifndef VOYAHSLAM_WITH_GRPC
+    if (!options.grpc_address.empty()) {
+        std::cerr << "Error: --grpc needs a voyahslam build with the Conan option with_grpc=True\n";
+        return EXIT_FAILURE;
+    }
+#endif
     // Before anything starts: a bad file exits with status 1.
     const auto vocabulary = full_slam::LoadVocabulary<TFeatureExtractor>(options.vocabulary);
     try {
@@ -62,6 +72,11 @@ int main(int argc, char** argv) {
         // and once more after Stop().
         // Declared before the wires, so it outlives them.
         mapping::MapFollower<TFeatureExtractor> follower;
+#ifdef VOYAHSLAM_WITH_GRPC
+        // The remote observer (--grpc): like the viewer it is app-owned and outlives
+        // the wires, so it is declared before the subscriptions vector (and the Slam).
+        std::optional<remote::ObserverServer> observer;
+#endif
         // The external wires. Declared before slam, so it is destroyed after it:
         // ~Slam stops every producer first, so an exception unwinding past this
         // point never destroys a Subscription of a running producer.
@@ -94,6 +109,18 @@ int main(int argc, char** argv) {
             subscriptions.push_back(slam.loop_closer().AddObserver(loop_csv->inbox()));
             subscriptions.push_back(slam.mapper().AddObserver(loop_csv->inbox()));
         }
+#ifdef VOYAHSLAM_WITH_GRPC
+        if (!options.grpc_address.empty()) {
+            observer.emplace(remote::ObserverServerOptions{.address = options.grpc_address});
+            for (events::Subscription& subscription : observer->Attach(slam)) {
+                subscriptions.push_back(std::move(subscription));
+            }
+            observer->Start();  // the producers are wired; the Slam starts next
+            // The address with the port the server bound (the address may ask for port 0).
+            const std::string host = options.grpc_address.substr(0, options.grpc_address.rfind(':'));
+            std::cout << "gRPC observer listening on " << host << ":" << observer->port() << "\n" << std::flush;
+        }
+#endif
         viewer.Start();
         slam.Start();
 
@@ -121,7 +148,11 @@ int main(int argc, char** argv) {
                 window->Show(voyahviz::DrawMeasurement(frame.image, measurement,
                                                        camera.distortion.get()));
             }
+            // The same timestamp as the measurement's: it is the image's identity for remote clients.
             slam.tracker().Track(std::move(measurement));
+#ifdef VOYAHSLAM_WITH_GRPC
+            if (observer) observer->PublishImage(frame.timestamp, remote::Camera::Left, frame.image);
+#endif
             if (trajectory) trajectory->Poll();
             if (loop_csv) loop_csv->Poll();
             // Drained every frame, on this thread (the follower's owner): its inbox
@@ -153,6 +184,20 @@ int main(int argc, char** argv) {
         std::snprintf(stop_ms, sizeof stop_ms, "%.1f",
                       1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_start).count());
         std::cout << "Slam::Stop() took " << stop_ms << " ms\n";
+#ifdef VOYAHSLAM_WITH_GRPC
+        if (observer) {
+            if (options.grpc_linger_seconds > 0.0) {
+                std::cout << "gRPC observer lingering " << options.grpc_linger_seconds << " s\n" << std::flush;
+                // The app's main thread, nothing else to do: clients finish reading.
+                std::this_thread::sleep_for(std::chrono::duration<double>(options.grpc_linger_seconds));
+            }
+            observer->Stop();
+            const remote::ObserverStats observer_stats = observer->stats();
+            std::cout << "gRPC observer stopped: " << observer_stats.resyncs << " resyncs, " << observer_stats.gaps
+                      << " gaps, " << observer_stats.dropped_messages << " dropped messages, "
+                      << observer_stats.image_intake_dropped << " images dropped\n";
+        }
+#endif
         viewer.Stop();
         stats.Print(std::cout);
         if (trajectory) {

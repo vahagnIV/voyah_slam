@@ -15,10 +15,15 @@ class VoyahSlamConan(ConanFile):
     Package: `conan create . --build=missing` (g2o first: third_party/README.md).
     Development trees: `conan install .` with `-o with_tests=True
     -o with_examples=True` (README "Build and test").
+
+    Optional: `-o with_grpc=True` also builds voyah_grpc (the gRPC event
+    observer and its client; DESIGN "gRPC Event Observer"). Off by default; the
+    core package and the Android build never depend on gRPC, protobuf, libpng
+    or libjpeg-turbo.
     """
 
     name = "voyahslam"
-    version = "0.12.0"
+    version = "0.12.1"
     package_type = "library"
     license = "GPL-3.0-or-later"
     description = "Lock-free, event-driven, ORB-SLAM3-inspired SLAM library"
@@ -28,12 +33,14 @@ class VoyahSlamConan(ConanFile):
         "fPIC": [True, False],
         "with_tests": [True, False],
         "with_examples": [True, False],
+        "with_grpc": [True, False],
     }
     default_options = {
         "shared": False,
         "fPIC": True,
         "with_tests": False,
         "with_examples": False,
+        "with_grpc": False,
     }
     exports_sources = (
         "LICENSE",
@@ -75,10 +82,22 @@ class VoyahSlamConan(ConanFile):
         if self.options.with_examples:
             # Only the dataset reader of the apps; never part of the package.
             self.requires("yaml-cpp/0.8.0", visible=False)
+        if self.options.with_grpc:
+            # PRIVATE: voyah_grpc only, never in our public headers. The image
+            # codecs serve the camera stream (D-16).
+            self.requires("grpc/1.84.0", transitive_headers=False)
+            # Also a direct requirement (equal to grpc's pin): the voyah_grpc
+            # component below names protobuf::libprotobuf.
+            self.requires("protobuf/6.33.5", transitive_headers=False)
+            self.requires("libpng/1.6.59", transitive_headers=False)
+            self.requires("libjpeg-turbo/3.1.4.1", transitive_headers=False)
 
     def build_requirements(self):
         if self.options.with_tests:
             self.test_requires("gtest/1.15.0")
+        if self.options.with_grpc:
+            self.tool_requires("grpc/1.84.0")       # grpc_cpp_plugin
+            self.tool_requires("protobuf/6.33.5")   # protoc; equal to grpc's pin
 
     def validate(self):
         # Public headers use C++20, so the consumer must compile with it too.
@@ -101,7 +120,8 @@ class VoyahSlamConan(ConanFile):
                 f"voyahslam needs C++20: {compiler} >= {minimum[compiler]}")
 
     def package_id(self):
-        # Tests and examples are not packaged.
+        # Tests and examples are not packaged. with_grpc stays in the package
+        # id: a gRPC build is a different package.
         del self.info.options.with_tests
         del self.info.options.with_examples
 
@@ -110,6 +130,7 @@ class VoyahSlamConan(ConanFile):
         tc = CMakeToolchain(self)
         tc.cache_variables["VOYAHSLAM_BUILD_TESTS"] = bool(self.options.with_tests)
         tc.cache_variables["VOYAHSLAM_BUILD_EXAMPLES"] = bool(self.options.with_examples)
+        tc.cache_variables["VOYAHSLAM_WITH_GRPC"] = bool(self.options.with_grpc)
         tc.generate()
 
     def build(self):
@@ -150,3 +171,12 @@ class VoyahSlamConan(ConanFile):
             "stb::stb",
         ])
         component("voyah_slam", ["voyah_common", "voyah_events", "voyah_algs"])
+        if self.options.with_grpc:
+            # Opt-in: link voyahslam::voyah_grpc. The dependencies are PRIVATE
+            # (no public header of voyah_grpc includes them); a static consumer
+            # still gets their libraries on its link line.
+            component("voyah_grpc", [
+                "voyah_slam",
+                "grpc::grpc++", "protobuf::libprotobuf",
+                "libpng::libpng", "libjpeg-turbo::turbojpeg",
+            ])

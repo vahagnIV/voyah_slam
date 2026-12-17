@@ -3,7 +3,7 @@
 **Defined:** 2026-10-12
 **Core Value:** ORB-SLAM3-class accuracy on real sequences (TUM-VI corridor, mono and stereo) delivered through a lock-free, replica-per-thread, event-only architecture.
 
-Brownfield intake. The 19 shipped capabilities are Validated (see `.planning/PROJECT.md` and `.planning/intel/requirements.md` Part A) and are not re-listed as work. The 28 requirements below are the pending items from `docs/ROADMAP.md` ("API hardening", the voyah_jni ownership audit, added 2026-10-12, and step 6), the strategic open items of `docs/TODO.md`, and MASK-01 (inserted 2026-12-04 for the real-world projects: lawnmower grass, other cars). Source names in brackets are the entries in `.planning/intel/requirements.md` Part B.
+Brownfield intake. The 19 shipped capabilities are Validated (see `.planning/PROJECT.md` and `.planning/intel/requirements.md` Part A) and are not re-listed as work. The 33 requirements below are the pending items from `docs/ROADMAP.md` ("API hardening", the voyah_jni ownership audit, added 2026-10-12, and step 6), the strategic open items of `docs/TODO.md`, and MASK-01 (inserted 2026-12-04 for the real-world projects: lawnmower grass, other cars). Source names in brackets are the entries in `.planning/intel/requirements.md` Part B.
 
 Acceptance rule: where a source states no bar, the entry says "to be specced". No numeric bar is invented. Every phase also carries the project success metric as a regression guard: ATE on TUM-VI corridor (mono + stereo) no worse than the recorded baselines (PROJECT.md "Success Metric") and `check_all` green.
 
@@ -41,6 +41,16 @@ Source: `../voyah_jni/docs/voyah_slam_ownership_audit.md` (TODO "Ownership audit
 
 - [x] **MASK-01**: The caller can pass a per-frame mask (one per camera for stereo) with an image to `OrbFeatureExtractor::DetectAndExtract`; no returned keypoint whose centre (nearest level-0 pixel) lies on a masked pixel (nonzero = masked), or, with an optional margin M >= 0 (default 0, square window in level-0 pixels), has a masked pixel within M, reaches tracking or mapping. The library never segments and no keypoint budget is redistributed. A mask of another size than the image throws `std::invalid_argument` in every build. A call without a mask returns bit-identical features to before (ORB golden digests unchanged). Acceptance: `OrbMaskTest.*` and `OrbExtractorGoldenTest.*` green in `check_all`. *Source: user decision 2026-12-03 (lawnmower grass, other cars), `.planning/phases/03.1-feature-mask/03.1-CONTEXT.md` D-01..D-07.*
 
+### gRPC event observer (Phase 3.2)
+
+Source: user decisions 2026-12-13, `.planning/phases/03.2-grpc-event-observer/03.2-CONTEXT.md`. First step of REMOTE-01 (one-way, SLAM to listeners); the snapshot on connect gives LATE-01 for this observer only.
+
+- [x] **GRPC-01**: The gRPC event observer lives in a new optional library `voyah_grpc` (`libs/grpc`, namespace `voyahslam::remote`) behind the Conan option `with_grpc` (CMake `VOYAHSLAM_WITH_GRPC`), off by default. The core package and the android-arm64 build never depend on gRPC, protobuf, libpng or libjpeg-turbo; nothing in the four core libraries includes a `voyahslam/remote` header. Acceptance: `conan graph info` with default options lists none of those packages for `profiles/linux-gcc13` and for android-arm64, and lists them with `-o with_grpc=True`. *(D-11, D-20, D-21)*
+- [x] **GRPC-02**: Every event type crosses as a protobuf message and the C++ client rebuilds the library's own event type equal to the original (round-trip tests for every type, both measurement variants); malformed wire data is rejected without undefined behaviour (the client never asserts on wire data). A server-streaming subscribe RPC only: nothing a client sends changes SLAM state; loopback by default, a warning for other addresses, a cap on concurrent clients. *(D-01, D-02, D-07, D-09, D-10, D-12, D-18)*
+- [x] **GRPC-03**: A client that connects mid-run gets a full-map snapshot, then the live events with no gap and no duplicate; its rebuilt Atlas equals the Tracker's replica exactly, `PointReference::distance` included (only dead-slot contents and replica-private history are excluded). A client that falls behind is brought back in sync by a new snapshot instead of being disconnected; a slow client never stalls SLAM or other clients. LATE-01 for this observer only. *(D-03, D-04, D-05, D-06, D-18)*
+- [x] **GRPC-04**: What is sent is configurable per client: events by type and by source group (Tracking, Mapping, LoopClosing, GlobalBA; `LoopRejected` is LoopClosing), payload options including a light map-and-poses stream; default is everything; several clients at once. Only a client that receives `MapTransaction`s gets a snapshot. *(D-07, D-08, D-08a, D-19)*
+- [x] **GRPC-05**: Camera images: the app calls `PublishImage(timestamp, camera, image)` next to `Track()`; a second RPC `SubscribeImages` sends them latest-only per client and camera, every Nth image, with a box downscale (integer k, default 2), raw, PNG or JPEG encoded once per distinct option set on an image worker thread (never a SLAM thread); the client library decodes back to `images::Image` and finds the image of a frame by timestamp (bit-exact) and camera. *(D-13..D-17, D-22..D-24)*
+
 ### Feature front-end and geometry (Phase 4)
 
 - [ ] **EXTR-01**: ORB extractor rework (OQ 21): run FAST once per pyramid level and assign corners to cells (>= 20 if any, else >= 7), removing the undetectable 6-px strips at cell borders; preallocate blur and pyramid buffers so extraction allocates nothing per frame; check the 19-px border handling; extract left and right in parallel; profile 8-bit against float working images; re-record the ORB golden digests (`VOYAHSLAM_RECORD_ORB_GOLDEN=1`). The rework must keep the MASK-01 contract (the mask filters keypoints after the distribution) and re-run `OrbMaskTest`. Acceptance: not stated numerically; re-profile after the change. *[REQ-orb-extractor-rework]*
@@ -68,7 +78,7 @@ Source: `../voyah_jni/docs/voyah_slam_ownership_audit.md` (TODO "Ownership audit
 
 ## v2 Requirements
 
-None. All 28 pending requirements are mapped to phases. The remaining open items of `docs/TODO.md` (deferred review findings, test gaps, flaky-test notes, tuning notes; about 193 open in total) stay in that file, which remains the tracker; they are pulled into a phase at its discuss or plan step when they touch its scope. Phase 6 is the farthest-out work and the first candidate to move here if the user wants a shorter roadmap.
+None. All 33 requirements are mapped to phases. The remaining open items of `docs/TODO.md` (deferred review findings, test gaps, flaky-test notes, tuning notes; about 193 open in total) stay in that file, which remains the tracker; they are pulled into a phase at its discuss or plan step when they touch its scope. Phase 6 is the farthest-out work and the first candidate to move here if the user wants a shorter roadmap.
 
 ## Out of Scope
 
@@ -102,6 +112,11 @@ None. All 28 pending requirements are mapped to phases. The remaining open items
 | GBA-01 | Phase 3 | Complete |
 | ATLAS-01 | Phase 3 | Complete |
 | MASK-01 | Phase 3.1 | Complete |
+| GRPC-01 | Phase 3.2 | Complete |
+| GRPC-02 | Phase 3.2 | Complete |
+| GRPC-03 | Phase 3.2 | Complete |
+| GRPC-04 | Phase 3.2 | Complete |
+| GRPC-05 | Phase 3.2 | Complete |
 | EXTR-01 | Phase 4 | Pending |
 | GEOM-01 | Phase 4 | Pending |
 | LAYR-01 | Phase 4 | Pending |
@@ -117,12 +132,12 @@ None. All 28 pending requirements are mapped to phases. The remaining open items
 | DATA-01 | Phase 7 | Pending |
 
 **Coverage:**
-- v1 requirements: 28 total (7 ownership-audit items OWN-01..07, added 2026-10-12; 19 pending entries of `.planning/intel/requirements.md` Part B, plus LOOP-01, the outcome statement shared by the three competing look-alike entries; MASK-01, added 2026-12-04)
-- Mapped to phases: 28
+- v1 requirements: 33 total (7 ownership-audit items OWN-01..07, added 2026-10-12; 19 pending entries of `.planning/intel/requirements.md` Part B, plus LOOP-01, the outcome statement shared by the three competing look-alike entries; MASK-01, added 2026-12-04; GRPC-01..05, added 2026-12-16 for Phase 3.2)
+- Mapped to phases: 33
 - Unmapped: 0
 
 **Decided 2026-10-27** (`/gsd-discuss-phase 2`, D-01, D-02): both mechanisms are built, the drift-consistency check (LOOP-04) and verify-before-publish (LOOP-03). LOOP-04 replaces LOOP-02, which moves to Out of Scope; LOOP-01 stays the acceptance for what is built. LOOP-02 counts as mapped to Phase 2 only as a dropped entry: it is not a coverage gap.
 
 ---
 *Requirements defined: 2026-10-12*
-*Last updated: 2026-12-04: MASK-01 added for Phase 3.1 (feature mask)*
+*Last updated: 2026-12-17: GRPC-01..05 complete (Phase 3.2 verified); 2026-12-16: GRPC-01..05 added for Phase 3.2 (gRPC event observer); 2026-12-04: MASK-01 added for Phase 3.1 (feature mask)*

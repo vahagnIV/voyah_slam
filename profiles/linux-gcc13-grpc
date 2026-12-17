@@ -1,0 +1,24 @@
+# Desktop host profile for Debug dev trees that build with with_grpc=True:
+# linux-gcc13, plus Release build_type for the nine packages of the gRPC stack,
+# so a Debug tree consumes the gRPC stack built once as Release instead of
+# rebuilding it in Debug (03.2-RESEARCH Pitfall 3). Release trees use plain
+# linux-gcc13.
+#   conan install . --output-folder=cmake-build-debug --build=missing \
+#       -pr:h profiles/linux-gcc13-grpc -pr:b profiles/linux-gcc13 -s build_type=Debug \
+#       -o with_tests=True -o with_examples=True -o with_grpc=True
+# -pr:b matters: protoc and grpc_cpp_plugin are tool_requires, built for the
+# build context, which must be linux-gcc13 (Release, gnu20) to reuse the Release
+# gRPC stack; the default build profile would rebuild it with no build_type and
+# fail. The first install builds grpc from source for gnu20 (about 9 minutes).
+include(linux-gcc13)
+
+[settings]
+grpc/*:build_type=Release
+abseil/*:build_type=Release
+protobuf/*:build_type=Release
+re2/*:build_type=Release
+c-ares/*:build_type=Release
+openssl/*:build_type=Release
+zlib/*:build_type=Release
+libpng/*:build_type=Release
+libjpeg-turbo/*:build_type=Release

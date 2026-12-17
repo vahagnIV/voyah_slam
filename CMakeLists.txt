@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(voyah_slam VERSION 0.12.0)
+project(voyah_slam VERSION 0.12.1)
 
 if(NOT DEFINED CMAKE_CXX_STANDARD)
     set(CMAKE_CXX_STANDARD 20)
@@ -16,6 +16,8 @@ option(VOYAHSLAM_BUILD_EXAMPLES
     "Build the apps, voyahviz and the tools (needs OpenCV, Pangolin, yaml-cpp)" OFF)
 option(VOYAHSLAM_OPTIMIZE_TESTS
     "Compile voyah libraries and tests with -O2 in Debug" ON)
+option(VOYAHSLAM_WITH_GRPC
+    "Build voyah_grpc, the gRPC event observer and its client (needs gRPC, protobuf, libpng, libjpeg-turbo)" OFF)
 
 # Library dependencies (Conan).
 find_package(Eigen3 REQUIRED)
@@ -28,6 +30,17 @@ if(TARGET moodycamel::concurrentqueue)
     set(VOYAHSLAM_CONCURRENTQUEUE_TARGET moodycamel::concurrentqueue)
 else()
     set(VOYAHSLAM_CONCURRENTQUEUE_TARGET concurrentqueue::concurrentqueue)
+endif()
+
+if(VOYAHSLAM_WITH_GRPC)
+    # voyah_grpc only (libs/grpc); the four core libraries never use these.
+    find_package(gRPC CONFIG REQUIRED)
+    find_package(Protobuf CONFIG REQUIRED)
+    find_package(PNG REQUIRED)
+    find_package(libjpeg-turbo CONFIG REQUIRED)
+    # grpc_cpp_plugin comes from the recipe's tool_requires, on the PATH the
+    # Conan CMake preset injects (use `cmake --preset conan-<build type>`).
+    find_program(VOYAHSLAM_GRPC_CPP_PLUGIN grpc_cpp_plugin REQUIRED)
 endif()
 
 if(VOYAHSLAM_BUILD_TESTS)
