@@ -111,14 +111,11 @@ void Mapper<TFeatureExtractor>::MergeGlobalBa(
             reference_before->second.Transform(geometry::TPoint3DF(Active().map_points.Position(point))));
         moved.push_back(point);
     }
-    // The moved points' normals (ORB-SLAM3 UpdateNormalAndDepth), as in a
-    // loop correction; their descriptors are unchanged.
+    // The moved points' normals and reference distances (ORB-SLAM3
+    // UpdateNormalAndDepth), as in a loop correction; their descriptors are
+    // unchanged.
     for (const map::MapPointId point : moved) {
-        std::vector<geometry::TPoint3DF> centres;
-        for (const map::PointObservation& observation : Active().covisibility.Observations(point)) {
-            centres.push_back(FindKeyFrame(observation.frame)->pose().Inverse().translation());
-        }
-        Active().map_points.Normal(point) = map::MeanViewingDirection(Active().map_points.Position(point), centres);
+        UpdateNormalAndDistance(point);
     }
     WriteUpdatedPoints(moved, *merged);
     merged->new_points_start_id = map::MapPointId{Active().map_points.num_ids()};

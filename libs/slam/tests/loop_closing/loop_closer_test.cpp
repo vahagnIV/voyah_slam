@@ -317,6 +317,8 @@ public:
             transaction->new_positions.col(i) = points.positions[i];
             transaction->new_descriptors.col(i) = points.descriptors[i];
             transaction->new_normals.col(i) = points.normals[i];
+            // The Frame that adds the points is their first observer: the reference.
+            transaction->new_distances.col(i)(0) = (points.positions[i] - frame.T_cw.Inverse().translation()).norm();
         }
         previous_ = frame.id;
         mapper_.Notify(std::move(transaction));

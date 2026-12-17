@@ -139,6 +139,7 @@ void AddPoints(TReplica& out_replica, const std::vector<Point>& points) {
         event->new_descriptors.col(col) = points[i].descriptor;
         event->new_normals.col(col) =
             points[i].normal.isZero() ? points[i].position.normalized() : points[i].normal;
+        event->new_distances.col(col)(0) = points[i].position.norm();  // no reference yet
     }
     out_replica.Apply(*event);
 }
@@ -165,6 +166,18 @@ void CreateKeyFrame(TReplica& out_replica, uint32_t frame, const Eigen::Vector3d
     for (size_t i = 0; i < points.size(); ++i) {
         added.observed_features.push_back(static_cast<uint32_t>(i));
         added.observed_points.push_back({points[i]});
+    }
+    // The Mapper sends the distance from the reference keyframe's centre with
+    // the update of a point that just got its reference.
+    for (const uint32_t point : points) {
+        if (out_replica.Reference({point})) continue;
+        const auto row = static_cast<Eigen::Index>(event->updated_ids.size());
+        event->ResizeUpdatedPoints(static_cast<uint32_t>(row + 1));
+        event->updated_ids[static_cast<size_t>(row)] = {point};
+        event->updated_positions.col(row) = out_replica.Position({point});
+        event->updated_descriptors.col(row) = out_replica.Descriptor({point});
+        event->updated_normals.col(row) = out_replica.Normal({point});
+        event->updated_distances.col(row)(0) = (out_replica.Position({point}) - centre).norm();
     }
     out_replica.Apply(*event);
 }

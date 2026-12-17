@@ -50,6 +50,21 @@ struct MapperTestAccess {
                               const geometry::Sim3& S_query_world) {
         out_mapper.CorrectWindow(window, S_query_world);
     }
+    // A window correction (CorrectWindow, no loop fusion) published as one
+    // transaction: every keyframe's pose, every point (FinishCorrection).
+    template <typename TFeatureExtractor>
+    static void CorrectWindowAndPublish(Mapper<TFeatureExtractor>& out_mapper,
+                                        const std::vector<map::FrameId>& window,
+                                        const geometry::Sim3& S_query_world) {
+        out_mapper.ResetTransactionScratch();
+        auto event = out_mapper.CreateTransaction();
+        out_mapper.CorrectWindow(window, S_query_world);
+        for (const auto& record : out_mapper.Active().keyframes) {
+            if (record) event->updated_poses.emplace_back(record->frame.id(), record->frame.pose());
+        }
+        out_mapper.FinishCorrection(*event);
+        out_mapper.observable_.Notify(std::move(event));
+    }
     // Steps 1-5 of a correction of `query` with `match` that fuses only
     // `matched_points` (no loop points): the loop connections. Nothing is
     // published.

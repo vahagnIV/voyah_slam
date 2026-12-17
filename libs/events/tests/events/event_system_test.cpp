@@ -94,12 +94,14 @@ TEST(EventSystemTest, MapTransactionResizesPointColumnsTogether) {
     EXPECT_EQ(e->new_positions.cols(), 7);
     EXPECT_EQ(e->new_descriptors.cols(), 7);
     EXPECT_EQ(e->new_normals.cols(), 7);
+    EXPECT_EQ(e->new_distances.cols(), 7);
     EXPECT_EQ(e->new_descriptors.matrix().rows(), features::OrbFeatureExtractor::DescriptorSize);
     e->ResizeUpdatedPoints(3);
     EXPECT_EQ(e->updated_ids.size(), 3u);
     EXPECT_EQ(e->updated_positions.cols(), 3);
     EXPECT_EQ(e->updated_descriptors.cols(), 3);
     EXPECT_EQ(e->updated_normals.cols(), 3);
+    EXPECT_EQ(e->updated_distances.cols(), 3);
 }
 
 // 50 000 events fan out to two observers drained on two threads while the

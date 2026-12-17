@@ -18,7 +18,7 @@ class VoyahSlamConan(ConanFile):
     """
 
     name = "voyahslam"
-    version = "0.11.1"
+    version = "0.12.0"
     package_type = "library"
     license = "GPL-3.0-or-later"
     description = "Lock-free, event-driven, ORB-SLAM3-inspired SLAM library"

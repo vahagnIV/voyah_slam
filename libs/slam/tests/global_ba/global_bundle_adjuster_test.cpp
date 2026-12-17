@@ -144,6 +144,9 @@ public:
                 transaction.new_positions.col(col) = scene.points[i] + TPoint3DF(offset, -offset, offset);
                 transaction.new_descriptors.col(col).setZero();
                 transaction.new_normals.col(col) = TPoint3DF(0, 0, -1);
+                // Every Frame observes every point: the reference is Frame 0.
+                transaction.new_distances.col(col)(0) =
+                    (TPoint3DF(transaction.new_positions.col(col)) - scene.poses[0].Inverse().translation()).norm();
             }
         });
     }

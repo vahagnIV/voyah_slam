@@ -88,6 +88,10 @@ struct MapTransaction : Event {
     map::MapPointId new_points_start_id{};
     memory::ColumnBuffer<precision_t, 3> new_positions;
     memory::ColumnBuffer<precision_t, 3> new_normals;
+    // The reference distance ||X - C_ref|| of each point (map::PointReference::
+    // distance) as the Mapper computed it; replicas take it as is. A new id
+    // that is already dead (merged away in the same step) carries 0.
+    memory::ColumnBuffer<precision_t, 1> new_distances;
     memory::ColumnBuffer<TDescriptorScalar, kDescriptorSize> new_descriptors;
 
     // Observations added to any Frame, in addition to the new Frames' own.
@@ -97,6 +101,11 @@ struct MapTransaction : Event {
     std::vector<map::MapPointId> updated_ids;
     memory::ColumnBuffer<precision_t, 3> updated_positions;
     memory::ColumnBuffer<precision_t, 3> updated_normals;
+    // The point's reference distance ||X - C_ref|| after this step, with the
+    // reference it has after this transaction's removals (the Mapper sends the
+    // distance to the new reference when the reference moves); replicas take
+    // it as is.
+    memory::ColumnBuffer<precision_t, 1> updated_distances;
     memory::ColumnBuffer<TDescriptorScalar, kDescriptorSize> updated_descriptors;
 
     std::vector<RemovedObservation> removed_observations;
@@ -129,6 +138,7 @@ struct MapTransaction : Event {
     void ResizeNewPoints(uint32_t count) {
         new_positions.Resize(count);
         new_normals.Resize(count);
+        new_distances.Resize(count);
         new_descriptors.Resize(count);
     }
     [[nodiscard]] uint32_t num_new_points() const {
@@ -138,6 +148,7 @@ struct MapTransaction : Event {
         updated_ids.resize(count);
         updated_positions.Resize(count);
         updated_normals.Resize(count);
+        updated_distances.Resize(count);
         updated_descriptors.Resize(count);
     }
 

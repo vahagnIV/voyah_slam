@@ -955,17 +955,35 @@ std::optional<double> Mapper<TFeatureExtractor>::SceneMedianDepth(const TKeyFram
 
 template <typename TFeatureExtractor>
 void Mapper<TFeatureExtractor>::UpdatePointStatistics(map::MapPointId point) {
-    std::vector<geometry::TPoint3DF> centres;
     std::vector<typename TFeatureExtractor::TDescriptor> descriptors;
     for (const map::PointObservation& observation : Active().covisibility.Observations(point)) {
         const TKeyFrame* keyframe = FindKeyFrame(observation.frame);
         assert(keyframe != nullptr);
-        centres.push_back(keyframe->pose().Inverse().translation());
         descriptors.push_back(
             LeftOf<TFeatureExtractor>(keyframe->measurement()).descriptors().col(observation.feature));
     }
-    Active().map_points.Normal(point) = map::MeanViewingDirection(Active().map_points.Position(point), centres);
     Active().map_points.Descriptor(point) = map::DistinctiveDescriptor<TFeatureExtractor>(descriptors);
+    UpdateNormalAndDistance(point);
+}
+
+template <typename TFeatureExtractor>
+void Mapper<TFeatureExtractor>::UpdateNormalAndDistance(map::MapPointId point) {
+    std::vector<geometry::TPoint3DF> centres;
+    for (const map::PointObservation& observation : Active().covisibility.Observations(point)) {
+        const TKeyFrame* keyframe = FindKeyFrame(observation.frame);
+        assert(keyframe != nullptr);
+        centres.push_back(keyframe->pose().Inverse().translation());
+    }
+    const geometry::TPoint3DF position = Active().map_points.Position(point);
+    Active().map_points.Normal(point) = map::MeanViewingDirection(position, centres);
+    // The same expression SetReference uses, with the reference keyframe's
+    // pose now.
+    assert(Active().references[point.value].has_value());
+    map::PointReference& reference = *Active().references[point.value];
+    const TKeyFrame* reference_keyframe = FindKeyFrame(reference.keyframe);
+    assert(reference_keyframe != nullptr);
+    const geometry::TPoint3DF centre = reference_keyframe->pose().Inverse().translation();
+    reference.distance = static_cast<double>((position - centre).norm());
 }
 
 template <typename TFeatureExtractor>
@@ -1058,6 +1076,9 @@ void Mapper<TFeatureExtractor>::PublishNewMap() {
         event->new_positions.col(i) = Active().map_points.Position(id);
         event->new_descriptors.col(i) = Active().map_points.Descriptor(id);
         event->new_normals.col(i) = Active().map_points.Normal(id);
+        // A fresh map: every id is alive, with a reference.
+        assert(Active().references[i].has_value());
+        event->new_distances.col(i)(0) = Active().references[i]->distance;
     }
     observable_.Notify(std::move(event));
 }

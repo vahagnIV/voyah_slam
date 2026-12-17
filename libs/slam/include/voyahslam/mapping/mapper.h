@@ -957,6 +957,12 @@ private:
     // Recomputes the normal and representative descriptor of `point` from
     // all its observations.
     void UpdatePointStatistics(map::MapPointId point);
+    // ORB-SLAM3 UpdateNormalAndDepth: recomputes the normal of `point` from
+    // its observing keyframes' centres and its reference distance
+    // ||X - C_ref|| from the reference keyframe's current pose (the point
+    // must have a reference). The one place a normal is assigned; call it
+    // after the point, a pose or the reference moved.
+    void UpdateNormalAndDistance(map::MapPointId point);
 
     // Stores the initial map points and their observations: in both keyframes
     // (monocular) or in the one stereo keyframe. The first keyframe's

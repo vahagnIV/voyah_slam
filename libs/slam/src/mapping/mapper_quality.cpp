@@ -255,6 +255,9 @@ void Mapper<TFeatureExtractor>::FinishTransaction(
         out_event.new_positions.col(i) = Active().map_points.Position(point);
         out_event.new_descriptors.col(i) = Active().map_points.Descriptor(point);
         out_event.new_normals.col(i) = Active().map_points.Normal(point);
+        // A new id merged away in this step has no reference: 0.
+        const std::optional<map::PointReference>& reference = Active().references[point.value];
+        out_event.new_distances.col(i)(0) = reference ? reference->distance : 0.0;
     }
 }
 
@@ -301,6 +304,9 @@ void Mapper<TFeatureExtractor>::WriteUpdatedPoints(
         out_event.updated_ids[i] = points[i];
         out_event.updated_positions.col(col) = Active().map_points.Position(points[i]);
         out_event.updated_normals.col(col) = Active().map_points.Normal(points[i]);
+        // Written points are valid, so they have a reference.
+        assert(Active().references[points[i].value].has_value());
+        out_event.updated_distances.col(col)(0) = Active().references[points[i].value]->distance;
         out_event.updated_descriptors.col(col) = Active().map_points.Descriptor(points[i]);
     }
 }

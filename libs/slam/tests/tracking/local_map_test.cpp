@@ -58,6 +58,8 @@ void CreateFrame(TReplica& out_replica, uint32_t frame, const std::vector<uint32
         event->new_positions.col(i) = Eigen::Vector3d(i, 0, 5).cast<precision_t>();
         event->new_descriptors.col(i).setConstant(static_cast<uint8_t>(i));
         event->new_normals.col(i) = Eigen::Vector3d(0, 0, 1).cast<precision_t>();
+        // The Frame is at the origin (identity pose): the distance of point i at (i, 0, 5).
+        event->new_distances.col(i)(0) = Eigen::Vector3d(i, 0, 5).norm();
     }
     out_replica.Apply(*event);
 }

@@ -35,7 +35,8 @@ void ApplyTransaction(TReplica& out_replica, uint32_t map, TFill fill) {
 }
 
 // Sets the new-points part of `out_event`: ids [start, start + points.size()),
-// point i with position points[i], a descriptor filled with i + 1 and normal (0, 0, i + 1).
+// point i with position points[i], a descriptor filled with i + 1, normal (0, 0, i + 1)
+// and the sent reference distance ||points[i]|| (the replica takes whatever is sent).
 void SetNewPoints(TTransaction& out_event, uint32_t start,
                   const std::vector<Eigen::Vector3d>& points) {
     out_event.new_points_start_id = {start};
@@ -46,6 +47,7 @@ void SetNewPoints(TTransaction& out_event, uint32_t start,
         out_event.new_descriptors.col(col).setConstant(static_cast<uint8_t>(i + 1));
         out_event.new_normals.col(col) =
             Eigen::Vector3d(0, 0, static_cast<double>(i + 1)).cast<precision_t>();
+        out_event.new_distances.col(col)(0) = points[i].norm();
     }
 }
 
@@ -125,6 +127,8 @@ TEST(MapReplicaTest, PointsAddedUpdatedRemoved) {
         up.updated_descriptors.col(1).setConstant(88);
         up.updated_normals.col(0) = Eigen::Vector3d(0, 1, 0).cast<precision_t>();
         up.updated_normals.col(1) = Eigen::Vector3d(0, 1, 0).cast<precision_t>();
+        up.updated_distances.col(0)(0) = 1.0;
+        up.updated_distances.col(1)(0) = 1.0;
     });
     EXPECT_TRUE(replica.Position({1}).isApprox(Eigen::Vector3d(10, 20, 30).cast<precision_t>()));
     EXPECT_EQ(replica.Descriptor({1})(0), 77);
@@ -154,13 +158,13 @@ TEST(MapReplicaTest, KeyFrameStoresObservationsAndReference) {
     EXPECT_EQ(replica.keyframe_ids().size(), 1u);
     EXPECT_EQ(replica.keyframe({5}), nullptr);
 
-    const Eigen::Vector3d centre = pose.Inverse().translation().cast<double>();
     const auto& ref0 = replica.Reference({0});
     ASSERT_TRUE(ref0.has_value());
     EXPECT_EQ(ref0->keyframe.value, 4u);
     EXPECT_EQ(ref0->feature, 0);
     EXPECT_EQ(ref0->level, 2);
-    EXPECT_NEAR(ref0->distance, (kThreePoints[0] - centre).norm(), 1e-12);
+    // The replica holds the distance the transaction sent, not one it computed.
+    EXPECT_EQ(ref0->distance, kThreePoints[0].norm());
     const auto& ref2 = replica.Reference({2});
     ASSERT_TRUE(ref2.has_value());
     EXPECT_EQ(ref2->feature, 2);
@@ -284,6 +288,7 @@ TEST(MapReplicaTest, AppliesFrameInsertionAtomically) {
         event.updated_positions.col(0) = Eigen::Vector3d(4, 5, 7).cast<precision_t>();
         event.updated_descriptors.col(0).setConstant(42);
         event.updated_normals.col(0) = Eigen::Vector3d(1, 0, 0).cast<precision_t>();
+        event.updated_distances.col(0)(0) = 3.5;
         event.added_observations.push_back({map::FrameId{2}, 3, map::MapPointId{4}});
     });
     EXPECT_TRUE(replica.CheckConsistency());
@@ -297,6 +302,7 @@ TEST(MapReplicaTest, AppliesFrameInsertionAtomically) {
     EXPECT_EQ(replica.Reference({3})->level, 1);
     // Point 1 keeps its reference to Frame 2.
     EXPECT_EQ(replica.Reference({1})->keyframe.value, 2u);
+    EXPECT_EQ(replica.Reference({1})->distance, 3.5);
     // The observation on the existing Frame.
     const auto& frame2 = replica.keyframe({2})->observations;
     ASSERT_EQ(frame2.size(), 4u);
@@ -348,6 +354,7 @@ TEST(MapReplicaTest, UpdatedPointsChangeNormalAndDescriptor) {
                 kThreePoints[static_cast<size_t>(2 - 2 * i)].cast<precision_t>();
             event.updated_descriptors.col(i).setConstant(static_cast<uint8_t>(50 + i));
             event.updated_normals.col(i) = Eigen::Vector3d(0, 1 + i, 0).cast<precision_t>();
+            event.updated_distances.col(i)(0) = 2.0 + static_cast<double>(i);
         }
     });
 
@@ -362,19 +369,16 @@ TEST(MapReplicaTest, UpdatedPointsChangeNormalAndDescriptor) {
 using TObservations = std::vector<std::pair<uint32_t, map::MapPointId>>;
 
 // The reference of `point` must be (frame, feature) at that feature's level,
-// at the point's distance from the Frame's current centre.
+// with exactly the distance the Mapper sent (never one the replica computed).
 void ExpectReference(const TReplica& replica, uint32_t point, uint32_t frame, uint32_t feature,
-                     int level) {
+                     int level, double distance) {
     const auto& reference = replica.Reference({point});
     ASSERT_TRUE(reference.has_value()) << "point " << point;
     EXPECT_EQ(reference->keyframe.value, frame) << "point " << point;
     EXPECT_EQ(reference->feature, static_cast<Eigen::Index>(feature)) << "point " << point;
     EXPECT_EQ(reference->level, level) << "point " << point;
-    const auto* keyframe = replica.keyframe({frame});
-    ASSERT_NE(keyframe, nullptr);
-    const geometry::TPoint3DF centre = keyframe->T_cw.Inverse().translation();
-    EXPECT_NEAR(reference->distance, (replica.Position({point}) - centre).norm(), 1e-9)
-        << "point " << point;
+    ASSERT_NE(replica.keyframe({frame}), nullptr);
+    EXPECT_EQ(reference->distance, distance) << "point " << point;
 }
 
 TEST(MapReplicaTest, AppliesEveryTransactionPart) {
@@ -389,7 +393,7 @@ TEST(MapReplicaTest, AppliesEveryTransactionPart) {
         SetNewPoints(event, 0, {{0, 0, 5}, {1, 0, 5}, {2, 0, 5}, {3, 0, 5}, {4, 0, 5}});
     });
     ASSERT_TRUE(replica.CheckConsistency());
-    ExpectReference(replica, 2, 0, 2, 2);
+    ExpectReference(replica, 2, 0, 2, 2, Eigen::Vector3d(2, 0, 5).norm());
 
     // Every part at once.
     const auto pose_1 = MakePose(0.3, 1, 1, 0);
@@ -400,11 +404,20 @@ TEST(MapReplicaTest, AppliesEveryTransactionPart) {
         event.added_observations = {{map::FrameId{2}, 2, map::MapPointId{5}},
                                     {map::FrameId{2}, 3, map::MapPointId{6}},
                                     {map::FrameId{3}, 2, map::MapPointId{6}}};
-        event.ResizeUpdatedPoints(1);
+        // Point 2's reference observation (Frame 0) is removed below: the Mapper
+        // sends the distance to the new reference (Frame 1, at its pose after
+        // this transaction) with the point.
+        event.ResizeUpdatedPoints(2);
         event.updated_ids[0] = {0};
         event.updated_positions.col(0) = Eigen::Vector3d(0, 1, 6).cast<precision_t>();
         event.updated_descriptors.col(0).setConstant(99);
         event.updated_normals.col(0) = Eigen::Vector3d(0, 1, 0).cast<precision_t>();
+        event.updated_distances.col(0)(0) = 6.25;
+        event.updated_ids[1] = {2};
+        event.updated_positions.col(1) = Eigen::Vector3d(2, 0, 5).cast<precision_t>();
+        event.updated_descriptors.col(1).setConstant(3);
+        event.updated_normals.col(1) = Eigen::Vector3d(0, 0, 1).cast<precision_t>();
+        event.updated_distances.col(1)(0) = 4.75;
         event.updated_poses = {{map::FrameId{1}, pose_1}};
         event.removed_observations = {{map::FrameId{0}, map::MapPointId{2}}};
         event.replaced_points = {{map::MapPointId{4}, map::MapPointId{3}}};
@@ -436,10 +449,10 @@ TEST(MapReplicaTest, AppliesEveryTransactionPart) {
     // Point 2 lost its reference observation (Frame 0): Frame 1 takes over.
     // Point 5's reference is the new Frame's own observation; point 6's
     // (Frame 2) is gone with its Frame.
-    ExpectReference(replica, 2, 1, 2, 2);
-    ExpectReference(replica, 3, 0, 3, 3);
-    ExpectReference(replica, 5, 3, 1, 1);
-    ExpectReference(replica, 6, 3, 2, 2);
+    ExpectReference(replica, 2, 1, 2, 2, 4.75);
+    ExpectReference(replica, 3, 0, 3, 3, Eigen::Vector3d(3, 0, 5).norm());
+    ExpectReference(replica, 5, 3, 1, 1, Eigen::Vector3d(5, 0, 5).norm());
+    ExpectReference(replica, 6, 3, 2, 2, Eigen::Vector3d(6, 0, 5).norm());
     EXPECT_FALSE(replica.Reference({1}).has_value());
     EXPECT_FALSE(replica.Reference({4}).has_value());
 }
@@ -455,20 +468,57 @@ TEST(MapReplicaTest, ReferenceReassignedOnFrameRemoval) {
         AddFrame(event, 5, MakePose(0.1, 1, 0, 0), {0, 0, 4}, {{2, 0}});
         SetNewPoints(event, 0, {{1, 2, 8}});
     });
-    ExpectReference(replica, 0, 3, 0, 1);
+    ExpectReference(replica, 0, 3, 0, 1, Eigen::Vector3d(1, 2, 8).norm());
 
-    // Frame 5 moves in the same transaction: the distance is from its new centre.
+    // Frame 5 moves and Frame 3 is removed in one transaction that also lists
+    // point 0 with the distance the Mapper computed to its new reference. The
+    // value (4.5) is deliberately not the geometric one: the replica takes it.
     const auto moved = MakePose(0.2, -3, 1, 2);
     ApplyTransaction(replica, 1, [&](TTransaction& event) {
+        event.ResizeUpdatedPoints(1);
+        event.updated_ids[0] = {0};
+        event.updated_positions.col(0) = Eigen::Vector3d(1, 2, 8).cast<precision_t>();
+        event.updated_descriptors.col(0).setConstant(1);
+        event.updated_normals.col(0) = Eigen::Vector3d(0, 0, 1).cast<precision_t>();
+        event.updated_distances.col(0)(0) = 4.5;
         event.updated_poses = {{map::FrameId{5}, moved}};
         event.removed_frames = {map::FrameId{3}};
     });
 
     EXPECT_TRUE(replica.CheckConsistency());
     ASSERT_TRUE(replica.IsAlive({0}));
-    ExpectReference(replica, 0, 5, 2, 4);
-    const Eigen::Vector3d centre = moved.Inverse().translation().cast<double>();
-    EXPECT_NEAR(replica.Reference({0})->distance, (Eigen::Vector3d(1, 2, 8) - centre).norm(), 1e-9);
+    ExpectReference(replica, 0, 5, 2, 4, 4.5);
+}
+
+TEST(MapReplicaTest, TakesSentReferenceDistance) {
+    TReplica replica;
+    // A new point whose sent distance is deliberately not ||X - C_first||.
+    ApplyTransaction(replica, 1, [](TTransaction& event) {
+        event.new_map = true;
+        AddFrame(event, 0, MakePose(0.3, 1, -2, 0.5), {2, 3}, {{0, 0}, {1, 1}});
+        SetNewPoints(event, 0, {{1, 2, 8}, {4, 5, 6}});
+        event.new_distances.col(0)(0) = 7.25;
+    });
+    ASSERT_TRUE(replica.Reference({0}).has_value());
+    EXPECT_EQ(replica.Reference({0})->distance, 7.25);
+
+    // An update with a new distance.
+    ApplyTransaction(replica, 1, [](TTransaction& event) {
+        event.ResizeUpdatedPoints(1);
+        event.updated_ids[0] = {0};
+        event.updated_positions.col(0) = Eigen::Vector3d(1, 2, 9).cast<precision_t>();
+        event.updated_descriptors.col(0).setConstant(5);
+        event.updated_normals.col(0) = Eigen::Vector3d(0, 0, 1).cast<precision_t>();
+        event.updated_distances.col(0)(0) = 9.5;
+    });
+    EXPECT_EQ(replica.Reference({0})->distance, 9.5);
+
+    // A pose-only transaction (the reference keyframe moves) leaves it alone.
+    ApplyTransaction(replica, 1, [](TTransaction& event) {
+        event.updated_poses = {{map::FrameId{0}, MakePose(1.0, 10, 10, 10)}};
+    });
+    EXPECT_EQ(replica.Reference({0})->distance, 9.5);
+    EXPECT_TRUE(replica.CheckConsistency());
 }
 
 TEST(MapReplicaTest, PointWithoutObservationsIsRemoved) {

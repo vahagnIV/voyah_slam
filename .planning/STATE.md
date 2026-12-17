@@ -4,10 +4,10 @@ current_phase: "03.2"
 current_phase_name: grpc-event-observer
 status: executing
 stopped_at: Phase 03.1 complete, ready to plan Phase 4
-last_updated: "2026-12-13T11:14:27.301Z"
-last_activity: 2026-12-13
+last_updated: "2026-12-15T20:24:52.133Z"
+last_activity: 2026-12-16
 last_activity_desc: Phase 3.2 gRPC Event Observer inserted
-state_head: e2ceb94540631ffb83596d30428d5198c6b0fefe
+state_head: 280a250da5ec658368dd8ff164d095f6b66ce350
 progress:
   total_phases: 9
   completed_phases: 3
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-11-06)
 Phase: 03.2 (grpc-event-observer) — READY TO EXECUTE
 Plan: Not started
 Status: Ready to execute
-Last activity: 2026-12-13 — Phase 3.2 gRPC Event Observer inserted
+Last activity: 2026-12-16 - Completed quick task 261214-dpk: Refresh PointReference distance with the normal (D-18), release 0.12.0
 
 Progress: [███░░░░░░░] 33%
 
@@ -207,6 +207,12 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 - [All] No `.planning/config.json` existed: standard granularity and sequential phase ids were assumed.
 - 02-10: SlamTest.StereoGlobalBaRefinesLoop (synthetic stereo seed 3) fails at the default share bar 0.13 (true loop share 0.139-0.171); user decision needed on bar or scene (deferred-items.md)
 - 03-15 gate (resolved 2026-12-03): SlamTest.StereoRelocalizesAfterBlackout failed in 4 full check_all runs right after a 6.5 h suspend; a quiet re-run at 4623d9d passed 981 of 981. Timing sensitivity stays a TODO item.
+
+### Quick Tasks Completed
+
+| # | Description | Date | Commit | Directory |
+|---|-------------|------|--------|-----------|
+| 261214-dpk | Refresh PointReference distance with the normal (D-18), release 0.12.0 | 2026-12-16 | 280a250 | [261214-dpk-refresh-pointreference-distance-with-the](./quick/261214-dpk-refresh-pointreference-distance-with-the/) |
 
 ### Roadmap Evolution
 
