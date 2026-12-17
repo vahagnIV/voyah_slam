@@ -1420,6 +1420,38 @@ Quality" (smoke table there).
       one second shutdown deadline of the gRPC server waiting for the blocked
       `Write`, to be checked before tightening it.
 
+## Phase 3.2 code review findings deferred (2026-12-17, `.planning/phases/03.2-grpc-event-observer/03.2-REVIEW.md`)
+
+The Info findings of the Phase 3.2 code review. CR-01 and WR-01 to WR-05 were fixed before the
+0.12.1 release.
+
+- [ ] IN-01: `AtlasMirror` does not flag a `Gap` on an `omit_snapshot` stream: it keeps applying
+      later transactions on a map that lost some, `in_sync()` is never true there and
+      `stream_position()` never advances. Since the CR-01 fix such a diverged mirror may also end
+      the stream with a bound error. Suggested fix: mark the mirror as possibly diverged on
+      `on_gap` (a `gap_seen()` flag) and document the no-snapshot behavior.
+- [ ] IN-02: the client does not validate `Hello` (`observer_client.cpp`): a server with another
+      descriptor size shows up later as a confusing per-event decode error, and a stream whose
+      first message is not `Hello` is accepted. Suggested fix: end the stream with a clear
+      message on a `schema_version` or `descriptor_size` mismatch, or a missing `Hello`.
+- [ ] IN-03: `DistortionModelCache` (`measurement_codec.cpp`) grows without bound when a hostile
+      server sends a fresh distortion model per frame. Suggested fix: cap it (for example 256
+      models) and fail the stream beyond that.
+- [ ] IN-04: with `with_grpc=True`, the Conan umbrella `voyahslam::voyahslam` aggregates
+      `voyah_grpc` too (so gRPC, protobuf, libpng and libjpeg-turbo), contradicting the CMake
+      config comment "not part of the umbrella". The default package is unaffected. Suggested
+      fix: set the umbrella's components explicitly to the four core ones, or correct the comment.
+- [ ] IN-05: the full_slam apps print a nonsense host for `unix:` or colon-less `--grpc`
+      addresses (`substr(0, rfind(':'))`). Suggested fix: print the address as given when it has
+      no `host:port` shape.
+- [ ] IN-06: `ObserverServer` `Impl::Start()` leaves the lifecycle in `Starting` (port bound,
+      ticker running) when a step after `BuildAndStart` throws, so a retry throws "called twice";
+      `Stop()` and the destructor still clean up. Suggested fix: on failure, stop what started and
+      revert to `Created` before rethrowing.
+- [ ] IN-07: `ImageStreamTest.PublishNeverBlocks` asserts a 2 s wall-clock bound that a loaded
+      machine can miss under `check_all`. Suggested fix: raise it to about 20 s or drop it; the
+      structural assertions are the meaningful ones.
+
 ## Visualization
 
 - [ ] Event serialization + transport (HTTP or ROS) for a remote viewer: a
