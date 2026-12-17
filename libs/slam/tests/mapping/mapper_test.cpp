@@ -959,6 +959,9 @@ protected:
             if (!expected) {
                 continue;
             }
+            // No alive point under the Mapper's removal rule: fewer than 2
+            // weighted observations (a stereo-matched one counts 2).
+            EXPECT_GE(MapperTestAccess::WeightedObservations(mapper_, point), 2u) << "point " << p;
             const std::optional<map::PointReference>& actual = replica().Reference(point);
             ASSERT_TRUE(actual.has_value()) << "point " << p;
             EXPECT_EQ(actual->keyframe, expected->keyframe) << "point " << p;
@@ -2389,6 +2392,31 @@ TEST_F(MapperQualityTest, RemovesBaOutliers) {
     ExpectReplicaConsistent();
 }
 
+TEST_F(MapperQualityTest, OutlierRemovalDropsPointLeftWithOneObservation) {
+    // An outlier removal (local BA's and the merge weld's path) leaves an
+    // initial point with one mono observation: the point is removed, as a
+    // point with fewer than 2 weighted observations, and listed as removed.
+    SetUpMonoMap();
+    const map::MapPointId point = second_.observed_points.at(0);
+    ASSERT_EQ(MapperTestAccess::Covisibility(mapper_).NumObservations(point), 2u);
+    ASSERT_EQ(MapperTestAccess::WeightedObservations(mapper_, point), 2u);
+    MapperTestAccess::RemoveOutlierObservation(mapper_, second_.frame_id, point);
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    const auto& removed = published[0].removed_observations;
+    EXPECT_NE(std::find_if(removed.begin(), removed.end(),
+                           [&](const events::RemovedObservation& r) {
+                               return r.frame == second_.frame_id && r.point == point;
+                           }),
+              removed.end());
+    const auto& removed_points = published[0].removed_points;
+    EXPECT_NE(std::find(removed_points.begin(), removed_points.end(), point), removed_points.end());
+    EXPECT_FALSE(MapperTestAccess::Reference(mapper_, point).has_value());
+    EXPECT_EQ(MapperTestAccess::Covisibility(mapper_).NumObservations(point), 0u);
+    EXPECT_FALSE(replica().IsAlive(point));
+    ExpectReplicaConsistent();
+}
+
 TEST_F(MapperQualityTest, UrgentEventStopsBa) {
     // The same outlier, but an urgent FrameTracked arrives once transaction 1
     // is out: BA stops before its first iteration and removes nothing.
@@ -3385,6 +3413,92 @@ TEST_F(MapperGraphTest, ParentWithoutSharedPointsIsNewestFrame) {
     EXPECT_EQ(published[0].frame().parent, second_.frame_id);
     ExpectReplicaConsistent();
     ExpectSpanningTree();
+}
+
+TEST_F(MapperGraphTest, OutlierRemovalKeepsSingleStereoObservation) {
+    // Frame A tracks half of Frame 0's points. Removing Frame 0's observation
+    // of a point both observe stereo-matched (an outlier of local BA or of the
+    // merge weld) leaves one stereo-matched observation, 2 weighted ones: the
+    // point is kept and its reference moves to A, with its distance sent.
+    SetUpStereoMap();
+    std::vector<Pair> pairs = PairsOf(first_);
+    pairs.resize(pairs.size() / 2);
+    const PublishedFrame a_part = CreateStereoFrame(1.0, pairs, first_.frame_id)[0].frame();
+    const map::FrameId a = a_part.frame_id;
+    const map::CovisibilityIndex& covisibility = MapperTestAccess::Covisibility(mapper_);
+    std::optional<map::MapPointId> found;
+    for (const map::MapPointId point : covisibility.Points(a)) {
+        if (covisibility.Contains(first_.frame_id, point) &&
+            MapperTestAccess::WeightedObservations(mapper_, point) == 4) {
+            found = point;
+            break;
+        }
+    }
+    ASSERT_TRUE(found.has_value()) << "no point stereo-matched in both Frames";
+    const map::MapPointId point = *found;
+    ASSERT_EQ(MapperTestAccess::Reference(mapper_, point)->keyframe, first_.frame_id);
+
+    MapperTestAccess::RemoveOutlierObservation(mapper_, first_.frame_id, point);
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    EXPECT_TRUE(replica().IsAlive(point));
+    EXPECT_EQ(covisibility.NumObservations(point), 1u);
+    EXPECT_EQ(MapperTestAccess::WeightedObservations(mapper_, point), 2u);
+    ASSERT_TRUE(MapperTestAccess::Reference(mapper_, point).has_value());
+    EXPECT_EQ(MapperTestAccess::Reference(mapper_, point)->keyframe, a);
+    ASSERT_TRUE(replica().Reference(point).has_value());
+    EXPECT_EQ(replica().Reference(point)->keyframe, a);
+    const auto& updated = published[0].updated_ids;
+    EXPECT_NE(std::find(updated.begin(), updated.end(), point), updated.end());
+    const auto& removed_points = published[0].removed_points;
+    EXPECT_EQ(std::find(removed_points.begin(), removed_points.end(), point), removed_points.end());
+    ExpectReplicaConsistent();
+}
+
+TEST_F(MapperGraphTest, CullingKeepsSingleStereoObservation) {
+    // Frame A tracks half of Frame 0's points and adds its close points. When
+    // A is culled, each tracked point keeps Frame 0's stereo-matched
+    // observation (2 weighted observations) and stays; A's own close points
+    // are left without an observation and go.
+    SetUpStereoMap();
+    std::vector<Pair> pairs = PairsOf(first_);
+    pairs.resize(pairs.size() / 2);
+    const PublishedFrame a_part = CreateStereoFrame(1.0, pairs, first_.frame_id)[0].frame();
+    const map::FrameId a = a_part.frame_id;
+    const map::CovisibilityIndex& covisibility = MapperTestAccess::Covisibility(mapper_);
+    std::vector<map::MapPointId> tracked;
+    std::vector<map::MapPointId> own;
+    for (const map::MapPointId point : covisibility.Points(a)) {
+        if (covisibility.Contains(first_.frame_id, point)) {
+            ASSERT_EQ(covisibility.NumObservations(point), 2u) << "point " << point.value;
+            tracked.push_back(point);
+        } else {
+            own.push_back(point);
+        }
+    }
+    ASSERT_FALSE(tracked.empty());
+
+    MapperTestAccess::CullFrame(mapper_, a);
+    const std::vector<Published> published = TakeCaptured();
+    ASSERT_EQ(published.size(), 1u);
+    EXPECT_EQ(published[0].removed_frames, std::vector<map::FrameId>{a});
+    const auto& removed_points = published[0].removed_points;
+    for (const map::MapPointId point : tracked) {
+        EXPECT_TRUE(replica().IsAlive(point)) << "point " << point.value;
+        EXPECT_EQ(covisibility.NumObservations(point), 1u) << "point " << point.value;
+        EXPECT_EQ(MapperTestAccess::WeightedObservations(mapper_, point), 2u) << "point " << point.value;
+        const std::optional<map::PointReference> reference = MapperTestAccess::Reference(mapper_, point);
+        ASSERT_TRUE(reference.has_value()) << "point " << point.value;
+        EXPECT_EQ(reference->keyframe, first_.frame_id) << "point " << point.value;
+        EXPECT_EQ(std::find(removed_points.begin(), removed_points.end(), point), removed_points.end())
+            << "point " << point.value;
+    }
+    for (const map::MapPointId point : own) {
+        EXPECT_FALSE(replica().IsAlive(point)) << "point " << point.value;
+        EXPECT_NE(std::find(removed_points.begin(), removed_points.end(), point), removed_points.end())
+            << "point " << point.value;
+    }
+    ExpectReplicaConsistent();
 }
 
 TEST_F(MapperGraphTest, CulledFrameChildrenAreReparented) {

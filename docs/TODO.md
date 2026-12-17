@@ -47,8 +47,12 @@ as soon as they come up.
     culling make ids ~6× the live points, the Tracker scans all ids per frame.
     Estimate for 5000 stereo frames: ~140 MB and ~540k ids scanned per frame
     (see OQ 2); compact or index live points.
-  - BA outlier removal keeps a point with 1 observation (removes only at 0);
-    Frame culling removes below 2. Align (ORB-SLAM3 removes < 2 in culling only).
+  - ~~BA outlier removal keeps a point with 1 observation (removes only at 0);
+    Frame culling removes below 2. Align (ORB-SLAM3 removes < 2 in culling only).~~
+    (done 2026-12-17, 0.12.2, branch `fix/single-observation-points`): one rule,
+    `Mapper::DropIfUnderObserved`: a point goes when fewer than 2 weighted
+    observations are left (a stereo-matched one counts 2), after local-BA and
+    merge-weld outliers and Frame culling (DESIGN decisions log 2026-12-17).
   - An urgent event during T1 stops BA before its first iteration, yet T2 still
     republishes every unchanged pose and point; skip unchanged entries.
   - Test the Mapper's fallback when `reference_frame_id` names a culled Frame.
@@ -1291,10 +1295,18 @@ Quality" (smoke table there).
       merge: the Mapper sends the refreshed `new_distances` / `updated_distances`
       and replicas take them.
 - [ ] **Drop points left with <= 2 observations (ORB-SLAM3 rule, 2026-12-16).**
-      The Mapper drops a point only when 1 observation is left
-      (`Mapper::RemoveFrame`, `NumObservations(point) < 2` in
-      `libs/slam/src/mapping/mapper_quality.cpp`) and local BA outlier removal
-      only at 0; ORB-SLAM3's `MapPoint::EraseObservation` marks it bad at <= 2.
+      Since 0.12.2 the Mapper removes a point when fewer than 2 weighted
+      observations are left (a stereo-matched observation counts 2), after
+      local-BA and weld outliers and Frame culling (`Mapper::DropIfUnderObserved`,
+      `libs/slam/src/mapping/mapper_quality.cpp`); ORB-SLAM3's
+      `MapPoint::EraseObservation` marks it bad at <= 2, so it would also remove
+      points with exactly 2 weighted observations (two mono or one stereo-matched).
+      The < 2 rule on corridor1 with loop closing (DESIGN "Package version
+      0.12.2"): mono median ATE 0.0956 -> 0.1078 m (runs 0.1063/0.0956/0.0824 ->
+      0.1078/0.0904/0.1227, final points about 85k -> 83.4k/61.7k/79.4k; accepted
+      by the user as run-to-run noise), stereo median 0.1018 -> 0.0891 m (points
+      about 95k either way); losses and maps unchanged. The <= 2 rule removes
+      more (trial below), so it needs the same before/after runs against 0.12.2.
       Low-parallax points with 2 observations become gross depth outliers after
       global BA (synthetic mono loop: about 92% of the outliers above 0.5 m have
       exactly 2 observations, about 48% under 1 degree of parallax; 132 such
@@ -1394,7 +1406,9 @@ Quality" (smoke table there).
       more than one position) failed once in 240 runs, because a starved
       registrar thread can join every client after the stream ended. Make the
       joins wait for the observer to pass each target by a handshake rather
-      than by `yield()` polling.
+      than by `yield()` polling. Seen again 2026-12-17 (0.12.2 gate): failed in
+      one `check_all` and in the single `ctest -R` re-run right after it, then
+      passed 40 of 40 runs alone and the next full `check_all`.
 - [ ] **Rate-limit the overflow warning** (plan 03.2-05): every overflow of a
       slow client logs one warning from the observer thread, so a client that
       never keeps up and gets Gaps logs about once per bound's worth of

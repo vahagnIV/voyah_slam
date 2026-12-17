@@ -5,7 +5,7 @@ current_phase_name: gRPC Event Observer
 status: verifying
 stopped_at: Phase 03.1 complete, ready to plan Phase 4
 last_updated: "2026-12-16T16:27:20.688Z"
-last_activity: 2026-12-16
+last_activity: 2026-12-17
 last_activity_desc: Phase 03.2 execution started
 state_head: f205b49b18ee799e81f834215d1b77fbcb93a1ee
 progress:
@@ -213,6 +213,7 @@ None in `.planning/todos/`. Pending work is tracked in `docs/TODO.md` (about 193
 | # | Description | Date | Commit | Directory |
 |---|-------------|------|--------|-----------|
 | 261214-dpk | Refresh PointReference distance with the normal (D-18), release 0.12.0 | 2026-12-16 | 280a250 | [261214-dpk-refresh-pointreference-distance-with-the](./quick/261214-dpk-refresh-pointreference-distance-with-the/) |
+| 261217-mrd | Drop map points left with fewer than 2 weighted observations (one rule for BA/weld outliers and Frame culling), release 0.12.2 with the Android gRPC build fix; corridor1 mono rule (b) missed by 1.5 mm, accepted by the user (B) | 2026-12-17 | 2dfea02 | [261217-mrd-drop-map-points-left-with-a-single-obser](./quick/261217-mrd-drop-map-points-left-with-a-single-obser/) |
 
 ### Roadmap Evolution
 
