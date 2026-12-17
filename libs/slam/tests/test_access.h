@@ -94,6 +94,27 @@ struct MapperTestAccess {
         out_mapper.num_map_points_.store(out_mapper.Active().map_points.size(), std::memory_order_release);
         out_mapper.observable_.Notify(std::move(event));
     }
+    // Removes `frame`'s observation of `point` through the outlier path of
+    // local BA and the merge weld (RemoveOutlierObservation, FinishRefinement)
+    // and publishes it as one transaction.
+    template <typename TFeatureExtractor>
+    static void RemoveOutlierObservation(Mapper<TFeatureExtractor>& out_mapper, map::FrameId frame,
+                                         map::MapPointId point) {
+        auto event = out_mapper.CreateTransaction();
+        std::vector<map::MapPointId> changed;
+        if (out_mapper.RemoveOutlierObservation(frame, point, *event)) {
+            changed.push_back(point);
+        }
+        out_mapper.FinishRefinement(std::move(changed), *event);
+        out_mapper.num_map_points_.store(out_mapper.Active().map_points.size(), std::memory_order_release);
+        out_mapper.observable_.Notify(std::move(event));
+    }
+    // The Mapper's weighted observation count of `point` (a stereo-matched
+    // observation counts 2).
+    template <typename TFeatureExtractor>
+    static size_t WeightedObservations(const Mapper<TFeatureExtractor>& mapper, map::MapPointId point) {
+        return mapper.WeightedObservations(point);
+    }
     // Everything a loop correction can touch in map `map`, for an exact
     // before / after comparison (the live map of a rejected correction must not
     // change by a bit).

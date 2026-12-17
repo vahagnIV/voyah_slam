@@ -420,12 +420,8 @@ auto Mapper<TFeatureExtractor>::WeldWindows(const std::vector<map::FrameId>& fre
         if (result.inlier[o] || !Active().map_points.IsValid(point)) {
             continue;
         }
-        Active().covisibility.Remove(observer, point);
-        out_event.removed_observations.push_back({observer, point});
         ++num_outliers;
-        if (Active().covisibility.NumObservations(point) == 0) {
-            RemovePoint(point, out_event);
-        } else {
+        if (RemoveOutlierObservation(observer, point, out_event)) {
             out_changed.push_back(point);
         }
     }

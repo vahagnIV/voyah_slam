@@ -674,6 +674,12 @@ private:
     // Removes `point` with all its observations and lists it in `out_event`'s
     // removed points.
     void RemovePoint(map::MapPointId point, events::MapTransaction<TFeatureExtractor>& out_event);
+    // Removes `frame`'s observation of `point` (an outlier of local BA or of
+    // the merge weld), lists it in `out_event`'s removed observations and
+    // removes the point when no observation is left. Returns true if the
+    // point is still alive.
+    bool RemoveOutlierObservation(map::FrameId frame, map::MapPointId point,
+                                  events::MapTransaction<TFeatureExtractor>& out_event);
     // Binocular `keyframe`: a point per untracked stereo-matched feature
     // closer than the close depth, and at least for the min_close_points
     // closest, at its stereo back-projection. Marks their features in

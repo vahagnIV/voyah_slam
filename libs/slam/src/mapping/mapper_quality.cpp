@@ -455,12 +455,8 @@ void Mapper<TFeatureExtractor>::LocalBundleAdjust(
         if (result.inlier[o] || !Active().map_points.IsValid(point)) {
             continue;
         }
-        Active().covisibility.Remove(observer, point);
-        out_event.removed_observations.push_back({observer, point});
         ++last_local_ba_.num_outliers;
-        if (Active().covisibility.NumObservations(point) == 0) {
-            RemovePoint(point, out_event);
-        }
+        RemoveOutlierObservation(observer, point, out_event);  // its point is in out_changed already
     }
 }
 
@@ -532,6 +528,18 @@ void Mapper<TFeatureExtractor>::RemoveFrame(map::FrameId frame,
             out_changed.push_back(point);
         }
     }
+}
+
+template <typename TFeatureExtractor>
+bool Mapper<TFeatureExtractor>::RemoveOutlierObservation(map::FrameId frame, map::MapPointId point,
+                                                         events::MapTransaction<TFeatureExtractor>& out_event) {
+    Active().covisibility.Remove(frame, point);
+    out_event.removed_observations.push_back({frame, point});
+    if (Active().covisibility.NumObservations(point) == 0) {
+        RemovePoint(point, out_event);
+        return false;
+    }
+    return true;
 }
 
 template <typename TFeatureExtractor>
@@ -629,6 +637,8 @@ void Mapper<TFeatureExtractor>::FinishRefinement(
                                          std::vector<map::MapPointId>&);                           \
     template void Mapper<FE>::RemoveFrame(map::FrameId, events::MapTransaction<FE>&,               \
                                           std::vector<map::MapPointId>&);                          \
+    template bool Mapper<FE>::RemoveOutlierObservation(map::FrameId, map::MapPointId,              \
+                                                       events::MapTransaction<FE>&);               \
     template void Mapper<FE>::ReparentChildren(map::FrameId, events::MapTransaction<FE>&);         \
     template void Mapper<FE>::FinishRefinement(std::vector<map::MapPointId>,                       \
                                                events::MapTransaction<FE>&);
