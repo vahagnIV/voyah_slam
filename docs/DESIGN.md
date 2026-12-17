@@ -1240,6 +1240,11 @@ and any number it does not know.
   the replica leaves the replica behind the source, so from then on every
   session that wants a snapshot is closed at admission instead of getting a wrong
   map. The observer thread's function catches whatever is left as a last guard.
+  That guard can retry safely because the admission allocates first (room in the
+  vectors of waiting and admitted sessions) and only then takes registrations
+  from the queue and changes session states, with no allocation in between: a
+  `bad_alloc` there leaves everything as it was, and the next wake admits the
+  sessions (`SessionFanOutTest.AdmissionThatThrowsLosesNoSession`).
   A session closed for any of these failures, or because its registration or a
   Gap could not be queued (WR-05), records the reason (`EventSession::failure`;
   an image session's `failed`) before it is closed; its handler then ends with

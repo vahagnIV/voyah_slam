@@ -280,9 +280,12 @@ void ObserverServer::Impl::Start() {
         try {
             did_work = hub.ProcessPending(inbox);
         } catch (const std::exception& error) {
-            // The hub contains what an event or a snapshot copy throws; this is
-            // the last guard, so nothing ends the observer thread (and with it
-            // the process) from here. The next wake (at most one tick) retries.
+            // The hub contains what an event or a snapshot copy throws, and its
+            // admission allocates before it takes or changes a session, so what
+            // reaches here (an allocation failure while it grows a vector of
+            // sessions) left the hub as it was: the next wake (at most one tick)
+            // retries. This is the last guard: nothing ends the observer thread
+            // (and with it the process) from here.
             log->error("ObserverServer: the observer thread caught: {}", error.what());
         }
         const uint64_t ticks_now = ticks.load(std::memory_order_acquire);

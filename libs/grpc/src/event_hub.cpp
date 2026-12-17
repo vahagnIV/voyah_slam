@@ -110,11 +110,23 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
         }
         return *copy;
     };
+    // Every allocation of the admission happens before a session is taken or
+    // changed: a throw (std::bad_alloc) leaves the registrations queued and the
+    // states untouched, so the next pass admits them. Inside the erase_if below
+    // nothing allocates (a throw there would lose sessions or leave a null
+    // pointer in waiting_).
     std::shared_ptr<EventSession> registration;
-    while (registrations_.try_dequeue(registration)) {
+    while (true) {
+        if (waiting_.size() == waiting_.capacity()) {
+            if (options_.fault_for_testing) options_.fault_for_testing("register");
+            waiting_.reserve(std::max<size_t>(8, 2 * waiting_.capacity()));
+        }
+        if (!registrations_.try_dequeue(registration)) break;
         did_work = true;
-        waiting_.push_back(std::move(registration));
+        waiting_.push_back(std::move(registration));  // within capacity
     }
+    if (options_.fault_for_testing) options_.fault_for_testing("admit");
+    sessions_.reserve(sessions_.size() + waiting_.size());
     std::erase_if(waiting_, [&](const std::shared_ptr<EventSession>& waiting) {
         if (waiting->state.load(std::memory_order_acquire) == EventSession::State::Registering) {
             // Only a session that wants a snapshot costs a copy of the replica; one
@@ -137,7 +149,7 @@ bool EventHub::ProcessPending(events::AsyncObserver& inbox) {
                     expected,
                     snapshot ? EventSession::State::Snapshotting : EventSession::State::Live,
                     std::memory_order_acq_rel)) {
-                sessions_.push_back(waiting);
+                sessions_.push_back(waiting);  // within capacity
                 did_work = true;
             } else {
                 waiting->snapshot.store(nullptr, std::memory_order_relaxed);

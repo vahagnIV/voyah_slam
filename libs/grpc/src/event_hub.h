@@ -60,9 +60,11 @@ struct EventHubOptions {
         return std::chrono::steady_clock::now();
     };
     // A test hook, empty in production: called on the observer thread with
-    // "event" before each popped event is applied and encoded, and with "copy"
-    // before each copy of the replica for a snapshot. A test throws from it to
-    // check that the observer thread survives (WR-01).
+    // "event" before each popped event is applied and encoded, with "copy"
+    // before each copy of the replica for a snapshot, and with "register" and
+    // "admit" before the admission grows its vectors of waiting and admitted
+    // sessions. A test throws from it to check that the observer thread survives
+    // (WR-01) and that admission loses no session (IN-04).
     std::function<void(std::string_view stage)> fault_for_testing;
 };
 

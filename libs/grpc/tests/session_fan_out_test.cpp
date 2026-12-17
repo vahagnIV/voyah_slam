@@ -15,6 +15,7 @@
 #include <new>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -761,4 +762,36 @@ TEST(SessionFanOutTest, FailureClosedSessionsEndFailed) {
     tracking->thread.join();
     EXPECT_EQ(tracking->end, detail::SessionEnd::Stopped);
     EXPECT_EQ(tracking->session->failure.load(), detail::EventSession::Failure::None);
+}
+
+// An allocation failure while the observer admits registrations (the vectors of
+// waiting and admitted sessions) loses no session and corrupts nothing: the
+// throw reaches the observer thread's last guard before any state changed, and
+// the next pass admits the session normally (fix check IN-04).
+TEST(SessionFanOutTest, AdmissionThatThrowsLosesNoSession) {
+    for (const std::string_view stage : {"register", "admit"}) {
+        SCOPED_TRACE(std::string(stage));
+        events::AsyncObserver inbox("AdmissionThatThrowsLosesNoSession");
+        int throws_left = 1;
+        remote::detail::EventHubOptions options{1000};
+        options.fault_for_testing = [&](std::string_view at) {
+            if (at == stage && throws_left > 0) {
+                --throws_left;
+                throw std::bad_alloc();
+            }
+        };
+        remote::detail::EventHub hub(options, inbox.wake_signal());
+        events::Observable source;
+        const events::Subscription subscription = source.ConnectAsync(inbox);
+
+        const auto session = hub.Register();
+        EXPECT_THROW((void)hub.ProcessPending(inbox), std::bad_alloc);
+        EXPECT_EQ(throws_left, 0);
+        EXPECT_NO_THROW(while (hub.ProcessPending(inbox)) {});
+        EXPECT_EQ(session->state.load(), remote::detail::EventSession::State::Snapshotting);
+
+        source.Notify(remote_test::MakeTestTrackingLost());
+        EXPECT_NO_THROW(while (hub.ProcessPending(inbox)) {});
+        EXPECT_EQ(Drain(*session).size(), 1u);
+    }
 }
