@@ -194,7 +194,10 @@ int main(int argc, char** argv) {
     std::atomic<bool> got_hello{false};
     std::atomic<bool> events_closed{false};
     std::atomic<bool> images_closed{!config.images.has_value()};
-    std::atomic<std::shared_ptr<const mapping::MapSnapshot>> final_map;
+    // Written once by the event reader thread in on_closed, read after
+    // client.Stop() has joined that thread (the join orders the two), so a
+    // plain shared_ptr (libc++ has no std::atomic<std::shared_ptr>).
+    std::shared_ptr<const mapping::MapSnapshot> final_map;
     std::atomic<uint64_t> images_received{0};
 
     remote::EventHandlers next;
@@ -211,7 +214,7 @@ int main(int argc, char** argv) {
     };
     next.on_closed = [&](const remote::StreamStatus& status) {
         // Last call of the event reader thread: the mirror is complete here.
-        final_map.store(mirror.Snapshot());
+        final_map = mirror.Snapshot();
         if (status.code != 0) Print("event stream closed: code %d %s\n", status.code, status.message.c_str());
         events_closed.store(true);
     };
@@ -256,7 +259,7 @@ int main(int argc, char** argv) {
         if (count > 0) Print("events %s: %llu\n", EventTypeName(type), static_cast<unsigned long long>(count));
     }
     if (config.images) Print("images received: %llu\n", static_cast<unsigned long long>(images_received.load()));
-    const std::shared_ptr<const mapping::MapSnapshot> map = final_map.load();
+    const std::shared_ptr<const mapping::MapSnapshot> map = final_map;
     size_t keyframes = 0;
     size_t points = 0;
     if (map) {

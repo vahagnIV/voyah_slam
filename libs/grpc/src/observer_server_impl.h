@@ -18,6 +18,8 @@
 #include <voyahslam/remote/observer_server.h>
 #include <voyahslam/remote/v1/slam_observer.grpc.pb.h>
 
+#include "atomic_shared_ptr.h"
+
 #include "event_hub.h"
 #include "image_hub.h"
 
@@ -31,7 +33,7 @@ class PeerBoard {
 public:
     explicit PeerBoard(size_t capacity)
         : size_(capacity),
-          slots_(std::make_unique<std::atomic<std::shared_ptr<const std::string>>[]>(capacity)) {}
+          slots_(std::make_unique<detail::AtomicSharedPtr<const std::string>[]>(capacity)) {}
 
     // The slot index, or size() when every slot is taken (the number of streams
     // is bounded by the client caps, so this does not happen).
@@ -59,7 +61,7 @@ public:
 
 private:
     size_t size_;
-    std::unique_ptr<std::atomic<std::shared_ptr<const std::string>>[]> slots_;
+    std::unique_ptr<detail::AtomicSharedPtr<const std::string>[]> slots_;
 };
 
 struct ObserverServer::Impl {

@@ -3,6 +3,7 @@
 voyah_add_test_binary(voyah_grpc_tests
     LABEL unit
     SOURCES
+        atomic_shared_ptr_test.cpp
         codec_test.cpp
         codec_validation_test.cpp
         image_codec_test.cpp
