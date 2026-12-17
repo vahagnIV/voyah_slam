@@ -521,10 +521,10 @@ void Mapper<TFeatureExtractor>::RemoveFrame(map::FrameId frame,
     ReparentChildren(frame, out_event);
     Active().keyframes[frame.value - Active().first_slot.value].reset();
     out_event.removed_frames.push_back(frame);
+    // The Frame's observations and slot are gone, so each point is judged on
+    // its remaining observations only.
     for (const map::MapPointId point : points) {
-        if (Active().covisibility.NumObservations(point) < 2) {
-            RemovePoint(point, out_event);
-        } else {
+        if (!DropIfUnderObserved(point, out_event)) {
             out_changed.push_back(point);
         }
     }
@@ -535,10 +535,16 @@ bool Mapper<TFeatureExtractor>::RemoveOutlierObservation(map::FrameId frame, map
                                                          events::MapTransaction<TFeatureExtractor>& out_event) {
     Active().covisibility.Remove(frame, point);
     out_event.removed_observations.push_back({frame, point});
-    if (Active().covisibility.NumObservations(point) == 0) {
-        RemovePoint(point, out_event);
+    return !DropIfUnderObserved(point, out_event);
+}
+
+template <typename TFeatureExtractor>
+bool Mapper<TFeatureExtractor>::DropIfUnderObserved(map::MapPointId point,
+                                                    events::MapTransaction<TFeatureExtractor>& out_event) {
+    if (WeightedObservations(point) >= kMinWeightedObservations) {
         return false;
     }
+    RemovePoint(point, out_event);
     return true;
 }
 
@@ -639,6 +645,7 @@ void Mapper<TFeatureExtractor>::FinishRefinement(
                                           std::vector<map::MapPointId>&);                          \
     template bool Mapper<FE>::RemoveOutlierObservation(map::FrameId, map::MapPointId,              \
                                                        events::MapTransaction<FE>&);               \
+    template bool Mapper<FE>::DropIfUnderObserved(map::MapPointId, events::MapTransaction<FE>&);   \
     template void Mapper<FE>::ReparentChildren(map::FrameId, events::MapTransaction<FE>&);         \
     template void Mapper<FE>::FinishRefinement(std::vector<map::MapPointId>,                       \
                                                events::MapTransaction<FE>&);

@@ -674,10 +674,22 @@ private:
     // Removes `point` with all its observations and lists it in `out_event`'s
     // removed points.
     void RemovePoint(map::MapPointId point, events::MapTransaction<TFeatureExtractor>& out_event);
+    // The point-removal rule (2026-12-17): a point whose weighted
+    // observations (WeightedObservations: a stereo-matched observation counts
+    // 2, ORB-SLAM3's nObs) fall below kMinWeightedObservations is removed. A
+    // lone mono observation does not constrain the point's depth; one
+    // stereo-matched observation does. ORB-SLAM3's EraseObservation removes
+    // at 2 or fewer (docs/TODO.md, parked).
+    static constexpr size_t kMinWeightedObservations = 2;
+    // Applies the rule to `point` after an observation removal: removes it
+    // through RemovePoint (so it is listed in `out_event`'s removed points)
+    // iff it has fewer than kMinWeightedObservations weighted observations.
+    // Every observation removal of local-BA and weld outliers and of Frame
+    // culling goes through here. Returns true if `point` was removed.
+    bool DropIfUnderObserved(map::MapPointId point, events::MapTransaction<TFeatureExtractor>& out_event);
     // Removes `frame`'s observation of `point` (an outlier of local BA or of
     // the merge weld), lists it in `out_event`'s removed observations and
-    // removes the point when no observation is left. Returns true if the
-    // point is still alive.
+    // applies DropIfUnderObserved. Returns true if the point is still alive.
     bool RemoveOutlierObservation(map::FrameId frame, map::MapPointId point,
                                   events::MapTransaction<TFeatureExtractor>& out_event);
     // Binocular `keyframe`: a point per untracked stereo-matched feature
@@ -762,8 +774,10 @@ private:
     // the other observers of those points are fixed, as is the map's first
     // Frame. Skipped without a free Frame that has an observation or without a
     // fixed Frame. Poses and points are applied; outliers are removed only
-    // once the robust stage has finished. The optimized points, and those
-    // that lost an observation, are appended to `out_changed`.
+    // once the robust stage has finished (RemoveOutlierObservation: a point
+    // left with fewer than 2 weighted observations is removed). The optimized
+    // points, and those that lost an observation, are appended to
+    // `out_changed`.
     void LocalBundleAdjust(map::FrameId frame, events::MapTransaction<TFeatureExtractor>& out_event,
                            std::vector<map::MapPointId>& out_changed);
     // Frame culling (spec section 4.2): removes each covisible Frame of
@@ -773,8 +787,9 @@ private:
     void CullFrames(map::FrameId frame, events::MapTransaction<TFeatureExtractor>& out_event,
                     std::vector<map::MapPointId>& out_changed);
     // Drops the Frame and its observations, re-parenting its children; a
-    // point left with fewer than 2 observations is removed, the others are
-    // appended to `out_changed`.
+    // point left with fewer than 2 weighted observations is removed
+    // (DropIfUnderObserved: one stereo-matched observation keeps it), the
+    // others are appended to `out_changed`.
     void RemoveFrame(map::FrameId frame, events::MapTransaction<TFeatureExtractor>& out_event,
                      std::vector<map::MapPointId>& out_changed);
     // After transaction 2's removals: each changed point still alive whose
@@ -937,7 +952,9 @@ private:
     // window, merge window)): BundleAdjust of the `free` and `fixed` Frames
     // with every point they observe, through their observations only. Poses
     // and points are applied; outlier observations are removed once the robust
-    // stage has finished, and their points appended to `out_changed`. Returns
+    // stage has finished (RemoveOutlierObservation: a point left with fewer
+    // than 2 weighted observations is removed), and their surviving points
+    // appended to `out_changed`. Returns
     // the weld's own check: its observations and the share of them that the BA
     // marked outliers, counted before any is removed (a share measured after
     // the removal under-reports); not evaluated if the BA did not run or failed.
