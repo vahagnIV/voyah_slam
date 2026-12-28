@@ -418,6 +418,8 @@ map first and then the live events, so its copy of the map ends up equal to the 
 
 Enable it with the Conan option `with_grpc` (`conan create . --build=missing -pr:h
 profiles/linux-gcc13 -pr:b profiles/linux-gcc13 -o with_grpc=True`; static and shared both work).
+For Android: `conan create . --build=missing -pr:h profiles/android-arm64 -pr:b profiles/linux-gcc13
+-o with_grpc=True` (with `-pr:b default` the build-context protobuf fails to configure).
 The package then has the extra component `voyahslam::voyah_grpc`, which a consumer links next to
 `voyahslam::voyahslam`; gRPC, protobuf, libpng and libjpeg-turbo are used only inside it, and the
 default package and the Android package never depend on them. The first build compiles gRPC from
