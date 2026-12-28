@@ -1,8 +1,10 @@
 #include <dataset_reader/euroc_dataset_reader.h>
 
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 #include <voyahslam/geometry/distortion_models/brown_conrady_distortion_model.h>
 #include <voyahslam/geometry/distortion_models/kannala_brandt_distortion_model.h>
 #include <voyahslam/io/read_image.h>
@@ -217,7 +219,14 @@ MonocularFrame EurocDatasetReader::LoadMonocular(size_t idx) const {
 
 BinocularFrame EurocDatasetReader::LoadBinocular(size_t idx) const {
     if (!has_stereo()) Fail("dataset has no second camera");
-    return {timestamp(idx), LoadImage(0, idx), LoadImage(1, idx)};
+    // The right image is decoded on a second thread while this one decodes the
+    // left (two PNG decodes in sequence put the stereo feed over a 20 Hz period).
+    // get() rethrows its exception; if the left throws, the future's destructor
+    // waits for the right first. stb's decoder keeps no shared state.
+    std::future<images::TWorkingImage> right =
+        std::async(std::launch::async, [this, idx] { return LoadImage(1, idx); });
+    images::TWorkingImage left = LoadImage(0, idx);
+    return {timestamp(idx), std::move(left), right.get()};
 }
 
 images::TWorkingImage EurocDatasetReader::LoadImage(size_t camera_idx, size_t idx) const {
