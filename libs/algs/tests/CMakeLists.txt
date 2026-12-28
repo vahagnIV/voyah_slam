@@ -17,6 +17,7 @@ voyah_add_test_binary(voyah_algs_tests
         features/orb_extractor_workspace_test.cpp
         features/orb_extractor_mask_test.cpp
         features/stereo_matcher_test.cpp
+        features/hamming_distance_test.cpp
         geometry/geometry_test.cpp
         geometry/mlpnp_test.cpp
         geometry/pnp_test.cpp

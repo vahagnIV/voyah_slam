@@ -3,6 +3,8 @@
 #include "voyahslam/images/filter.h"
 #include "voyahslam/images/gaussian_blur.h"
 #include <cmath>
+#include <cstring>
+#include <random>
 
 namespace voyahslam::tests {
 
@@ -312,6 +314,44 @@ TEST_F(FilterTests, ApplySeparable_Matches2DForSeparableKernel) {
   for (unsigned y = 0; y < 5; ++y) {
     for (unsigned x = 0; x < 5; ++x) {
       ASSERT_NEAR(result_separable.At(y, x, 0), result_2d.At(y, x, 0), 0.01f);
+    }
+  }
+}
+
+// The buffer overload is the allocating one bit for bit (the ORB descriptors
+// depend on it, OrbExtractorGoldenTest): random 8-bit images of odd and even
+// sizes, kernels of several sizes (the extractor's 7-tap Gaussian among them),
+// a strided input view and output views of a larger buffer, as the extractor
+// uses them (one level-0 buffer for every pyramid level).
+TEST_F(FilterTests, ApplySeparableIntoBuffersEqualsAllocatingOverload) {
+  std::mt19937 rng(7);
+  std::uniform_int_distribution<int> pixel(0, 255);
+  const std::vector<std::pair<unsigned, float>> kernels{{3, 1.f}, {5, 1.2f}, {7, 2.f}};
+  const std::vector<std::pair<unsigned, unsigned>> sizes{{7, 9}, {8, 8}, {33, 17}, {66, 70}};
+  images::Image<uint8_t, 1> parent(80, 80);
+  for (unsigned y = 0; y < 80; ++y)
+    for (unsigned x = 0; x < 80; ++x) parent.Set(y, x, 0, static_cast<uint8_t>(pixel(rng)));
+  images::Image<float, 1> scratch_buffer(90, 90);
+  images::Image<float, 1> result_buffer(90, 90);
+  for (const auto &[kernel_size, sigma] : kernels) {
+    const auto kx = images::CreateGaussianKernelSeparableXFromSize(kernel_size, sigma);
+    const auto ky = images::CreateGaussianKernelSeparableYFromSize(kernel_size, sigma);
+    for (const auto &[width, height] : sizes) {
+      if (kernel_size / 2 >= width || kernel_size / 2 >= height) continue;
+      images::Image<uint8_t, 1> image(parent, 3, 5, width, height);  // strided view
+      const auto expected = images::Filter<uint8_t, 1, float>::ApplySeparable(kx, ky, image);
+      images::Image<float, 1> scratch(scratch_buffer, 0, 0, width, height);
+      images::Image<float, 1> result(result_buffer, 0, 0, width, height);
+      images::Filter<uint8_t, 1, float>::ApplySeparable(kx, ky, image, scratch, result);
+      for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+          const float a = expected.At(y, x, 0);
+          const float b = result.At(y, x, 0);
+          ASSERT_EQ(0, std::memcmp(&a, &b, sizeof(float)))
+              << "kernel " << kernel_size << ", image " << width << "x" << height << ", pixel (" << x
+              << ", " << y << "): " << a << " vs " << b;
+        }
+      }
     }
   }
 }

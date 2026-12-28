@@ -1,6 +1,7 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <future>
 #include <iostream>
 #include <thread>
 #include <utility>
@@ -128,11 +129,13 @@ int main(int argc, char** argv) {
         viewer.Start();
         slam.Start();
 
-        // One extraction scratch (image pyramid) per image, reused across frames; ready for
-        // extracting left and right on two threads.
+        // One extraction scratch (image pyramid) per image, reused across frames: left and
+        // right are extracted on two threads (the extractor is shared, DESIGN "ORB Extractor
+        // Workspace").
         TFeatureExtractor::Workspace left_workspace, right_workspace;
         dataset_reader::PlaybackClock clock(options.rate);
         full_slam::PlaybackStats stats;
+        full_slam::QueueMonitor queue(options.queue_csv);
         size_t num_frames = std::min(reader.size(), options.max_frames);
         bool quit = false;
         for (size_t i = 0; i < num_frames; ++i) {
@@ -143,10 +146,17 @@ int main(int argc, char** argv) {
             auto loaded = std::chrono::steady_clock::now();
             // A dropped frame keeps its timestamp but has no features.
             const bool dropped = options.Drops(i);
-            auto left = dropped ? TFeatureExtractor::TFeatures{}
-                                : extractor.DetectAndExtract(frame.left, full_slam::kNumFeatures, left_workspace);
-            auto right = dropped ? TFeatureExtractor::TFeatures{}
-                                 : extractor.DetectAndExtract(frame.right, full_slam::kNumFeatures, right_workspace);
+            TFeatureExtractor::TFeatures left, right;
+            if (!dropped) {
+                // The right image on a second thread while this one extracts the left. get()
+                // rethrows its exception; if the left throws, the future's destructor waits for
+                // the right first, so right_workspace and frame outlive it.
+                std::future<TFeatureExtractor::TFeatures> right_features = std::async(std::launch::async, [&] {
+                    return extractor.DetectAndExtract(frame.right, full_slam::kNumFeatures, right_workspace);
+                });
+                left = extractor.DetectAndExtract(frame.left, full_slam::kNumFeatures, left_workspace);
+                right = right_features.get();
+            }
             TBinocularMeasurement measurement(std::move(left), std::move(right), rig,
                                               frame.timestamp);
             auto extracted = std::chrono::steady_clock::now();
@@ -159,6 +169,7 @@ int main(int argc, char** argv) {
             }
             // The same timestamp as the measurement's: it is the image's identity for remote clients.
             slam.tracker().Track(std::move(measurement));
+            queue.Sample(reader.timestamp(i), slam.tracker().pending_measurements(), slam.tracker().num_processed());
 #ifdef VOYAHSLAM_WITH_GRPC
             if (observer) {
                 observer->PublishImage(frame.timestamp, remote::Camera::Left, frame.left);
@@ -177,7 +188,15 @@ int main(int argc, char** argv) {
                 break;
             }
             if (viewer.window_closed()) break;
-            if ((i + 1) % 100 == 0) std::cout << "frame " << i + 1 << "/" << num_frames << "\n";
+            if ((i + 1) % 100 == 0) {
+                std::cout << "frame " << i + 1 << "/" << num_frames << ", " << queue.Brief() << "\n" << std::flush;
+            }
+        }
+
+        // How long the Tracker still needs for the frames already fed (it is
+        // measured here, before the viewer wait and Stop()).
+        if (!queue.WaitForDrain(slam.tracker(), std::chrono::minutes(10))) {
+            std::cout << "tracker queue not drained 10 min after playback\n";
         }
 
         // The map is only worth looking at once playback is done: keep the
@@ -212,6 +231,7 @@ int main(int argc, char** argv) {
 #endif
         viewer.Stop();
         stats.Print(std::cout);
+        queue.Print(std::cout);
         if (trajectory) {
             trajectory->Poll();
             std::cout << "trajectory: " << trajectory->num_poses() << " poses written to "

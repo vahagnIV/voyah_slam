@@ -128,6 +128,7 @@ int main(int argc, char** argv) {
         TFeatureExtractor::Workspace workspace;
         dataset_reader::PlaybackClock clock(options.rate);
         full_slam::PlaybackStats stats;
+        full_slam::QueueMonitor queue(options.queue_csv);
         size_t num_frames = std::min(reader.size(), options.max_frames);
         bool quit = false;
         for (size_t i = 0; i < num_frames; ++i) {
@@ -150,6 +151,7 @@ int main(int argc, char** argv) {
             }
             // The same timestamp as the measurement's: it is the image's identity for remote clients.
             slam.tracker().Track(std::move(measurement));
+            queue.Sample(reader.timestamp(i), slam.tracker().pending_measurements(), slam.tracker().num_processed());
 #ifdef VOYAHSLAM_WITH_GRPC
             if (observer) observer->PublishImage(frame.timestamp, remote::Camera::Left, frame.image);
 #endif
@@ -165,7 +167,15 @@ int main(int argc, char** argv) {
                 break;
             }
             if (viewer.window_closed()) break;
-            if ((i + 1) % 100 == 0) std::cout << "frame " << i + 1 << "/" << num_frames << "\n";
+            if ((i + 1) % 100 == 0) {
+                std::cout << "frame " << i + 1 << "/" << num_frames << ", " << queue.Brief() << "\n" << std::flush;
+            }
+        }
+
+        // How long the Tracker still needs for the frames already fed (it is
+        // measured here, before the viewer wait and Stop()).
+        if (!queue.WaitForDrain(slam.tracker(), std::chrono::minutes(10))) {
+            std::cout << "tracker queue not drained 10 min after playback\n";
         }
 
         // The map is only worth looking at once playback is done: keep the
@@ -200,6 +210,7 @@ int main(int argc, char** argv) {
 #endif
         viewer.Stop();
         stats.Print(std::cout);
+        queue.Print(std::cout);
         if (trajectory) {
             trajectory->Poll();
             std::cout << "trajectory: " << trajectory->num_poses() << " poses written to "

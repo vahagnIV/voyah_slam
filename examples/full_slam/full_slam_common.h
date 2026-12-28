@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -89,6 +90,8 @@ struct Options {
     // Loop diagnosis: every loop / merge candidate, detection and Mapper
     // rejection as one CSV row (needs loop closing); empty: none.
     std::filesystem::path loop_csv;
+    // Tracker input queue: one CSV row per fed frame (QueueMonitor); empty: none.
+    std::filesystem::path queue_csv;
     // Measurement mode: every loop and merge correction is attempted, measured
     // and discarded (MapperOptions::loop.dry_run); changes nothing without loop
     // closing.
@@ -167,13 +170,15 @@ inline std::optional<double> ParseTimeBudget(const std::string& text) {
 //                  [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]
 //                  [--max_old_maps=N] [--reloc_max_candidates=N] [--pnp_solver=p3p|mlpnp]
 //                  [--loop_csv <file>] [--loop_dry_run] [--grpc=ADDRESS] [--grpc_linger=S]
+//                  [--queue_csv <file>]
 inline Options ParseOptions(int argc, char** argv) {
     auto usage = [argv]() {
         std::cerr << "Usage: " << argv[0] << " <dataset_root> [--rate=R] [--max-frames=N] [--show] [--viewer]"
                   << " [--trajectory_out <file>] [--vocabulary <file.bin>] [--loop_closing]"
                   << " [--no_global_ba] [--gba_time_budget=S] [--drop_frames a:b]... [--keep_lost_maps]"
                   << " [--max_old_maps=N] [--reloc_max_candidates=N] [--pnp_solver=p3p|mlpnp]"
-                  << " [--loop_csv <file>] [--loop_dry_run] [--grpc=ADDRESS] [--grpc_linger=S]\n"
+                  << " [--loop_csv <file>] [--loop_dry_run] [--grpc=ADDRESS] [--grpc_linger=S]"
+                  << " [--queue_csv <file>]\n"
                   << "  --rate=R                  playback speed (1 = real time, 0 = as fast as possible)\n"
                   << "  --max-frames=N            stop after N frames\n"
                   << "  --show                    show frames with keypoints (q / Esc to quit)\n"
@@ -197,7 +202,8 @@ inline Options ParseOptions(int argc, char** argv) {
                   << " discard (needs --loop_closing)\n"
                   << "  --grpc=ADDRESS            serve a read-only gRPC observer stream on ADDRESS (e.g. 127.0.0.1:50051;"
                   << " needs a with_grpc build; no TLS or authentication: keep it on loopback or a trusted network)\n"
-                  << "  --grpc_linger=S           keep the observer serving S seconds after playback (default 0)\n";
+                  << "  --grpc_linger=S           keep the observer serving S seconds after playback (default 0)\n"
+                  << "  --queue_csv <file>        write the Tracker's input queue after every fed frame (CSV)\n";
         std::exit(EXIT_FAILURE);
     };
     Options options;
@@ -230,6 +236,10 @@ inline Options ParseOptions(int argc, char** argv) {
             options.loop_csv = argv[++i];
         } else if (arg.rfind("--loop_csv=", 0) == 0) {
             options.loop_csv = arg.substr(11);
+        } else if (arg == "--queue_csv" && i + 1 < argc) {
+            options.queue_csv = argv[++i];
+        } else if (arg.rfind("--queue_csv=", 0) == 0) {
+            options.queue_csv = arg.substr(12);
         } else if (arg == "--loop_dry_run") {
             options.loop_dry_run = true;
         } else if (arg == "--drop_frames" || arg.rfind("--drop_frames=", 0) == 0) {
@@ -667,6 +677,93 @@ private:
     double total_extract_ = 0.0;
     double max_frame_ = 0.0;
     size_t total_features_ = 0;
+};
+
+// Samples the Tracker's input queue after every Track(): how many measurements
+// wait, and how far tracking is behind the feed, in frames and in seconds of
+// video (the timestamp of the last fed frame minus that of the last processed
+// one). Track() never drops, so a Tracker slower than the feed shows here as a
+// growing queue. Optionally one CSV row per fed frame.
+class QueueMonitor {
+public:
+    explicit QueueMonitor(const std::filesystem::path& csv) {
+        if (csv.empty()) return;
+        csv_.open(csv);
+        if (!csv_) throw std::runtime_error("cannot open " + csv.string());
+        csv_ << "frame,wall_s,video_s,pending,fed,processed,behind_frames,behind_s\n";
+    }
+
+    // After Track() of frame `fed - 1`, whose timestamp is `timestamp`.
+    void Sample(double timestamp, size_t pending, size_t processed) {
+        if (timestamps_.empty()) start_ = std::chrono::steady_clock::now();
+        timestamps_.push_back(timestamp);
+        const size_t fed = timestamps_.size();
+        last_ = Row{pending, fed, processed, fed - std::min(processed, fed), BehindSeconds(processed)};
+        if (last_.pending > max_pending_.pending) max_pending_ = last_;
+        if (last_.behind_s > max_behind_.behind_s) max_behind_ = last_;
+        total_pending_ += static_cast<double>(pending);
+        if (csv_.is_open()) {
+            const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
+            csv_ << fed - 1 << ',' << wall_s << ',' << timestamp - timestamps_.front() << ',' << pending << ','
+                 << fed << ',' << processed << ',' << last_.behind_frames << ',' << last_.behind_s << '\n';
+        }
+    }
+
+    // "queue 3, behind 4 frames (0.20 s)" for the last sample.
+    [[nodiscard]] std::string Brief() const {
+        std::ostringstream out;
+        out << std::fixed << std::setprecision(2) << "tracker queue " << last_.pending << ", behind "
+            << last_.behind_frames << " frames (" << last_.behind_s << " s of video)";
+        return out.str();
+    }
+
+    // Waits (polling) until the Tracker has processed every fed frame, at most
+    // `timeout`; returns the time taken, or nullopt on timeout.
+    template <typename TTracker>
+    std::optional<double> WaitForDrain(const TTracker& tracker, std::chrono::duration<double> timeout) {
+        const auto start = std::chrono::steady_clock::now();
+        while (tracker.num_processed() < timestamps_.size()) {
+            if (std::chrono::steady_clock::now() - start > timeout) return std::nullopt;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        drain_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        return drain_s_;
+    }
+
+    void Print(std::ostream& out_stream) const {
+        const double n = timestamps_.empty() ? 1.0 : static_cast<double>(timestamps_.size());
+        out_stream << std::fixed << std::setprecision(2) << "tracker queue: mean " << total_pending_ / n
+                   << ", max " << max_pending_.pending << " (at frame " << max_pending_.fed - 1 << ")"
+                   << ", max behind " << max_behind_.behind_frames << " frames / " << max_behind_.behind_s
+                   << " s of video (at frame " << max_behind_.fed - 1 << ")"
+                   << ", at end of playback " << last_.pending << " queued";
+        if (drain_s_) out_stream << ", drained " << *drain_s_ << " s after playback";
+        out_stream << "\n" << std::defaultfloat;
+    }
+
+private:
+    struct Row {
+        size_t pending = 0;
+        size_t fed = 0;
+        size_t processed = 0;
+        size_t behind_frames = 0;
+        double behind_s = 0.0;
+    };
+
+    [[nodiscard]] double BehindSeconds(size_t processed) const {
+        if (processed >= timestamps_.size()) return 0.0;
+        const double last_done = processed == 0 ? timestamps_.front() : timestamps_[processed - 1];
+        return timestamps_.back() - last_done;
+    }
+
+    std::ofstream csv_;
+    std::chrono::steady_clock::time_point start_;
+    std::vector<double> timestamps_;
+    Row last_;
+    Row max_pending_;
+    Row max_behind_;
+    double total_pending_ = 0.0;
+    std::optional<double> drain_s_;
 };
 
 } // namespace voyahslam::full_slam
