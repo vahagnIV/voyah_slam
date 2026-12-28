@@ -1,6 +1,7 @@
 #ifndef VOYAHSLAM_FEATURES_ORB_FEATURE_EXTRACTOR_H
 #define VOYAHSLAM_FEATURES_ORB_FEATURE_EXTRACTOR_H
 
+#include <voyahslam/features/hamming_distance.h>
 #include <voyahslam/features/image_features.h>
 #include <voyahslam/features/orb/image_pyramid.h>
 #include <voyahslam/images/image.h>
@@ -32,6 +33,11 @@ public:
   private:
     friend class OrbFeatureExtractor;
     orb::ImagePyramid pyramid_;
+    // The descriptor blur of each level (and its horizontal pass), written
+    // through views of these level-0-sized buffers: allocated once, not per
+    // level and frame.
+    images::TImageF32Gray blur_scratch_;
+    images::TImageF32Gray blurred_;
   };
 
   // Nothing in the extractor changes after construction, so one extractor may be shared by several
@@ -78,7 +84,11 @@ public:
   // Convenience: builds a temporary Workspace per call, as the overload without a mask.
   [[nodiscard]] TFeatures DetectAndExtract(const images::TWorkingImage &image, size_t number_of_features,
                                            const images::TImageU8Gray &mask, unsigned mask_margin = 0) const;
-  static TDescriptorScalarType Distance(const TDescriptor& desc1, const TDescriptor& desc2);
+  // Hamming distance (0..256 bits; a 256 truncates to 0 in the uint8_t return type, as it always
+  // has). Inline: every matcher calls it per descriptor pair (hamming::Distance picks the kernel).
+  static TDescriptorScalarType Distance(const TDescriptor& desc1, const TDescriptor& desc2) {
+    return static_cast<TDescriptorScalarType>(hamming::Distance(desc1.data(), desc2.data()));
+  }
 
   // Smallest width and height, in pixels, of every pyramid level that DetectAndExtract accepts.
   [[nodiscard]] static constexpr unsigned MinLevelSize() { return 66; }
@@ -93,7 +103,7 @@ public:
   // Convenience overload; computes sin/cos per call, not for hot loops.
   static geometry::TPoint2DI RotatedPatternOffset(int index, float angle);
 
-  // Public for tests.
+  // Public for tests; allocates the blurred image (DetectAndExtract blurs into its Workspace).
   TDescriptors ComputeDescriptors(const images::TWorkingImage &image,
                                   const geometry::TPoints2DF &points,
                                   const geometry::TRowVectorF &angles) const;
@@ -125,8 +135,12 @@ private:
   void Initialize();
   static decltype(scale_factors_) ComputeScaleFactors(precision_t scale, size_t levels);
   void ComputeLevels();
-  TFeatures ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid, size_t features,
+  TFeatures ComputeKeyPointsOctTree(Workspace &out_workspace, size_t features,
                                     const images::TImageU8Gray *mask, unsigned mask_margin) const;
+  // The descriptors of `points` read from the level's Gaussian-blurred image.
+  static TDescriptors ComputeDescriptorsFromBlurred(const images::TImageF32Gray &blurred,
+                                                    const geometry::TPoints2DF &points,
+                                                    const geometry::TRowVectorF &angles);
   std::tuple<geometry::TPoints2DF, geometry::TRowVectorF>
   ComputePointsPerLevel(const orb::ImagePyramid &pyramid, size_t level, int n_features) const;
   std::vector<size_t> ComputeFeaturesPerLevel(size_t number_of_features) const;

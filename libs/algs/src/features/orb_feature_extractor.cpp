@@ -35,9 +35,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#if defined(AVX2) || defined(__AVX2__)
-#include <immintrin.h>
-#endif
 
 namespace voyahslam::features {
 
@@ -471,7 +468,12 @@ OrbFeatureExtractor::TFeatures OrbFeatureExtractor::DetectAndExtractImpl(
     pyramid.Initialize(image.Width(), image.Height(), scale_factors_);
 
   pyramid.Build(image);
-  return ComputeKeyPointsOctTree(pyramid, number_of_features, mask, mask_margin);
+  if (out_workspace.blurred_.Width() != image.Width() ||
+      out_workspace.blurred_.Height() != image.Height()) {
+    out_workspace.blur_scratch_ = images::TImageF32Gray(image.Width(), image.Height());
+    out_workspace.blurred_ = images::TImageF32Gray(image.Width(), image.Height());
+  }
+  return ComputeKeyPointsOctTree(out_workspace, number_of_features, mask, mask_margin);
 }
 
 OrbFeatureExtractor::TFeatures
@@ -511,86 +513,6 @@ void OrbFeatureExtractor::Initialize() {
   ComputeLevels();
   gaussian_filter_x_ = images::CreateGaussianKernelSeparableXFromSize(7, 2.);
   gaussian_filter_y_ = images::CreateGaussianKernelSeparableYFromSize(7, 2.);
-}
-
-OrbFeatureExtractor::TDescriptorScalarType
-OrbFeatureExtractor::Distance(const TDescriptor &desc1,
-                              const TDescriptor &desc2) {
-
-  const uint8_t *a = reinterpret_cast<const uint8_t *>(desc1.data());
-  const uint8_t *b = reinterpret_cast<const uint8_t *>(desc2.data());
-
-#if defined(AVX2) || defined(__AVX2__)
-  const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a));
-  const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b));
-  const __m256i vx = _mm256_xor_si256(va, vb);
-
-  const __m256i low_mask = _mm256_set1_epi8(0x0F);
-  const __m256i lut =
-      _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1,
-                       2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
-
-  const __m256i lo = _mm256_and_si256(vx, low_mask);
-  const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(vx, 4), low_mask);
-
-  const __m256i pc_lo = _mm256_shuffle_epi8(lut, lo);
-  const __m256i pc_hi = _mm256_shuffle_epi8(lut, hi);
-  const __m256i pc = _mm256_add_epi8(pc_lo, pc_hi);
-
-  const __m256i zero = _mm256_setzero_si256();
-  const __m256i sums = _mm256_sad_epu8(pc, zero);
-
-  alignas(32) uint64_t tmp[4];
-  _mm256_store_si256(reinterpret_cast<__m256i *>(tmp), sums);
-  uint32_t dist = static_cast<uint32_t>(tmp[0] + tmp[1] + tmp[2] + tmp[3]);
-
-  return static_cast<OrbFeatureExtractor::TDescriptorScalarType>(dist);
-
-#elif defined(SYMD) || defined(SIMD) || defined(__SSSE3__)
-  const __m128i v0a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(a));
-  const __m128i v0b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b));
-  const __m128i v1a =
-      _mm_loadu_si128(reinterpret_cast<const __m128i *>(a + 16));
-  const __m128i v1b =
-      _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + 16));
-
-  const __m128i x0 = _mm_xor_si128(v0a, v0b);
-  const __m128i x1 = _mm_xor_si128(v1a, v1b);
-
-  const __m128i low_mask = _mm_set1_epi8(0x0F);
-  const __m128i lut =
-      _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
-
-  auto popcnt128_sum = [&](const __m128i x) -> uint64_t {
-    const __m128i lo = _mm_and_si128(x, low_mask);
-    const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), low_mask);
-    const __m128i pc =
-        _mm_add_epi8(_mm_shuffle_epi8(lut, lo), _mm_shuffle_epi8(lut, hi));
-    const __m128i zero = _mm_setzero_si128();
-    const __m128i sad = _mm_sad_epu8(pc, zero);
-    alignas(16) uint64_t t[2];
-    _mm_store_si128(reinterpret_cast<__m128i *>(t), sad);
-    return t[0] + t[1];
-  };
-
-  uint32_t dist = static_cast<uint32_t>(popcnt128_sum(x0) + popcnt128_sum(x1));
-  return static_cast<TDescriptorScalarType>(dist);
-
-#else
-  uint32_t dist = 0;
-  for (int i = 0; i < DescriptorSize; ++i) {
-#if defined(__GNUC__) || defined(__clang__)
-    dist += static_cast<uint32_t>(
-        __builtin_popcount(static_cast<unsigned>(a[i] ^ b[i])));
-#else
-    uint8_t v = static_cast<uint8_t>(a[i] ^ b[i]);
-    v = static_cast<uint8_t>(v - ((v >> 1) & 0x55));
-    v = static_cast<uint8_t>((v & 0x33) + ((v >> 2) & 0x33));
-    dist += static_cast<uint32_t>(((v + (v >> 4)) & 0x0F));
-#endif
-  }
-  return static_cast<TDescriptorScalarType>(dist);
-#endif
 }
 
 decltype(OrbFeatureExtractor::scale_factors_)
@@ -638,11 +560,12 @@ OrbFeatureExtractor::ComputeFeaturesPerLevel(size_t number_of_features) const {
 }
 
 OrbFeatureExtractor::TFeatures
-OrbFeatureExtractor::ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid,
+OrbFeatureExtractor::ComputeKeyPointsOctTree(Workspace &out_workspace,
                                              size_t features,
                                              const images::TImageU8Gray *mask,
                                              unsigned mask_margin) const {
 
+  const orb::ImagePyramid &pyramid = out_workspace.pyramid_;
   std::vector<size_t> features_per_level = ComputeFeaturesPerLevel(features);
 
   std::vector<geometry::TPoints2DF> pts;
@@ -662,8 +585,15 @@ OrbFeatureExtractor::ComputeKeyPointsOctTree(const orb::ImagePyramid &pyramid,
       DropMaskedPoints(*mask, mask_margin, scale_factors_[level], r_points,
                        r_strengths);
     auto r_angles = ComputeOrientation(pyramid[level], r_points);
+    const images::TWorkingImage &level_image = pyramid[level];
+    images::TImageF32Gray scratch(out_workspace.blur_scratch_, 0, 0,
+                                  level_image.Width(), level_image.Height());
+    images::TImageF32Gray blurred(out_workspace.blurred_, 0, 0,
+                                  level_image.Width(), level_image.Height());
+    images::Filter<images::TWorkingImage::TScalar, 1, float>::ApplySeparable(
+        gaussian_filter_x_, gaussian_filter_y_, level_image, scratch, blurred);
     auto r_descriptors =
-        ComputeDescriptors(pyramid[level], r_points, r_angles);
+        ComputeDescriptorsFromBlurred(blurred, r_points, r_angles);
     pts.emplace_back(std::move(r_points));
     strngths.emplace_back(std::move(r_strengths));
     ngls.emplace_back(std::move(r_angles));
@@ -846,8 +776,14 @@ OrbFeatureExtractor::TDescriptors OrbFeatureExtractor::ComputeDescriptors(
     const images::TWorkingImage &image, const geometry::TPoints2DF &points,
     const geometry::TRowVectorF &angles) const {
   // 8-bit image, float kernel -> float blurred image.
-  auto blurred = images::Filter<images::TWorkingImage::TScalar, 1, float>::ApplySeparable(
+  const auto blurred = images::Filter<images::TWorkingImage::TScalar, 1, float>::ApplySeparable(
       gaussian_filter_x_, gaussian_filter_y_, image);
+  return ComputeDescriptorsFromBlurred(blurred, points, angles);
+}
+
+OrbFeatureExtractor::TDescriptors OrbFeatureExtractor::ComputeDescriptorsFromBlurred(
+    const images::TImageF32Gray &blurred, const geometry::TPoints2DF &points,
+    const geometry::TRowVectorF &angles) {
   TDescriptors result;
   result.resize(DescriptorSize, points.cols());
   for (Eigen::Index i = 0; i < points.cols(); ++i) {
@@ -871,7 +807,7 @@ OrbFeatureExtractor::TDescriptors OrbFeatureExtractor::ComputeDescriptors(
         geometry::TPoint2DI dx =
             RotatedPatternOffset(pattern_start_idx + 2 * j, cos, sin);
         int d = dx.y() * blurred.Stride() + dx.x();
-        typename decltype(blurred)::TScalar t0 = center[d], t1;
+        images::TImageF32Gray::TScalar t0 = center[d], t1;
         dx = RotatedPatternOffset(pattern_start_idx + 2 * j + 1, cos, sin);
         d = dx.y() * blurred.Stride() + dx.x();
         t1 = center[d];

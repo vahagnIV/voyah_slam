@@ -6,11 +6,11 @@ as soon as they come up.
 
 ## Performance
 
-- [ ] **Profile 8-bit vs float working images.** With OpenCV 5.1, 8-bit is
-      ~8% slower than float (≈ 76 vs 70 ms per mono 1024² frame). Suspects:
-      per-pixel `std::round` in `BilinearInterpolation`, 8-bit → float
-      conversion per tap in `images::Filter`. Profile both variants before the
-      extractor rework. (OQ 21)
+- [ ] **Stereo feed is still ~3 ms over the period:** load 22 ms (two PNG decodes in
+      sequence in `LoadBinocular`) + extract 30 ms (left and right in parallel), so
+      `binocular_full_slam --rate=1` feeds 1200 frames in 64 s for 60 s of video (the
+      Tracker keeps up since the `Distance` fix, DESIGN "Descriptor distance"). Decode
+      left and right in parallel too.
 - [ ] Benchmark on TUM-VI **512×512** (`dataset-corridor1_512_16`, being
       downloaded) — the resolution ORB-SLAM3's configs and timings use.
 - [ ] Optionally build ORB-SLAM3 against OpenCV 5.1 with `REGISTER_TIMES` and

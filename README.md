@@ -344,6 +344,13 @@ build/build/Release/examples/full_slam/binocular_full_slam <dataset_root> [optio
   attempted on a copy of the map, measured and discarded, so the map is never corrected (the
   Mapper logs "Loop dry run:" and `--loop_csv` gets a `rejected` row with reason `DryRun`). The app
   prints "Loop dry run: on". Without `--loop_closing` it changes nothing
+- `--queue_csv <file>`: write the Tracker's input queue after every fed frame, one CSV row
+  (`frame,wall_s,video_s,pending,fed,processed,behind_frames,behind_s`; `behind_s` is the
+  timestamp of the last fed frame minus that of the last processed one). Without the flag the
+  queue is still sampled: every progress line ends in "tracker queue N, behind F frames (S s of
+  video)", and the summary prints "tracker queue: mean, max, max behind, at end of playback,
+  drained X s after playback". `Track()` never drops a measurement, so a Tracker slower than the
+  feed shows here as a growing queue
 
 Corridor1 runs and the loop diagnosis. `tools/corridor1_runs.sh <mono|stereo> <label> <count>
 [app flags]` runs an app on corridor1 `count` times, one at a time, and scores each trajectory
